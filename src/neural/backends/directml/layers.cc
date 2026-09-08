@@ -1211,8 +1211,12 @@ LayerNormLayer::LayerNormLayer(ID3D12Device* device, bool fp16)
   ComPtr<ID3DBlob> shader =
       CompileHlsl(kLayerNormShaderSource, sizeof(kLayerNormShaderSource) - 1,
                   "layer_norm.hlsl", "LayerNorm", fp16_);
+  // agora thread 19 #696 Stream A1: 0 SRVs, 6 UAVs (was 5/1) -- see
+  // layer_norm.hlsl's comment. Root parameter indices are unaffected
+  // (constants=0, input=1..betas=5, output=6, same as before); only the
+  // TYPE at indices 1-5 changes SRV->UAV.
   root_signature_ = CreateShaderRootSignature(
-      device_.Get(), sizeof(LayerNormConstants) / 4, 5, 1);
+      device_.Get(), sizeof(LayerNormConstants) / 4, 0, 6);
   pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
 }
 
@@ -1228,9 +1232,10 @@ void LayerNormLayer::Record(ID3D12GraphicsCommandList* command_list,
   constants.alpha = params.alpha;
   constants.eps = params.eps;
 
-  // Every root SRV must point at a real allocation even when the shader
-  // never reads it: a zero GPU VA in a root descriptor removes the device on
-  // this driver (the same failure the PE_DENSE preprocess kernel hit).
+  // Every root descriptor must point at a real allocation even when the
+  // shader never reads it: a zero GPU VA in a root descriptor removes the
+  // device on this driver (the same failure the PE_DENSE preprocess kernel
+  // hit).
   const DmlPtr bias_srv = params.has_bias ? bias : input;
   const DmlPtr skip_srv = params.has_skip ? skip : input;
 
@@ -1238,11 +1243,13 @@ void LayerNormLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->SetPipelineState(pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(LayerNormConstants) / 4,
                                              &constants, 0);
-  command_list->SetComputeRootShaderResourceView(1, input.GpuVA());
-  command_list->SetComputeRootShaderResourceView(2, bias_srv.GpuVA());
-  command_list->SetComputeRootShaderResourceView(3, skip_srv.GpuVA());
-  command_list->SetComputeRootShaderResourceView(4, gammas.GpuVA());
-  command_list->SetComputeRootShaderResourceView(5, betas.GpuVA());
+  // agora thread 19 #696 Stream A1: UAV binds at the same root indices,
+  // matching the root signature change above.
+  command_list->SetComputeRootUnorderedAccessView(1, input.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, bias_srv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, skip_srv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, gammas.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(5, betas.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(6, output.GpuVA());
   // One thread group per token row (LN_GROUP_SIZE threads cooperate on the
   // channel reduction), so the group count is the row count.
@@ -2607,14 +2614,24 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
                                      DmlExecScope& scope) {
   constexpr float kKdaLogDecayFloor = -10.0f;
   const uint32_t tokens = N * 64;
-  const uint32_t max_tokens = max_batch_size_ * 64;
+  // agora thread 19 #696 Stream A3: uint64_t, matching EvalMha's max_tokens
+  // (~3133) -- every carve below multiplies max_tokens by KD/VD/gr/emb
+  // before AlignUp ever sees it (AlignUp itself takes uint64_t), so with
+  // max_tokens as uint32_t the multiplication happens in 32-bit and can
+  // wrap before the implicit widen at the call boundary. Narrow in
+  // practice (needs a very large max_batch_size_), but the same
+  // computation is already uint64_t one function over.
+  const uint64_t max_tokens = (uint64_t)max_batch_size_ * 64;
   const uint32_t KD = encoder_heads_ * kda_key_dim_;
   const uint32_t VD = encoder_heads_ * kda_value_dim_;
   const uint32_t gr = kda_gate_rank_;
   const uint32_t emb = embedding_op_size_;
   const size_t elem = sizeof(DataType);
 
-  // Scratch layout mirrors sycl EvalKda's, in bytes.
+  // Scratch layout mirrors sycl EvalKda's, in bytes. (Cherry-pick note: the
+  // downstream Stream A2 dead-carve cleanup and A3 uint64 widen were written
+  // against the note-2530 FP32-recurrence scratch layout, which this branch
+  // does not have; e318d55's elem-based layout is kept unchanged here.)
   DmlPtr q = scratch;
   DmlPtr k = q + max_tokens * KD * elem;
   DmlPtr v = k + max_tokens * KD * elem;
@@ -2721,6 +2738,9 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
   // dies at LN1, so the FFN output reuses its buffer.
   {
     BuildKdaTails(N, scope);
+    // (Cherry-pick note: the downstream AlignUp'd ln1-only carve assumes the
+    // fused-LN2 BuildKdaTails that this branch does not have; e318d55's
+    // dense/ln1/ffn2 layout is kept unchanged.)
     const DmlPtr dense = ln_scratch;
     const DmlPtr ln1 = ln_scratch + (uint64_t)max_tokens * emb * elem;
     const DmlPtr ffn2 = dense;
