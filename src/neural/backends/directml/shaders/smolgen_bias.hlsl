@@ -22,9 +22,15 @@ cbuffer SmolgenBiasConstants : register(b0) {
   uint gen;    // per-head generated-vector width
 };
 
-StructuredBuffer<INPUT_TYPE> table_buf : register(t0);
-StructuredBuffer<INPUT_TYPE> d2_buf : register(t1);
-RWStructuredBuffer<INPUT_TYPE> bias_buf : register(u0);
+// agora thread 19 RR2/P2 (smolgen extension of the same fix): all three
+// bindings are UAVs now -- the arenas (and the weight arena) live in
+// D3D12_RESOURCE_STATE_UNORDERED_ACCESS for the whole eval, so reading them
+// through SRV root descriptors declared them in a state they are not in.
+// table=u0, d2=u1, bias=u2; the reads are ordinary loads, the writes
+// unchanged.
+RWStructuredBuffer<INPUT_TYPE> table_buf : register(u0);
+RWStructuredBuffer<INPUT_TYPE> d2_buf : register(u1);
+RWStructuredBuffer<INPUT_TYPE> bias_buf : register(u2);
 
 [numthreads(64, 1, 1)]
 void SmolgenBias(uint3 tid : SV_GroupThreadID, uint3 gtid : SV_GroupID) {

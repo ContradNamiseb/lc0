@@ -33,9 +33,11 @@ cbuffer SmolgenBiasConstants : register(b0) {
   uint gen;    // per-head generated-vector width
 };
 
-StructuredBuffer<INPUT_TYPE> table_buf : register(t0);
-StructuredBuffer<INPUT_TYPE> d2_buf : register(t1);
-RWStructuredBuffer<INPUT_TYPE> bias_buf : register(u0);
+// agora thread 19 RR2/P2 (smolgen extension): all-UAV bindings; see
+// shaders/smolgen_bias.hlsl's comment.
+RWStructuredBuffer<INPUT_TYPE> table_buf : register(u0);
+RWStructuredBuffer<INPUT_TYPE> d2_buf : register(u1);
+RWStructuredBuffer<INPUT_TYPE> bias_buf : register(u2);
 
 [numthreads(64, 1, 1)]
 void SmolgenBias(uint3 tid : SV_GroupThreadID, uint3 gtid : SV_GroupID) {

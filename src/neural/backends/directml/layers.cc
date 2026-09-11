@@ -1165,8 +1165,9 @@ SmolgenBiasLayer::SmolgenBiasLayer(ID3D12Device* device, bool fp16)
   ComPtr<ID3DBlob> shader =
       CompileHlsl(kSmolgenBiasShaderSource, sizeof(kSmolgenBiasShaderSource) - 1,
                   "smolgen_bias.hlsl", "SmolgenBias", fp16_);
+  // agora thread 19 RR2/P2 (smolgen extension): 0 SRVs, 3 UAVs (was 2/1).
   root_signature_ = CreateShaderRootSignature(
-      device_.Get(), sizeof(SmolgenBiasConstants) / 4, 2, 1);
+      device_.Get(), sizeof(SmolgenBiasConstants) / 4, 0, 3);
   pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
 }
 
@@ -1183,8 +1184,8 @@ void SmolgenBiasLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->SetComputeRoot32BitConstants(0,
                                              sizeof(SmolgenBiasConstants) / 4,
                                              &constants, 0);
-  command_list->SetComputeRootShaderResourceView(1, table.GpuVA());
-  command_list->SetComputeRootShaderResourceView(2, d2.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(1, table.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, d2.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(3, bias_out.GpuVA());
   const uint64_t total =
       (uint64_t)params.batch * params.heads * 4096u;
