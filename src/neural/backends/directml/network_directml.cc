@@ -325,6 +325,11 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
 
   const size_t elem = sizeof(DataType);
   const uint64_t max_tokens = (uint64_t)max_batch_size_ * 64;
+  // Element ratio between the FP32 MHA-recurrence core (the always-FP32
+  // fix, 69a9ab5 upstream) and the native DataType: 2 in an fp16 network,
+  // 1 (a no-op) in an fp32 one. The MHA arena terms below are sized at
+  // FP32 width, so they scale by this like every other FP32-boundary term.
+  const uint64_t scale_rec = sizeof(float) / elem;
 
   // Scratch estimate: the largest of what the body/policy/encoder phases
   // keep alive simultaneously (mirror of the SYCL backend's
