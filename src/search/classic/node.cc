@@ -415,14 +415,38 @@ bool Node::UpdateBestKnownDecisiveChild() {
     if (child->GetWL() <= 0.0f) continue;
     if (!best || child->GetM() < best->GetM()) best = child;
   }
-  if (!best) return false;
-  // This node's own WL/D/M, unlike a child's, must be expressed from
-  // whoever's move created *this* node (i.e. one ply further back) --
-  // hence the sign flip here, matching MakeTerminal(-upper, ...) in
-  // MaybeSetBounds for the equivalent full-collapse case.
-  wl_ = -best->GetWL();
-  d_ = best->GetD();
-  m_ = best->GetM() + 1.0f;
+  if (best) {
+    // This node's own WL/D/M, unlike a child's, must be expressed from
+    // whoever's move created *this* node (i.e. one ply further back) --
+    // hence the sign flip here, matching MakeTerminal(-upper, ...) in
+    // MaybeSetBounds for the equivalent full-collapse case.
+    wl_ = -best->GetWL();
+    d_ = best->GetD();
+    m_ = best->GetM() + 1.0f;
+    return true;
+  }
+
+  // No winning child yet -- the other half of the rule (see the
+  // declaration comment in node.h): this node is decisively LOST only
+  // if EVERY child is a decisive loss, which -- unlike the winning case
+  // above -- requires actually checking every edge, not just visited
+  // ones. A single edge that hasn't been visited at all yet (node() ==
+  // nullptr) could still turn out to be a draw or even a win, so it
+  // must block the conclusion entirely, not just be skipped the way an
+  // unresolved sibling is fine to skip on the winning side.
+  Node* worst_loss = nullptr;
+  for (const auto& edge : Edges()) {
+    Node* child = edge.node();
+    if (!child) return false;
+    const bool decisive = child->IsTerminal() || child->GetWL() == 1.0f ||
+                          child->GetWL() == -1.0f;
+    if (!decisive || child->GetWL() >= 0.0f) return false;
+    if (!worst_loss || child->GetM() > worst_loss->GetM()) worst_loss = child;
+  }
+  if (!worst_loss) return false;
+  wl_ = -worst_loss->GetWL();
+  d_ = worst_loss->GetD();
+  m_ = worst_loss->GetM() + 1.0f;
   return true;
 }
 
