@@ -68,25 +68,35 @@ void ApplySEUnit(const size_t batch_size, const size_t channels,
                  const float* ch_bias, const float* residual,
                  const float* weights_w1, const float* weights_b1,
                  const float* weights_w2, const float* weights_b2,
-                 float* output, const ActivationFunction activation) {
-  std::vector<float> pool(2 * channels * batch_size);
-  std::vector<float> fc_out1(batch_size * se_fc_outputs);
+                 float* output, const ActivationFunction activation,
+                 float* pool_scratch, float* fc_scratch) {
+  std::vector<float> pool_fallback;
+  std::vector<float> fc_out1_fallback;
+  if (pool_scratch == nullptr) {
+    pool_fallback.resize(2 * channels * batch_size);
+    pool_scratch = pool_fallback.data();
+  }
+  if (fc_scratch == nullptr) {
+    fc_out1_fallback.resize(batch_size * se_fc_outputs);
+    fc_scratch = fc_out1_fallback.data();
+  }
 
-  global_avg_pooling(batch_size, channels, input, ch_bias, pool.data());
+  global_avg_pooling(batch_size, channels, input, ch_bias, pool_scratch);
 
   FullyConnectedLayer<use_eigen>::Forward1D(batch_size, channels, se_fc_outputs,
-                                            pool.data(), weights_w1, weights_b1,
+                                            pool_scratch, weights_w1,
+                                            weights_b1,
                                             activation,  // Activation On
-                                            fc_out1.data());
+                                            fc_scratch);
 
   FullyConnectedLayer<use_eigen>::Forward1D(batch_size, se_fc_outputs,
-                                            2 * channels, fc_out1.data(),
+                                            2 * channels, fc_scratch,
                                             weights_w2, weights_b2,
                                             ACTIVATION_NONE,  // Activation Off
-                                            pool.data());
+                                            pool_scratch);
 
   // Sigmoid, scale and add residual
-  apply_se(channels, batch_size, input, ch_bias, residual, pool.data(), output,
+  apply_se(channels, batch_size, input, ch_bias, residual, pool_scratch, output,
            activation);
 }
 
@@ -97,7 +107,8 @@ template void ApplySEUnit<true>(const size_t batch_size, const size_t channels,
                                 const float* weights_b1,
                                 const float* weights_w2,
                                 const float* weights_b2, float* output,
-                                const ActivationFunction activation);
+                                const ActivationFunction activation,
+                                float* pool_scratch, float* fc_scratch);
 #ifdef USE_BLAS
 template void ApplySEUnit<false>(const size_t batch_size, const size_t channels,
                                  const size_t se_fc_outputs, const float* input,
@@ -106,6 +117,7 @@ template void ApplySEUnit<false>(const size_t batch_size, const size_t channels,
                                  const float* weights_b1,
                                  const float* weights_w2,
                                  const float* weights_b2, float* output,
-                                 const ActivationFunction activation);
+                                 const ActivationFunction activation,
+                                 float* pool_scratch, float* fc_scratch);
 #endif
 }  // namespace lczero

@@ -30,6 +30,8 @@ void ApplySEUnit(const size_t batch_size, const size_t channels,
                  const float* bias, const float* residual,
                  const float* weights_w1, const float* weights_b1,
                  const float* weights_w2, const float* weights_b2,
-                 float* output, const ActivationFunction activation);
+                 float* output, const ActivationFunction activation,
+                 float* pool_scratch = nullptr,
+                 float* fc_scratch = nullptr);
 
 }  // namespace lczero
