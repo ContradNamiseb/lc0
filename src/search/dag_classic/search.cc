@@ -1762,6 +1762,12 @@ void SearchWorker::PickNodesToExtendTask(
         visited_pol += child->GetP();
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        if (child->IsTerminal() && !child->IsTbTerminal() &&
+            child->GetWL() < 0.0f) {
+          // Proven EndOfGame losing child cannot improve the node's bound;
+          // focus visits on remaining unproven replies.
+          current_util[index] -= 1e4f;
+        }
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
