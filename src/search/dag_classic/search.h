@@ -119,10 +119,21 @@ class Search {
   void MaybeTriggerStop(const classic::IterationStats& stats,
                         classic::StoppersHints* hints);
   void MaybeOutputInfo(const classic::IterationStats& stats);
-  // Requires nodes_mutex_ to be held.
+  struct PendingMatePv {
+    size_t info_idx;
+    ChessBoard board;
+    bool flip;
+    int rem_plies;
+    bool stm_wins;
+  };
+  // Requires nodes_mutex_ and counters_mutex_ to be held.
+  void CollectUciInfo(const classic::IterationStats& stats,
+                      std::vector<ThinkingInfo>* uci_infos,
+                      std::vector<PendingMatePv>* pending_pvs);
+  // Requires nodes_mutex_ and counters_mutex_ to be held.
   void SendUciInfo(const classic::IterationStats& stats);
   // Cold-path PV completion for childless EndOfGame mate leaves (1-ply mate-in-1
-  // leaves and MateProofCache hits).
+  // leaves and MateProofCache hits). Lock-free (uses only MateProofCache::Probe).
   void CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
                       bool stm_wins, std::vector<Move>* pv) const;
   // Sets stop to true and notifies watchdog thread.

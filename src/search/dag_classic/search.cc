@@ -317,15 +317,18 @@ inline double WDLRescale(float& v, float& d, float wdl_rescale_ratio,
 }
 }  // namespace
 
-void Search::SendUciInfo(const classic::IterationStats& stats)
-                         REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
+void Search::CollectUciInfo(const classic::IterationStats& stats,
+                            std::vector<ThinkingInfo>* uci_infos,
+                            std::vector<PendingMatePv>* pending_pvs)
+    REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
   const auto max_pv = params_.GetMultiPv();
   const auto edges = GetBestChildrenNoTemperature(root_node_, max_pv, 0);
   const auto score_type = params_.GetScoreType();
   const auto per_pv_counters = params_.GetPerPvCounters();
   const auto draw_score = GetDrawScore(false);
 
-  std::vector<ThinkingInfo> uci_infos;
+  uci_infos->clear();
+  pending_pvs->clear();
 
   // Info common for all multipv variants.
   ThinkingInfo common_info;
@@ -350,8 +353,8 @@ void Search::SendUciInfo(const classic::IterationStats& stats)
   const auto default_d = root_node_->GetD();
   for (const auto& edge : edges) {
     ++multipv;
-    uci_infos.emplace_back(common_info);
-    auto& uci_info = uci_infos.back();
+    uci_infos->emplace_back(common_info);
+    auto& uci_info = uci_infos->back();
     auto wl = edge.GetWL(default_wl);
     auto d = edge.GetD(default_d);
     float mu_uci = 0.0f;
@@ -441,22 +444,37 @@ void Search::SendUciInfo(const classic::IterationStats& stats)
       const int rem_plies =
           static_cast<int>(std::round(last_node->GetM())) - 1;
       if (rem_plies > 0) {
-        CompleteMatePv(history.Last().GetBoard(), flip, rem_plies,
-                       last_node->GetWL() < 0.0f, &uci_info.pv);
+        pending_pvs->push_back(PendingMatePv{uci_infos->size() - 1,
+                                             history.Last().GetBoard(), flip,
+                                             rem_plies,
+                                             last_node->GetWL() < 0.0f});
       }
     }
   }
 
-  if (!uci_infos.empty()) last_outputted_uci_info_ = uci_infos.front();
+  if (!uci_infos->empty()) last_outputted_uci_info_ = uci_infos->front();
   if (current_best_edge_ && !edges.empty()) {
     last_outputted_info_edge_ = current_best_edge_.edge();
   }
+}
 
+void Search::SendUciInfo(const classic::IterationStats& stats)
+    REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
+  std::vector<ThinkingInfo> uci_infos;
+  std::vector<PendingMatePv> pending_pvs;
+  CollectUciInfo(stats, &uci_infos, &pending_pvs);
+  for (const auto& p : pending_pvs) {
+    CompleteMatePv(p.board, p.flip, p.rem_plies, p.stm_wins,
+                   &uci_infos[p.info_idx].pv);
+  }
   uci_responder_->OutputThinkingInfo(&uci_infos);
 }
 
 void Search::CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
                             bool stm_wins, std::vector<Move>* pv) const {
+  // Display-only mate PV reconstruction ignores repetition and rule-50 draws;
+  // MateProofCache entries are already cycle-free and rule-50-budgeted when
+  // probed during search.
   if (rem_plies <= 0) return;
   if (stm_wins != ((rem_plies & 1) == 1)) return;
 
@@ -474,7 +492,7 @@ void Search::CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
   };
 
   int fallback_nodes = 0;
-  constexpr int kMaxFallbackNodes = 20000;
+  constexpr int kMaxFallbackNodes = 1500;
   std::function<bool(const ChessBoard&, int, bool, std::vector<Move>*)>
       solve_mate = [&](const ChessBoard& b, int plies, bool att_to_move,
                        std::vector<Move>* line) -> bool {
@@ -610,26 +628,56 @@ void Search::CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
 // Decides whether anything important changed in stats and new info should be
 // shown to a user.
 void Search::MaybeOutputInfo(const classic::IterationStats& stats) {
-  SharedMutex::Lock lock(nodes_mutex_);
+  std::vector<ThinkingInfo> uci_infos;
+  std::vector<PendingMatePv> pending_pvs;
+  bool should_output = false;
+  {
+    SharedMutex::Lock lock(nodes_mutex_);
+    Mutex::Lock counters_lock(counters_mutex_);
+    if (!bestmove_is_sent_ && current_best_edge_ &&
+        (current_best_edge_.edge() != last_outputted_info_edge_ ||
+         last_outputted_uci_info_.depth !=
+             static_cast<int>(cum_depth_ /
+                              (total_playouts_ ? total_playouts_ : 1)) ||
+         last_outputted_uci_info_.seldepth != max_depth_ ||
+         last_outputted_uci_info_.time + kUciInfoMinimumFrequencyMs <
+             GetTimeSinceStart())) {
+      should_output = true;
+      CollectUciInfo(stats, &uci_infos, &pending_pvs);
+      if (pending_pvs.empty()) {
+        uci_responder_->OutputThinkingInfo(&uci_infos);
+        if (params_.GetLogLiveStats()) {
+          SendMovesStats();
+        }
+        if (stop_.load(std::memory_order_acquire) && !ok_to_respond_bestmove_) {
+          std::vector<ThinkingInfo> info(1);
+          info.back().comment =
+              "WARNING: Search has reached limit and does not make any "
+              "progress.";
+          uci_responder_->OutputThinkingInfo(&info);
+        }
+        return;
+      }
+      if (params_.GetLogLiveStats()) {
+        SendMovesStats();
+      }
+    }
+  }
+  if (!should_output) return;
+
+  for (const auto& p : pending_pvs) {
+    CompleteMatePv(p.board, p.flip, p.rem_plies, p.stm_wins,
+                   &uci_infos[p.info_idx].pv);
+  }
+
   Mutex::Lock counters_lock(counters_mutex_);
-  if (!bestmove_is_sent_ && current_best_edge_ &&
-      (current_best_edge_.edge() != last_outputted_info_edge_ ||
-       last_outputted_uci_info_.depth !=
-           static_cast<int>(cum_depth_ /
-                            (total_playouts_ ? total_playouts_ : 1)) ||
-       last_outputted_uci_info_.seldepth != max_depth_ ||
-       last_outputted_uci_info_.time + kUciInfoMinimumFrequencyMs <
-           GetTimeSinceStart())) {
-    SendUciInfo(stats);
-    if (params_.GetLogLiveStats()) {
-      SendMovesStats();
-    }
-    if (stop_.load(std::memory_order_acquire) && !ok_to_respond_bestmove_) {
-      std::vector<ThinkingInfo> info(1);
-      info.back().comment =
-          "WARNING: Search has reached limit and does not make any progress.";
-      uci_responder_->OutputThinkingInfo(&info);
-    }
+  if (bestmove_is_sent_) return;
+  uci_responder_->OutputThinkingInfo(&uci_infos);
+  if (stop_.load(std::memory_order_acquire) && !ok_to_respond_bestmove_) {
+    std::vector<ThinkingInfo> info(1);
+    info.back().comment =
+        "WARNING: Search has reached limit and does not make any progress.";
+    uci_responder_->OutputThinkingInfo(&info);
   }
 }
 
