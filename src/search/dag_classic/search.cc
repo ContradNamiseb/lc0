@@ -1619,7 +1619,29 @@ bool SearchWorker::ShouldStopPickingHere(Node* node, bool is_root_node,
   constexpr float d_diff_limit = 0.01f;
   constexpr float m_diff_limit = 2.0f;
 
-  if (node->GetN() == 0 || node->IsTerminal()) return true;
+  if (node->GetN() == 0) return true;
+  if (node->IsTerminal()) {
+    // Allow descending into decisive EndOfGame interior nodes whose proven
+    // mate distance can still be shortened (Node::m_ > 3 plies = mate in 3+
+    // for defender / mate in 2+ for attacker).
+    const bool can_refine =
+        params_.GetStickyEndgames() && !node->IsTbTerminal() &&
+        node->GetWL() != 0.0f && node->GetNumEdges() > 0 &&
+        node->GetM() > 3.0f;
+    if (!can_refine) return true;
+    auto low_node = node->GetLowNode().get();
+    if (!low_node) return true;
+    if (low_node->IsTransposition()) {
+      // Stop once to sync if the shared LowNode changed terminal metadata.
+      if (!low_node->IsTerminal() ||
+          low_node->GetM() + 1.0f != node->GetM() ||
+          node->IsTbTerminal() !=
+              (low_node->GetTerminalType() == Terminal::Tablebase)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // Only stop at root when there is no other option.
   assert(!is_root_node || node == search_->root_node_);
@@ -1776,6 +1798,27 @@ void SearchWorker::PickNodesToExtendTask(
           // Proven EndOfGame losing child cannot improve the node's bound;
           // focus visits on remaining unproven replies.
           current_util[index] -= 1e4f;
+        }
+        if (node->IsTerminal()) {
+          if (node->GetWL() > 0.0f) {
+            // Terminal defender node: focus strictly on longest-resisting
+            // bottleneck child(ren) that determine node->GetM().
+            if (child->GetNumEdges() == 0 ||
+                child->GetM() < node->GetM() - 1.5f) {
+              current_util[index] -= 1e4f;
+            }
+          } else if (node->GetWL() < 0.0f && child->IsTerminal() &&
+                     !child->IsTbTerminal()) {
+            // Terminal attacker node: demote draws and already-slower or
+            // minimal wins so visits focus on unproven siblings or refinable
+            // winning lines.
+            if (child->GetWL() == 0.0f ||
+                (child->GetWL() > 0.0f &&
+                 (child->GetM() > node->GetM() - 0.5f ||
+                  child->GetM() <= 3.0f || child->GetNumEdges() == 0))) {
+              current_util[index] -= 1e4f;
+            }
+          }
         }
       }
       const float fpu =

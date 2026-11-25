@@ -1616,6 +1616,14 @@ void SearchWorker::PickNodesToExtendTask(
 
   int max_limit = std::numeric_limits<int>::max();
 
+  auto can_refine_terminal = [&](const Node* n) {
+    // Allow descending into decisive EndOfGame interior nodes whose proven
+    // mate distance can still be shortened (m > 2 plies).
+    return params_.GetStickyEndgames() && n->IsTerminal() &&
+           !n->IsTbTerminal() && n->GetWL() != 0.0f &&
+           n->GetNumEdges() > 0 && n->GetM() > 2.0f;
+  };
+
   current_path.push_back(-1);
   while (current_path.size() > 0) {
     // First prepare visits_to_perform.
@@ -1629,7 +1637,8 @@ void SearchWorker::PickNodesToExtendTask(
       }
       // First check if node is terminal or not-expanded.  If either than create
       // a collision of appropriate size and pop current_path.
-      if (node->GetN() == 0 || node->IsTerminal()) {
+      if (node->GetN() == 0 ||
+          (node->IsTerminal() && !can_refine_terminal(node))) {
         if (is_root_node) {
           // Root node is special - since its not reached from anywhere else, so
           // it needs its own logic. Still need to create the collision to
@@ -1708,6 +1717,27 @@ void SearchWorker::PickNodesToExtendTask(
           // Proven EndOfGame losing child cannot improve the node's bound;
           // focus visits on remaining unproven replies.
           current_util[index] -= 1e4f;
+        }
+        if (node->IsTerminal()) {
+          if (node->GetWL() > 0.0f) {
+            // Terminal defender node: focus strictly on longest-resisting
+            // bottleneck child(ren) that determine node->GetM().
+            if (child->GetNumEdges() == 0 ||
+                child->GetM() < node->GetM() - 1.5f) {
+              current_util[index] -= 1e4f;
+            }
+          } else if (node->GetWL() < 0.0f && child->IsTerminal() &&
+                     !child->IsTbTerminal()) {
+            // Terminal attacker node: demote draws and already-slower or
+            // minimal wins so visits focus on unproven siblings or refinable
+            // winning lines.
+            if (child->GetWL() == 0.0f ||
+                (child->GetWL() > 0.0f &&
+                 (child->GetM() > node->GetM() - 0.5f ||
+                  child->GetM() <= 2.0f || child->GetNumEdges() == 0))) {
+              current_util[index] -= 1e4f;
+            }
+          }
         }
       }
       const float fpu =
@@ -1818,12 +1848,15 @@ void SearchWorker::PickNodesToExtendTask(
         EnsureNodeTwoFoldCorrectForDepth(
             child_node, current_path.size() + base_depth + 1 - 1);
 
+        const bool child_stops =
+            child_node->GetN() == 0 ||
+            (child_node->IsTerminal() && !can_refine_terminal(child_node));
         bool decremented = false;
         if (child_node->TryStartScoreUpdate()) {
           current_nstarted[best_idx]++;
           new_visits -= 1;
           decremented = true;
-          if (child_node->GetN() > 0 && !child_node->IsTerminal()) {
+          if (!child_stops) {
             child_node->IncrementNInFlight(new_visits);
             current_nstarted[best_idx] += new_visits;
           }
@@ -1831,8 +1864,7 @@ void SearchWorker::PickNodesToExtendTask(
                                         (1 + current_nstarted[best_idx]) +
                                     current_util[best_idx];
         }
-        if ((decremented &&
-             (child_node->GetN() == 0 || child_node->IsTerminal()))) {
+        if (decremented && child_stops) {
           // Reduce 1 for the visits_to_perform to ensure the collision created
           // doesn't include this visit.
           (*visits_to_perform.back())[best_idx] -= 1;
