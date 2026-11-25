@@ -227,6 +227,13 @@ class Search {
         return;
       }
       if (plies_left < 0 || plies_left > 120) return;
+      // Invariant: in dag_classic LowNode plies, WHITE_WON (stm wins) is
+      // always odd (1, 3, 5, ...) and BLACK_WON (stm loses) is always even
+      // (2, 4, 6, ...).
+      assert((low_result == GameResult::WHITE_WON) == ((plies_left & 1) == 1));
+      if ((low_result == GameResult::WHITE_WON) != ((plies_left & 1) == 1)) {
+        return;
+      }
       const uint64_t tag = board_hash >> 16;
       const uint64_t res_code =
           (low_result == GameResult::WHITE_WON) ? 1ull : 2ull;

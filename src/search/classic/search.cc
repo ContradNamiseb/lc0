@@ -2412,8 +2412,9 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, int* n_to_fix,
   auto lower = GameResult::BLACK_WON;
   auto upper = GameResult::BLACK_WON;
   for (const auto& edge : p->Edges()) {
-    // Until its first visit is backed up, a child may still be in ExtendNode on
-    // another thread and GetM() returns the fallback, so treat it as unknown.
+    // Ignore edges whose Node has not completed its first backup yet (N == 0):
+    // another thread or later minibatch entry may still be extending it, and
+    // EdgeAndNode::GetM() returns the default fallback when N == 0.
     if (edge.GetN() == 0) {
       upper = GameResult::WHITE_WON;
       all_hard = false;
