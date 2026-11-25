@@ -111,7 +111,16 @@ class MEvaluator {
   float GetMUtility(Node* child, float q) const {
     if (!enabled_ || !parent_within_threshold_) return 0.0f;
     const float child_m = child->GetM();
-    float m = std::clamp(m_slope_ * (child_m - parent_m_), -m_cap_, m_cap_);
+    float slope = m_slope_;
+    float cap = m_cap_;
+    if (child->IsTbBound()) {
+      const auto [lo, hi] = child->GetBounds();
+      if (lo == hi && lo != GameResult::DRAW) {
+        slope = std::max(m_slope_ * 4.0f, 0.01f);
+        cap = std::max(m_cap_ * 3.0f, 0.20f);
+      }
+    }
+    float m = std::clamp(slope * (child_m - parent_m_), -cap, cap);
     m *= FastSign(-q);
     if (q_threshold_ > 0.0f && q_threshold_ < 1.0f) {
       // This allows a smooth M effect with higher q thresholds, which is
@@ -2206,6 +2215,21 @@ void SearchWorker::FetchSingleNodeResult(NodeToProcess* node_to_process) {
                    ? 0
                    : params_.GetWDLRescaleDiff(),
                sign, false, params_.GetWDLMaxS());
+  }
+  // For exact soft-TB bounds, map the NN value into a compressed win/loss band
+  // ([0.95, 1.00] or [-1.00, -0.95], d = 0) after fetch so NN cache is untouched,
+  // TB blunder-avoidance is enforced, and the within-win NN gradient survives.
+  if (node->IsTbBound()) {
+    const auto [lo, hi] = node->GetBounds();
+    if (lo == hi && lo != GameResult::DRAW) {
+      const float q_clamped = std::clamp(node_to_process->eval->q, -1.0f, 1.0f);
+      if (lo == GameResult::WHITE_WON) {
+        node_to_process->eval->q = 0.95f + 0.025f * (q_clamped + 1.0f);
+      } else {
+        node_to_process->eval->q = -0.95f - 0.025f * (1.0f - q_clamped);
+      }
+      node_to_process->eval->d = 0.0f;
+    }
   }
   for (size_t p_idx = 0; auto& edge : node->Edges()) {
     edge.edge()->SetP(node_to_process->eval->p[p_idx++]);
