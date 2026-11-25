@@ -18,7 +18,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "neural/backend.h"
@@ -62,6 +65,174 @@ class NullUciResponder : public UciResponder {
   void OutputBestMove(BestMoveInfo*) override {}
   void OutputThinkingInfo(std::vector<ThinkingInfo>*) override {}
 };
+
+class CapturingUciResponder : public UciResponder {
+ public:
+  void OutputBestMove(BestMoveInfo* info) override {
+    if (info) bestmove = info->bestmove;
+  }
+  void OutputThinkingInfo(std::vector<ThinkingInfo>* info) override {
+    if (!info) return;
+    for (const auto& ti : *info) {
+      infos.push_back(ti);
+    }
+  }
+  Move bestmove;
+  std::vector<ThinkingInfo> infos;
+};
+
+// Lightweight CPU test backend with simple material evaluation and
+// check/capture/promotion policy guidance (every legal move keeps strictly
+// positive prior so MCTS must genuinely prove every reply).
+class GuidedEvalComputation : public BackendComputation {
+ public:
+  explicit GuidedEvalComputation(const std::unordered_set<std::string>& boosted)
+      : boosted_(boosted) {}
+
+  static float MaterialEval(const ChessBoard& b) {
+    const auto ours = b.ours();
+    const auto theirs = b.theirs();
+    auto score = [&](BitBoard side) {
+      return 1 * (side & b.pawns()).count() +
+             3 * (side & b.knights()).count() +
+             3 * (side & b.bishops()).count() +
+             5 * (side & b.rooks()).count() +
+             9 * (side & b.queens()).count();
+    };
+    const int diff = score(ours) - score(theirs);
+    return std::clamp(diff / 12.0f, -0.95f, 0.95f);
+  }
+
+  AddInputResult AddInput(const EvalPosition& pos,
+                          EvalResultPtr result) override {
+    const bool black_to_move = pos.pos.back().IsBlackToMove();
+    const auto& board = pos.pos.back().GetBoard();
+    if (result.q) *result.q = MaterialEval(board);
+    if (result.d) *result.d = 0.0f;
+    if (result.m) *result.m = 10.0f;
+    if (!result.p.empty()) {
+      const BitBoard theirs = board.theirs();
+      float sum = 0.0f;
+      for (size_t i = 0; i < pos.legal_moves.size(); ++i) {
+        Move m = pos.legal_moves[i];
+        Move uci_m = m;
+        if (black_to_move) uci_m.Flip();
+        float w = 0.25f;
+        if (boosted_.count(uci_m.ToString(false))) {
+          w = 20.0f;
+        } else if (m.is_promotion()) {
+          w = 12.0f;
+        } else {
+          const bool is_capture = theirs.get(m.to());
+          ChessBoard next = board;
+          next.ApplyMove(m);
+          next.Mirror();
+          const bool is_check = next.IsUnderCheck();
+          if (is_check && is_capture) {
+            w = 10.0f;
+          } else if (is_check) {
+            w = 6.0f;
+          } else if (is_capture) {
+            w = 4.0f;
+          }
+        }
+        result.p[i] = w;
+        sum += w;
+      }
+      if (sum > 0.0f) {
+        for (size_t i = 0; i < pos.legal_moves.size(); ++i) {
+          result.p[i] /= sum;
+        }
+      }
+    }
+    return FETCHED_IMMEDIATELY;
+  }
+
+  size_t UsedBatchSize() const override { return 0; }
+  void ComputeBlocking() override {}
+
+ private:
+  const std::unordered_set<std::string>& boosted_;
+};
+
+class GuidedEvalBackend : public Backend {
+ public:
+  explicit GuidedEvalBackend(std::vector<std::string> boosted_uci = {})
+      : boosted_(boosted_uci.begin(), boosted_uci.end()) {}
+
+  BackendAttributes GetAttributes() const override {
+    BackendAttributes attrs{};
+    attrs.has_mlh = true;
+    attrs.has_wdl = true;
+    attrs.runs_on_cpu = true;
+    attrs.recommended_batch_size = 1;
+    attrs.maximum_batch_size = 1;
+    return attrs;
+  }
+
+  std::unique_ptr<BackendComputation> CreateComputation() override {
+    return std::make_unique<GuidedEvalComputation>(boosted_);
+  }
+
+ private:
+  std::unordered_set<std::string> boosted_;
+};
+
+// Replays a reported UCI PV from `fen` and verifies:
+// 1. Every move is legal.
+// 2. The final position is checkmate.
+// 3. The PV length matches the reported mate score (2N-1 for +N, 2N for -N),
+//    or if `exact_length` is false, does not exceed that bound.
+void VerifyMatePvEndsInCheckmate(const std::string& fen,
+                                 const ThinkingInfo& info,
+                                 bool exact_length = true) {
+  ASSERT_TRUE(info.mate.has_value());
+  const int mate = *info.mate;
+  ASSERT_NE(mate, 0);
+  ASSERT_LT(std::abs(mate), 100);
+  ASSERT_FALSE(info.pv.empty());
+
+  PositionHistory history;
+  ChessBoard start_board;
+  int rule50 = 0;
+  int gameply = 1;
+  start_board.SetFromFen(fen, &rule50, &gameply);
+  history.Reset(start_board, rule50, gameply);
+
+  for (size_t i = 0; i < info.pv.size(); ++i) {
+    Move m = info.pv[i];
+    if (history.IsBlackToMove()) m.Flip();
+    const auto legal = history.Last().GetBoard().GenerateLegalMoves();
+    EXPECT_NE(std::find(legal.begin(), legal.end(), m), legal.end())
+        << "Illegal PV move at ply " << i << ": " << info.pv[i].ToString(false);
+    history.Append(m);
+  }
+
+  const auto& final_board = history.Last().GetBoard();
+  EXPECT_TRUE(final_board.IsUnderCheck()) << "PV did not end in check";
+  EXPECT_TRUE(final_board.GenerateLegalMoves().empty())
+      << "PV did not end in checkmate (legal replies remain)";
+
+  const size_t expected_len =
+      mate > 0 ? static_cast<size_t>(2 * mate - 1)
+               : static_cast<size_t>(2 * (-mate));
+  if (exact_length) {
+    EXPECT_EQ(info.pv.size(), expected_len);
+  } else {
+    EXPECT_LE(info.pv.size(), expected_len);
+  }
+}
+
+Move ParseUciMoveOnBoard(const ChessBoard& board, bool black_to_move,
+                         const std::string& uci) {
+  for (Move m : board.GenerateLegalMoves()) {
+    Move disp = m;
+    if (black_to_move) disp.Flip();
+    if (disp.ToString(false) == uci) return m;
+  }
+  ADD_FAILURE() << "Move not legal on board: " << uci;
+  return Move();
+}
 
 struct ClassicOptions {
   OptionsParser parser;
@@ -533,6 +704,108 @@ TEST(ClassicBoundsTest, RefineTerminalWaitsForUnvisitedTablebaseWin) {
   SearchBoundsTestPeer::Backup(worker, c2, 1.0f, 0.0f, 6.0f, 2);
   EXPECT_TRUE(p->IsTbTerminal());
   EXPECT_FLOAT_EQ(p->GetM(), 7.0f);
+TEST(ClassicBoundsTest, MateIn1LeafPvEndsInCheckmate) {
+  // 1. Winning mate-in-2 (7k/6p1/5K2/8/8/8/8/6R1 w - - 0 1: 1. Kf7 Kh7 2. Rh1#
+  //    or 1. Rxg7 Kh8 2. Kg6 ...; fastest is M2 = 3 plies).
+  {
+    const std::string fen = "7k/6p1/5K2/8/8/8/8/6R1 w - - 0 1";
+    NodeTree tree;
+    tree.ResetToPosition(fen, {});
+    GuidedEvalBackend backend;
+    ClassicOptions opts;
+    auto responder = std::make_unique<CapturingUciResponder>();
+    auto* responder_ptr = responder.get();
+    auto stopper = std::make_unique<ChainedSearchStopper>();
+    stopper->AddStopper(std::make_unique<MateStopper>(2));
+    stopper->AddStopper(std::make_unique<VisitsStopper>(5000, false));
+
+    Search search(tree, &backend, std::move(responder), {},
+                  std::chrono::steady_clock::now(), std::move(stopper), false,
+                  false, opts.Get(), nullptr);
+    search.RunBlocking(1);
+
+    ASSERT_FALSE(responder_ptr->infos.empty());
+    const auto& last = responder_ptr->infos.back();
+    ASSERT_TRUE(last.mate.has_value());
+    EXPECT_EQ(*last.mate, 2);
+    VerifyMatePvEndsInCheckmate(fen, last, /*exact_length=*/true);
+  }
+
+  // 2. Losing mate-in-1 (6k1/5Q2/6K1/8/8/8/8/8 b - - 0 1: 1... Kh8 2. Qg7#).
+  {
+    const std::string fen = "6k1/5Q2/6K1/8/8/8/8/8 b - - 0 1";
+    NodeTree tree;
+    tree.ResetToPosition(fen, {});
+    GuidedEvalBackend backend;
+    ClassicOptions opts;
+    auto responder = std::make_unique<CapturingUciResponder>();
+    auto* responder_ptr = responder.get();
+    auto stopper = std::make_unique<ChainedSearchStopper>();
+    stopper->AddStopper(std::make_unique<VisitsStopper>(200, false));
+
+    Search search(tree, &backend, std::move(responder), {},
+                  std::chrono::steady_clock::now(), std::move(stopper), false,
+                  false, opts.Get(), nullptr);
+    search.RunBlocking(1);
+
+    ASSERT_FALSE(responder_ptr->infos.empty());
+    const auto& last = responder_ptr->infos.back();
+    ASSERT_TRUE(last.mate.has_value());
+    EXPECT_EQ(*last.mate, -1);
+    VerifyMatePvEndsInCheckmate(fen, last, /*exact_length=*/true);
+  }
+}
+
+TEST(ClassicBoundsTest, BothMate6PositionsPvEndsInCheckmate) {
+  struct Case {
+    std::string fen;
+    std::vector<std::string> boosted;
+    std::string expected_last_move;
+  };
+  const std::vector<Case> cases = {
+      {"8/8/8/5N2/5Np1/6P1/7k/5K2 w - - 0 1",
+       {"f1f2", "f5e3", "e3f1", "f4h3", "g3g4", "f1g3"},
+       "f1g3"},
+      {"6k1/rP2b1p1/8/1K5R/8/8/8/3R4 w - - 0 50",
+       {"b7b8q", "b8a7", "d1d6", "h5h7", "h7e7", "d6d8", "d1d8", "d8f8",
+        "h5h8", "b8h8", "b8e8", "b8f8", "d1f1", "a7f2", "d1d7", "b5a5",
+        "b8b7", "a7b7", "d6d7", "f1f8", "h5f5", "a7a8", "d1h1", "a7e7"},
+       ""},
+  };
+
+  for (const auto& tc : cases) {
+    NodeTree tree;
+    tree.ResetToPosition(tc.fen, {});
+    GuidedEvalBackend backend(tc.boosted);
+    ClassicOptions opts;
+    auto responder = std::make_unique<CapturingUciResponder>();
+    auto* responder_ptr = responder.get();
+    auto stopper = std::make_unique<ChainedSearchStopper>();
+    stopper->AddStopper(std::make_unique<MateStopper>(6));
+    stopper->AddStopper(std::make_unique<VisitsStopper>(60000, false));
+
+    Search search(tree, &backend, std::move(responder), {},
+                  std::chrono::steady_clock::now(), std::move(stopper), false,
+                  false, opts.Get(), nullptr);
+    search.RunBlocking(1);
+
+    ASSERT_FALSE(responder_ptr->infos.empty());
+    int mate_info_count = 0;
+    for (const auto& info : responder_ptr->infos) {
+      if (info.mate.has_value() && std::abs(*info.mate) < 100) {
+        ++mate_info_count;
+        VerifyMatePvEndsInCheckmate(tc.fen, info, /*exact_length=*/true);
+      }
+    }
+    EXPECT_GT(mate_info_count, 0);
+    const auto& last = responder_ptr->infos.back();
+    ASSERT_TRUE(last.mate.has_value());
+    EXPECT_EQ(*last.mate, 6);
+    if (!tc.expected_last_move.empty()) {
+      ASSERT_FALSE(last.pv.empty());
+      EXPECT_EQ(last.pv.back().ToString(false), tc.expected_last_move);
+    }
+  }
 }
 
 }  // namespace classic
@@ -553,6 +826,18 @@ struct SearchBoundsTestPeer {
   static bool ShouldStop(SearchWorker& worker, Node* node, bool is_root = false,
                          int repetitions = 0) {
     return worker.ShouldStopPickingHere(node, is_root, repetitions);
+  }
+
+  static void StoreMateProof(Search& search, uint64_t board_hash,
+                             GameResult res, int plies_left, Move best_move) {
+    search.mate_proof_cache_.Store(board_hash, res, plies_left, best_move);
+  }
+
+  static void SendInfo(Search& search) {
+    SharedMutex::Lock nodes_lock(search.nodes_mutex_);
+    Mutex::Lock counters_lock(search.counters_mutex_);
+    classic::IterationStats stats;
+    search.SendUciInfo(stats);
   }
 };
 
@@ -936,6 +1221,150 @@ TEST(DagClassicBoundsTest, RefineTerminalWaitsForUnvisitedCheckmate) {
   EXPECT_FLOAT_EQ(p->GetM(), 2.0f);
   EXPECT_TRUE(pl->WLDMInvariantsHold());
   EXPECT_TRUE(p->WLDMInvariantsHold());
+TEST(DagClassicBoundsTest, MateProofCacheHitAndEvictionPvEndsInCheckmate) {
+  // Position after 1. Kf2 Kh1 2. Ne3 Kh2 in the knights mate-6:
+  // White has forced mate in 4 (7 plies: e3f1 h2h1 f4h3 g4h3 g3g4 h3h2 f1g3#).
+  PositionHistory setup;
+  ChessBoard start_board;
+  int rule50 = 0;
+  int gameply = 1;
+  start_board.SetFromFen("8/8/8/5N2/5Np1/6P1/7k/5K2 w - - 0 1", &rule50,
+                         &gameply);
+  setup.Reset(start_board, rule50, gameply);
+  for (const std::string& uci : {"f1f2", "h2h1", "f5e3", "h1h2"}) {
+    Move m = ParseUciMoveOnBoard(setup.Last().GetBoard(),
+                                 setup.IsBlackToMove(), uci);
+    setup.Append(m);
+  }
+  const std::string fen_before_e3f1 = PositionToFen(setup.Last());
+
+  // Walk the exact 7-ply winning line e3f1 h2h1 f4h3 g4h3 g3g4 h3h2 f1g3# to
+  // collect hashes and STM moves for MateProofCache.
+  std::vector<uint64_t> hashes;
+  std::vector<Move> stm_moves;
+  for (const std::string& uci :
+       {"e3f1", "h2h1", "f4h3", "g4h3", "g3g4", "h3h2", "f1g3"}) {
+    hashes.push_back(setup.Last().GetBoard().Hash());
+    Move m = ParseUciMoveOnBoard(setup.Last().GetBoard(),
+                                 setup.IsBlackToMove(), uci);
+    stm_moves.push_back(m);
+    setup.Append(m);
+  }
+  ASSERT_TRUE(setup.Last().GetBoard().IsUnderCheck());
+  ASSERT_TRUE(setup.Last().GetBoard().GenerateLegalMoves().empty());
+
+  auto run_cache_leaf_test = [&](bool omit_middle_slot) {
+    NodeTree tree;
+    tree.ResetToPosition(fen_before_e3f1, {});
+    Node* root = tree.GetCurrentHead();
+    auto root_ln = std::make_shared<LowNode>(MoveList{stm_moves[0]});
+    root_ln->FinalizeScoreUpdate(0.0f, 0.0f, 7.0f, 1);
+    root->SetLowNode(root_ln);
+    root->TryStartScoreUpdate();
+    root->FinalizeScoreUpdate(0.0f, 0.0f, 8.0f, 1);
+
+    // Child e3f1 is a childless MateProofCache-hit leaf: Black loses in 6 plies
+    // -> Node has WHITE_WON (White wins) with m = 7.0f (score mate +4).
+    Node* leaf = root->Edges().GetOrSpawnNode(root);
+    leaf->MakeTerminal(GameResult::WHITE_WON, 7.0f, Terminal::EndOfGame);
+    leaf->TryStartScoreUpdate();
+    leaf->FinalizeScoreUpdate(1.0f, 0.0f, 7.0f, 1);
+    ASSERT_FALSE(leaf->HasChildren());
+
+    DummyBackend backend;
+    DagClassicOptions opts;
+    TranspositionTable tt;
+    auto responder = std::make_unique<CapturingUciResponder>();
+    auto* responder_ptr = responder.get();
+    Search search(tree, &backend, std::move(responder), {},
+                  std::chrono::steady_clock::now(),
+                  std::make_unique<classic::ChainedSearchStopper>(), false,
+                  false, opts.Get(), &tt, nullptr);
+
+    // Populate MateProofCache for plies 6..2 (ply 1 is handled by mate-in-1).
+    SearchBoundsTestPeer::StoreMateProof(search, hashes[1],
+                                         GameResult::BLACK_WON, 6,
+                                         stm_moves[1]);
+    SearchBoundsTestPeer::StoreMateProof(search, hashes[2],
+                                         GameResult::WHITE_WON, 5,
+                                         stm_moves[2]);
+    if (!omit_middle_slot) {
+      SearchBoundsTestPeer::StoreMateProof(search, hashes[3],
+                                           GameResult::BLACK_WON, 4,
+                                           stm_moves[3]);
+      SearchBoundsTestPeer::StoreMateProof(search, hashes[4],
+                                           GameResult::WHITE_WON, 3,
+                                           stm_moves[4]);
+    }
+    SearchBoundsTestPeer::StoreMateProof(search, hashes[5],
+                                         GameResult::BLACK_WON, 2,
+                                         stm_moves[5]);
+
+    SearchBoundsTestPeer::SendInfo(search);
+
+    ASSERT_EQ(responder_ptr->infos.size(), 1u);
+    const auto& info = responder_ptr->infos.front();
+    ASSERT_TRUE(info.mate.has_value());
+    EXPECT_EQ(*info.mate, 4);
+    VerifyMatePvEndsInCheckmate(fen_before_e3f1, info, /*exact_length=*/true);
+    EXPECT_EQ(info.pv.back().ToString(false), "f1g3");
+  };
+
+  run_cache_leaf_test(/*omit_middle_slot=*/false);
+  run_cache_leaf_test(/*omit_middle_slot=*/true);
+}
+
+TEST(DagClassicBoundsTest, BothMate6PositionsPvEndsInCheckmate) {
+  struct Case {
+    std::string fen;
+    std::vector<std::string> boosted;
+    std::string expected_last_move;
+  };
+  const std::vector<Case> cases = {
+      {"8/8/8/5N2/5Np1/6P1/7k/5K2 w - - 0 1",
+       {"f1f2", "f5e3", "e3f1", "f4h3", "g3g4", "f1g3"},
+       "f1g3"},
+      {"6k1/rP2b1p1/8/1K5R/8/8/8/3R4 w - - 0 50",
+       {"b7b8q", "b8a7", "d1d6", "h5h7", "h7e7", "d6d8", "d1d8", "d8f8",
+        "h5h8", "b8h8", "b8e8", "b8f8", "d1f1", "a7f2", "d1d7", "b5a5",
+        "b8b7", "a7b7", "d6d7", "f1f8", "h5f5", "a7a8", "d1h1", "a7e7"},
+       ""},
+  };
+
+  for (const auto& tc : cases) {
+    NodeTree tree;
+    tree.ResetToPosition(tc.fen, {});
+    GuidedEvalBackend backend(tc.boosted);
+    DagClassicOptions opts;
+    TranspositionTable tt;
+    auto responder = std::make_unique<CapturingUciResponder>();
+    auto* responder_ptr = responder.get();
+    auto stopper = std::make_unique<classic::ChainedSearchStopper>();
+    stopper->AddStopper(std::make_unique<classic::MateStopper>(6));
+    stopper->AddStopper(std::make_unique<classic::VisitsStopper>(60000, false));
+
+    Search search(tree, &backend, std::move(responder), {},
+                  std::chrono::steady_clock::now(), std::move(stopper), false,
+                  false, opts.Get(), &tt, nullptr);
+    search.RunBlocking(1);
+
+    ASSERT_FALSE(responder_ptr->infos.empty());
+    int mate_info_count = 0;
+    for (const auto& info : responder_ptr->infos) {
+      if (info.mate.has_value() && std::abs(*info.mate) < 100) {
+        ++mate_info_count;
+        VerifyMatePvEndsInCheckmate(tc.fen, info, /*exact_length=*/true);
+      }
+    }
+    EXPECT_GT(mate_info_count, 0);
+    const auto& last = responder_ptr->infos.back();
+    ASSERT_TRUE(last.mate.has_value());
+    EXPECT_EQ(*last.mate, 6);
+    if (!tc.expected_last_move.empty()) {
+      ASSERT_FALSE(last.pv.empty());
+      EXPECT_EQ(last.pv.back().ToString(false), tc.expected_last_move);
+    }
+  }
 }
 
 }  // namespace dag_classic
@@ -944,5 +1373,6 @@ TEST(DagClassicBoundsTest, RefineTerminalWaitsForUnvisitedCheckmate) {
 
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
+  lczero::InitializeMagicBitboards();
   return RUN_ALL_TESTS();
 }

@@ -373,11 +373,30 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
     if (per_pv_counters) uci_info.nodes = edge.GetN();
     bool flip = played_history_.IsBlackToMove();
     int depth = 0;
+    auto history = played_history_;
+    Node* last_node = nullptr;
     for (auto iter = edge; iter;
          iter = GetBestChildNoTemperature(iter.node(), depth), flip = !flip) {
       uci_info.pv.push_back(iter.GetMove(flip));
+      history.Append(iter.GetMove());
+      last_node = iter.node();
       if (!iter.node()) break;  // Last edge was dangling, cannot continue.
       depth += 1;
+    }
+    if (last_node && last_node->IsTerminal() && !last_node->IsTbTerminal() &&
+        last_node->GetWL() < 0.0f && !last_node->HasChildren() &&
+        static_cast<int>(std::round(last_node->GetM())) == 1) {
+      const auto& board = history.Last().GetBoard();
+      for (Move m : board.GenerateLegalMoves()) {
+        ChessBoard next = board;
+        next.ApplyMove(m);
+        next.Mirror();
+        if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
+          if (flip) m.Flip();
+          uci_info.pv.push_back(m);
+          break;
+        }
+      }
     }
   }
 

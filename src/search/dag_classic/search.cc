@@ -422,13 +422,28 @@ void Search::SendUciInfo(const classic::IterationStats& stats)
     bool flip = played_history_.IsBlackToMove();
     int depth = 0;
     auto history = played_history_;
+    Node* last_node = nullptr;
+    bool stopped_for_repetition = false;
     for (auto iter = edge; iter;
          iter = GetBestChildNoTemperature(iter.node(), depth), flip = !flip) {
       uci_info.pv.push_back(iter.GetMove(flip));
       history.Append(iter.GetMove());
+      last_node = iter.node();
       // Last edge was dangling or a draw by repetition, cannot continue.
-      if (!iter.node() || history.Last().GetRepetitions() >= 2) break;
+      if (!iter.node() || history.Last().GetRepetitions() >= 2) {
+        stopped_for_repetition = (iter.node() != nullptr);
+        break;
+      }
       depth += 1;
+    }
+    if (!stopped_for_repetition && last_node && last_node->IsTerminal() &&
+        !last_node->IsTbTerminal() && last_node->GetWL() != 0.0f) {
+      const int rem_plies =
+          static_cast<int>(std::round(last_node->GetM())) - 1;
+      if (rem_plies > 0) {
+        CompleteMatePv(history.Last().GetBoard(), flip, rem_plies,
+                       last_node->GetWL() < 0.0f, &uci_info.pv);
+      }
     }
   }
 
@@ -438,6 +453,158 @@ void Search::SendUciInfo(const classic::IterationStats& stats)
   }
 
   uci_responder_->OutputThinkingInfo(&uci_infos);
+}
+
+void Search::CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
+                            bool stm_wins, std::vector<Move>* pv) const {
+  if (rem_plies <= 0) return;
+  if (stm_wins != ((rem_plies & 1) == 1)) return;
+
+  auto find_mate_in_1 = [](const ChessBoard& b, Move* out) -> bool {
+    for (const Move& m : b.GenerateLegalMoves()) {
+      ChessBoard next = b;
+      next.ApplyMove(m);
+      next.Mirror();
+      if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
+        *out = m;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  int fallback_nodes = 0;
+  constexpr int kMaxFallbackNodes = 20000;
+  std::function<bool(const ChessBoard&, int, bool, std::vector<Move>*)>
+      solve_mate = [&](const ChessBoard& b, int plies, bool att_to_move,
+                       std::vector<Move>* line) -> bool {
+    if (plies <= 0 || ++fallback_nodes > kMaxFallbackNodes) return false;
+    Move mate1;
+    if (att_to_move && find_mate_in_1(b, &mate1)) {
+      line->push_back(mate1);
+      return true;
+    }
+    if (plies == 1) return false;
+
+    const auto legal = b.GenerateLegalMoves();
+    if (legal.empty()) return !att_to_move && b.IsUnderCheck();
+
+    // 1. Follow MateProofCache's stored best move first (O(plies) fast path).
+    GameResult cached_res = GameResult::UNDECIDED;
+    int cached_plies = 0;
+    uint16_t cached_move_raw = 0;
+    if (mate_proof_cache_.Probe(b.Hash(), &cached_res, &cached_plies,
+                                &cached_move_raw) &&
+        cached_res ==
+            (att_to_move ? GameResult::WHITE_WON : GameResult::BLACK_WON) &&
+        cached_plies <= plies && cached_move_raw != 0) {
+      for (const Move& m : legal) {
+        if (m.raw_data() == cached_move_raw) {
+          ChessBoard next = b;
+          next.ApplyMove(m);
+          next.Mirror();
+          std::vector<Move> sub;
+          if (solve_mate(next, cached_plies - 1, !att_to_move, &sub)) {
+            line->push_back(m);
+            line->insert(line->end(), sub.begin(), sub.end());
+            return true;
+          }
+          break;
+        }
+      }
+    }
+
+    // 2. Bounded fallback if an intermediate MateProofCache slot was evicted.
+    if (att_to_move) {
+      // Pass 1: prefer children that hit MateProofCache directly.
+      std::vector<std::pair<int, size_t>> cached_children;
+      std::vector<size_t> checking_children;
+      std::vector<size_t> other_children;
+      for (size_t i = 0; i < legal.size(); ++i) {
+        ChessBoard next = b;
+        next.ApplyMove(legal[i]);
+        next.Mirror();
+        GameResult cr = GameResult::UNDECIDED;
+        int cp = 0;
+        if (mate_proof_cache_.Probe(next.Hash(), &cr, &cp) &&
+            cr == GameResult::BLACK_WON && cp <= plies - 1) {
+          cached_children.emplace_back(cp, i);
+        } else if (next.IsUnderCheck()) {
+          checking_children.push_back(i);
+        } else {
+          other_children.push_back(i);
+        }
+      }
+      std::sort(cached_children.begin(), cached_children.end());
+      for (const auto& [cp, idx] : cached_children) {
+        ChessBoard next = b;
+        next.ApplyMove(legal[idx]);
+        next.Mirror();
+        std::vector<Move> sub;
+        if (solve_mate(next, cp, false, &sub)) {
+          line->push_back(legal[idx]);
+          line->insert(line->end(), sub.begin(), sub.end());
+          return true;
+        }
+      }
+      for (size_t idx : checking_children) {
+        ChessBoard next = b;
+        next.ApplyMove(legal[idx]);
+        next.Mirror();
+        std::vector<Move> sub;
+        if (solve_mate(next, plies - 1, false, &sub)) {
+          line->push_back(legal[idx]);
+          line->insert(line->end(), sub.begin(), sub.end());
+          return true;
+        }
+      }
+      for (size_t idx : other_children) {
+        ChessBoard next = b;
+        next.ApplyMove(legal[idx]);
+        next.Mirror();
+        std::vector<Move> sub;
+        if (solve_mate(next, plies - 1, false, &sub)) {
+          line->push_back(legal[idx]);
+          line->insert(line->end(), sub.begin(), sub.end());
+          return true;
+        }
+      }
+      return false;
+    } else {
+      // Defender: all legal moves must lose within plies - 1; pick the longest
+      // resisting reply.
+      std::vector<Move> best_line;
+      Move best_move;
+      bool has_best = false;
+      for (const Move& m : legal) {
+        ChessBoard next = b;
+        next.ApplyMove(m);
+        next.Mirror();
+        std::vector<Move> sub;
+        if (!solve_mate(next, plies - 1, true, &sub)) {
+          return false;
+        }
+        if (!has_best || sub.size() > best_line.size()) {
+          has_best = true;
+          best_move = m;
+          best_line = std::move(sub);
+        }
+      }
+      if (!has_best) return false;
+      line->push_back(best_move);
+      line->insert(line->end(), best_line.begin(), best_line.end());
+      return true;
+    }
+  };
+
+  std::vector<Move> suffix;
+  if (solve_mate(board, rem_plies, stm_wins, &suffix)) {
+    for (Move m : suffix) {
+      if (flip) m.Flip();
+      pv->push_back(m);
+      flip = !flip;
+    }
+  }
 }
 
 // Decides whether anything important changed in stats and new info should be
@@ -2113,8 +2280,6 @@ void SearchWorker::ExtendNode(NodeToProcess& picked_node) {
         if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
           // In dag_classic, Node::m_ includes the edge ply (checkmate leaf =
           // 1.0f), so a node whose side to move mates in 1 ply has m_ = 2.0f.
-          search_->mate_proof_cache_.Store(board.Hash(), GameResult::WHITE_WON,
-                                           1);
           node->MakeTerminal(GameResult::BLACK_WON, 2.0f, Terminal::EndOfGame);
           return;
         }
@@ -2518,11 +2683,38 @@ void SearchWorker::DoBackupUpdateSingleNode(
           pl->GetWL() != 0.0f && history_len >= path_size && path_idx >= 0) {
         const Position& p_pos = node_to_process.history.GetPositionAt(
             history_len - path_size + path_idx);
+        const bool stm_wins = pl->GetWL() > 0.0f;
         const GameResult low_res =
-            pl->GetWL() > 0.0f ? GameResult::WHITE_WON : GameResult::BLACK_WON;
-        search_->mate_proof_cache_.Store(
-            p_pos.GetBoard().Hash(), low_res,
-            static_cast<int>(std::round(pl->GetM())));
+            stm_wins ? GameResult::WHITE_WON : GameResult::BLACK_WON;
+        const int plies = static_cast<int>(std::round(pl->GetM()));
+        if (plies >= 2) {
+          Move best_move;
+          float best_edge_m = stm_wins ? std::numeric_limits<float>::infinity()
+                                       : -1.0f;
+          for (const auto& edge : p->Edges()) {
+            if (edge.GetN() == 0 || !edge.IsTerminal() || edge.IsTbTerminal()) {
+              continue;
+            }
+            const float em = edge.GetM(0.0f);
+            if (stm_wins) {
+              if (edge.GetBounds().first == GameResult::WHITE_WON &&
+                  em < best_edge_m) {
+                best_edge_m = em;
+                best_move = edge.GetMove();
+              }
+            } else {
+              if (edge.GetBounds().second == GameResult::BLACK_WON &&
+                  em > best_edge_m) {
+                best_edge_m = em;
+                best_move = edge.GetMove();
+              }
+            }
+          }
+          if (!best_move.is_null()) {
+            search_->mate_proof_cache_.Store(p_pos.GetBoard().Hash(), low_res,
+                                             plies, best_move);
+          }
+        }
       }
     } else {
       update_parent_bounds = false;

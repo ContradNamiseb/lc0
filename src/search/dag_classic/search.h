@@ -121,6 +121,10 @@ class Search {
   void MaybeOutputInfo(const classic::IterationStats& stats);
   // Requires nodes_mutex_ to be held.
   void SendUciInfo(const classic::IterationStats& stats);
+  // Cold-path PV completion for childless EndOfGame mate leaves (1-ply mate-in-1
+  // leaves and MateProofCache hits).
+  void CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
+                      bool stm_wins, std::vector<Move>* pv) const;
   // Sets stop to true and notifies watchdog thread.
   void FireStopInternal();
 
@@ -209,56 +213,110 @@ class Search {
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
 
-  // Lock-free position-only EndOfGame mate proof cache (65536 slots = 512 KiB).
-  // Stores proven cycle-free checkmate distances keyed by full ChessBoard::Hash
-  // so history-independent endgame transpositions reuse exact mate proofs.
+  // Lock-free 4-way set-associative position-only EndOfGame mate proof cache
+  // (16384 sets x 4 ways = 65536 slots = 512 KiB). Stores proven cycle-free
+  // checkmate distances and best moves keyed by ChessBoard::Hash so
+  // history-independent endgame transpositions reuse exact mate proofs and
+  // UCI PV extraction can reconstruct full mating lines.
   class MateProofCache {
    public:
-    static constexpr size_t kSize = 1u << 16;
-    static constexpr size_t kMask = kSize - 1;
+    static constexpr size_t kNumSets = 1u << 14;
+    static constexpr size_t kSetMask = kNumSets - 1;
+    static constexpr size_t kWays = 4;
+    static constexpr size_t kSize = kNumSets * kWays;
+
+    // Packing (64-bit atomic, single-word tear-free):
+    //   bits 23..63 (41 bits): tag = (board_hash >> 23) ^ ((board_hash >> 14) & 0x1FF)
+    //   bit  22     ( 1 bit ): is_white_won (1 = WHITE_WON, 0 = BLACK_WON)
+    //   bits 15..21 ( 7 bits): plies_left (2..120; 0 = empty slot)
+    //   bits  0..14 (15 bits): best_move.raw_data() (STM perspective)
+    static constexpr uint64_t kMoveMask = 0x7FFFull;
+    static constexpr uint64_t kPliesMask = 0x7Full;
 
     MateProofCache() : entries_(kSize) {
       for (auto& e : entries_) e.store(0, std::memory_order_relaxed);
     }
 
-    void Store(uint64_t board_hash, GameResult low_result, int plies_left) {
+    static uint64_t MakeTag(uint64_t board_hash) {
+      return (board_hash >> 23) ^ ((board_hash >> 14) & 0x1FFull);
+    }
+
+    void Store(uint64_t board_hash, GameResult low_result, int plies_left,
+               Move best_move) {
       if (low_result != GameResult::WHITE_WON &&
           low_result != GameResult::BLACK_WON) {
         return;
       }
-      if (plies_left < 0 || plies_left > 120) return;
+      // plies_left == 1 is already detected directly by 1-ply mate-in-1 check
+      // in ExtendNode and PV completion; skip caching it so deeper mate proofs
+      // are not evicted.
+      if (plies_left < 2 || plies_left > 120) return;
       // Invariant: in dag_classic LowNode plies, WHITE_WON (stm wins) is
-      // always odd (1, 3, 5, ...) and BLACK_WON (stm loses) is always even
+      // always odd (3, 5, ...) and BLACK_WON (stm loses) is always even
       // (2, 4, 6, ...).
-      assert((low_result == GameResult::WHITE_WON) == ((plies_left & 1) == 1));
-      if ((low_result == GameResult::WHITE_WON) != ((plies_left & 1) == 1)) {
-        return;
+      const bool is_white_won = (low_result == GameResult::WHITE_WON);
+      assert(is_white_won == ((plies_left & 1) == 1));
+      if (is_white_won != ((plies_left & 1) == 1)) return;
+      const uint64_t move_raw = best_move.raw_data();
+      assert(move_raw != 0 && (move_raw & ~kMoveMask) == 0);
+      if (move_raw == 0 || (move_raw & ~kMoveMask) != 0) return;
+
+      const uint64_t tag = MakeTag(board_hash);
+      const uint64_t packed =
+          (tag << 23) | (static_cast<uint64_t>(is_white_won) << 22) |
+          (static_cast<uint64_t>(plies_left) << 15) | move_raw;
+
+      const size_t base = (board_hash & kSetMask) * kWays;
+      size_t victim = base;
+      int worst_plies = -1;
+      for (size_t w = 0; w < kWays; ++w) {
+        const uint64_t prev = entries_[base + w].load(std::memory_order_relaxed);
+        if (prev == 0) {
+          entries_[base + w].store(packed, std::memory_order_release);
+          return;
+        }
+        if ((prev >> 23) == tag) {
+          const bool prev_win = ((prev >> 22) & 1ull) != 0;
+          assert(prev_win == is_white_won);
+          if (prev_win != is_white_won) return;
+          const int prev_plies = static_cast<int>((prev >> 15) & kPliesMask);
+          if (prev_plies <= plies_left) return;
+          entries_[base + w].store(packed, std::memory_order_release);
+          return;
+        }
+        // Prefer evicting the longest-distance mate so shorter PV suffixes
+        // remain resident.
+        const int prev_plies = static_cast<int>((prev >> 15) & kPliesMask);
+        if (prev_plies > worst_plies) {
+          worst_plies = prev_plies;
+          victim = base + w;
+        }
       }
-      const uint64_t tag = board_hash >> 16;
-      const uint64_t res_code =
-          (low_result == GameResult::WHITE_WON) ? 1ull : 2ull;
-      auto& slot = entries_[board_hash & kMask];
-      const uint64_t prev = slot.load(std::memory_order_relaxed);
-      if (prev != 0 && (prev >> 16) == tag && ((prev >> 14) & 3ull) == res_code) {
-        const int prev_plies = static_cast<int>((prev >> 6) & 0xFFull);
-        if (prev_plies <= plies_left) return;
-      }
-      const uint64_t packed = (tag << 16) | (res_code << 14) |
-                              (static_cast<uint64_t>(plies_left) << 6);
-      slot.store(packed, std::memory_order_release);
+      entries_[victim].store(packed, std::memory_order_release);
     }
 
-    bool Probe(uint64_t board_hash, GameResult* low_result,
-               int* plies_left) const {
-      const uint64_t entry =
-          entries_[board_hash & kMask].load(std::memory_order_acquire);
-      if (entry == 0) return false;
-      const uint64_t res_code = (entry >> 14) & 3ull;
-      if (res_code == 0 || (entry >> 16) != (board_hash >> 16)) return false;
-      *low_result =
-          (res_code == 1ull) ? GameResult::WHITE_WON : GameResult::BLACK_WON;
-      *plies_left = static_cast<int>((entry >> 6) & 0xFFull);
-      return true;
+    bool Probe(uint64_t board_hash, GameResult* low_result, int* plies_left,
+               uint16_t* best_move_raw = nullptr) const {
+      const uint64_t tag = MakeTag(board_hash);
+      const size_t base = (board_hash & kSetMask) * kWays;
+      for (size_t w = 0; w < kWays; ++w) {
+        const uint64_t entry =
+            entries_[base + w].load(std::memory_order_acquire);
+        if (entry == 0) continue;
+        if ((entry >> 23) == tag) {
+          const int plies = static_cast<int>((entry >> 15) & kPliesMask);
+          if (plies < 2) continue;
+          const bool is_white_won = ((entry >> 22) & 1ull) != 0;
+          *low_result =
+              is_white_won ? GameResult::WHITE_WON : GameResult::BLACK_WON;
+          *plies_left = plies;
+          if (best_move_raw) {
+            *best_move_raw = static_cast<uint16_t>(entry & kMoveMask);
+          }
+          return true;
+        }
+      }
+      return false;
     }
 
    private:
