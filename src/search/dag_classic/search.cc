@@ -2047,6 +2047,25 @@ void SearchWorker::ExtendNode(NodeToProcess& picked_node) {
     if (picked_node.repetitions >= 2) {
       // Not a real terminal, set low node.
     }
+    // Fast 1-ply mate-in-1 detection: if side to move can deliver immediate
+    // checkmate, the parent lost in 1 ply without needing an NN eval or child
+    // expansion.
+    else if ([&]() {
+               for (const Move& move : legal_moves) {
+                 ChessBoard next = board;
+                 next.ApplyMove(move);
+                 next.Mirror();
+                 if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
+                   return true;
+                 }
+               }
+               return false;
+             }()) {
+      // In dag_classic, Node::m_ includes the edge ply (checkmate leaf = 1.0f),
+      // so a node whose side to move mates in 1 ply has Node::m_ = 2.0f.
+      node->MakeTerminal(GameResult::BLACK_WON, 2.0f, Terminal::EndOfGame);
+      return;
+    }
     // Neither by-position or by-rule termination, but maybe it's a TB
     // position.
     else if (search_->syzygy_tb_ && !search_->root_is_in_dtz_ &&

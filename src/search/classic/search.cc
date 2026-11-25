@@ -1961,6 +1961,20 @@ void SearchWorker::ExtendNode(Node* node, int depth,
       return;
     }
 
+    // Fast 1-ply mate-in-1 detection: if side to move can deliver immediate
+    // checkmate, the parent lost in 1 ply without needing an NN eval or child
+    // expansion.
+    for (const Move& move : legal_moves) {
+      ChessBoard next = board;
+      next.ApplyMove(move);
+      next.Mirror();
+      if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
+        node->MakeTerminal(GameResult::BLACK_WON, 1.0f,
+                           Node::Terminal::EndOfGame);
+        return;
+      }
+    }
+
     // Neither by-position or by-rule termination, but maybe it's a TB position.
     if (search_->syzygy_tb_ && !search_->root_is_in_dtz_ &&
         board.castlings().no_legal_castle() &&
