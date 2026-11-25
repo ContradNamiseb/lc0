@@ -208,6 +208,57 @@ class Search {
 
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
+
+  // Lock-free position-only EndOfGame mate proof cache (65536 slots = 512 KiB).
+  // Stores proven cycle-free checkmate distances keyed by full ChessBoard::Hash
+  // so history-independent endgame transpositions reuse exact mate proofs.
+  class MateProofCache {
+   public:
+    static constexpr size_t kSize = 1u << 16;
+    static constexpr size_t kMask = kSize - 1;
+
+    MateProofCache() : entries_(kSize) {
+      for (auto& e : entries_) e.store(0, std::memory_order_relaxed);
+    }
+
+    void Store(uint64_t board_hash, GameResult low_result, int plies_left) {
+      if (low_result != GameResult::WHITE_WON &&
+          low_result != GameResult::BLACK_WON) {
+        return;
+      }
+      if (plies_left < 0 || plies_left > 120) return;
+      const uint64_t tag = board_hash >> 16;
+      const uint64_t res_code =
+          (low_result == GameResult::WHITE_WON) ? 1ull : 2ull;
+      auto& slot = entries_[board_hash & kMask];
+      const uint64_t prev = slot.load(std::memory_order_relaxed);
+      if (prev != 0 && (prev >> 16) == tag && ((prev >> 14) & 3ull) == res_code) {
+        const int prev_plies = static_cast<int>((prev >> 6) & 0xFFull);
+        if (prev_plies <= plies_left) return;
+      }
+      const uint64_t packed = (tag << 16) | (res_code << 14) |
+                              (static_cast<uint64_t>(plies_left) << 6);
+      slot.store(packed, std::memory_order_release);
+    }
+
+    bool Probe(uint64_t board_hash, GameResult* low_result,
+               int* plies_left) const {
+      const uint64_t entry =
+          entries_[board_hash & kMask].load(std::memory_order_acquire);
+      if (entry == 0) return false;
+      const uint64_t res_code = (entry >> 14) & 3ull;
+      if (res_code == 0 || (entry >> 16) != (board_hash >> 16)) return false;
+      *low_result =
+          (res_code == 1ull) ? GameResult::WHITE_WON : GameResult::BLACK_WON;
+      *plies_left = static_cast<int>((entry >> 6) & 0xFFull);
+      return true;
+    }
+
+   private:
+    std::vector<std::atomic<uint64_t>> entries_;
+  };
+  MateProofCache mate_proof_cache_;
+
   friend class SearchWorker;
   friend struct SearchBoundsTestPeer;
 };

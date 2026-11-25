@@ -2101,67 +2101,83 @@ void SearchWorker::ExtendNode(NodeToProcess& picked_node) {
       return;
     }
 
-    // Handle repetition draws as pseudo-terminals.
-    if (picked_node.repetitions >= 2) {
-      // Not a real terminal, set low node.
-    }
-    // Fast 1-ply mate-in-1 detection: if side to move can deliver immediate
-    // checkmate, the parent lost in 1 ply without needing an NN eval or child
-    // expansion.
-    else if ([&]() {
-               for (const Move& move : legal_moves) {
-                 ChessBoard next = board;
-                 next.ApplyMove(move);
-                 next.Mirror();
-                 if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
-                   return true;
-                 }
-               }
-               return false;
-             }()) {
-      // In dag_classic, Node::m_ includes the edge ply (checkmate leaf = 1.0f),
-      // so a node whose side to move mates in 1 ply has Node::m_ = 2.0f.
-      node->MakeTerminal(GameResult::BLACK_WON, 2.0f, Terminal::EndOfGame);
-      return;
-    }
-    // Neither by-position or by-rule termination, but maybe it's a TB
-    // position.
-    else if (search_->syzygy_tb_ && !search_->root_is_in_dtz_ &&
-             board.castlings().no_legal_castle() &&
-             (board.ours() | board.theirs()).count() <=
-                 search_->syzygy_tb_->max_cardinality()) {
-      const int cnt50 = history.Last().GetRule50Ply();
-      if (cnt50 == 0) {
-        ProbeState state;
-        const WDLScore wdl =
-            search_->syzygy_tb_->probe_wdl(history.Last(), &state);
-        // Only fail state means the WDL is wrong, probe_wdl may produce correct
-        // result with a stat other than OK.
-        if (state != FAIL) {
-          search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-          // If the colors seem backwards, check the checkmate check above.
-          if (wdl == WDL_WIN) {
-            tb_soft_result = GameResult::BLACK_WON;
-          } else if (wdl == WDL_LOSS) {
-            tb_soft_result = GameResult::WHITE_WON;
-          } else {  // Cursed wins and blessed losses count as draws.
-            // TB nodes don't have NN evaluation, assign M from parent node.
-            float m = 0.0f;
-            if (path.size() > 1) {
-              auto parent = std::get<0>(path[path.size() - 2]);
-              m = std::max(0.0f, parent->GetM() - 1.0f);
-            }
-            node->MakeTerminal(GameResult::DRAW, m, Terminal::Tablebase);
-            return;
-          }
+    // Handle repetition draws as pseudo-terminals (fall through to LowNode).
+    if (picked_node.repetitions < 2) {
+      // Fast 1-ply mate-in-1 detection: if side to move can deliver immediate
+      // checkmate, the parent lost in 1 ply without needing an NN eval or child
+      // expansion.
+      for (const Move& move : legal_moves) {
+        ChessBoard next = board;
+        next.ApplyMove(move);
+        next.Mirror();
+        if (next.IsUnderCheck() && next.GenerateLegalMoves().empty()) {
+          // In dag_classic, Node::m_ includes the edge ply (checkmate leaf =
+          // 1.0f), so a node whose side to move mates in 1 ply has m_ = 2.0f.
+          search_->mate_proof_cache_.Store(board.Hash(), GameResult::WHITE_WON,
+                                           1);
+          node->MakeTerminal(GameResult::BLACK_WON, 2.0f, Terminal::EndOfGame);
+          return;
         }
-      } else {
-        ProbeState state;
-        const int dtz = search_->syzygy_tb_->probe_dtz(history.Last(), &state);
-        if (state != FAIL && dtz != 0 && std::abs(dtz) + cnt50 <= 99) {
-          search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-          tb_soft_result =
-              (dtz > 0) ? GameResult::BLACK_WON : GameResult::WHITE_WON;
+      }
+
+      // Position-only EndOfGame mate proof cache lookup for deeper
+      // transpositions (path.size() >= 3 keeps root children expandable for
+      // full PV and terminal refinement). Sound under FIDE rules when no
+      // repetition has occurred since the last zeroing move and
+      // cnt50 + plies <= 99.
+      if (path.size() >= 3 && !history.DidRepeatSinceLastZeroingMove()) {
+        GameResult cached_low_res = GameResult::UNDECIDED;
+        int cached_plies = 0;
+        if (search_->mate_proof_cache_.Probe(board.Hash(), &cached_low_res,
+                                             &cached_plies) &&
+            history.Last().GetRule50Ply() + cached_plies <= 99) {
+          node->MakeTerminal(-cached_low_res,
+                             static_cast<float>(cached_plies + 1),
+                             Terminal::EndOfGame);
+          return;
+        }
+      }
+
+      // Neither by-position or by-rule termination, but maybe it's a TB
+      // position.
+      if (search_->syzygy_tb_ && !search_->root_is_in_dtz_ &&
+          board.castlings().no_legal_castle() &&
+          (board.ours() | board.theirs()).count() <=
+              search_->syzygy_tb_->max_cardinality()) {
+        const int cnt50 = history.Last().GetRule50Ply();
+        if (cnt50 == 0) {
+          ProbeState state;
+          const WDLScore wdl =
+              search_->syzygy_tb_->probe_wdl(history.Last(), &state);
+          // Only fail state means the WDL is wrong, probe_wdl may produce
+          // correct result with a stat other than OK.
+          if (state != FAIL) {
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            // If the colors seem backwards, check the checkmate check above.
+            if (wdl == WDL_WIN) {
+              tb_soft_result = GameResult::BLACK_WON;
+            } else if (wdl == WDL_LOSS) {
+              tb_soft_result = GameResult::WHITE_WON;
+            } else {  // Cursed wins and blessed losses count as draws.
+              // TB nodes don't have NN evaluation, assign M from parent node.
+              float m = 0.0f;
+              if (path.size() > 1) {
+                auto parent = std::get<0>(path[path.size() - 2]);
+                m = std::max(0.0f, parent->GetM() - 1.0f);
+              }
+              node->MakeTerminal(GameResult::DRAW, m, Terminal::Tablebase);
+              return;
+            }
+          }
+        } else {
+          ProbeState state;
+          const int dtz =
+              search_->syzygy_tb_->probe_dtz(history.Last(), &state);
+          if (state != FAIL && dtz != 0 && std::abs(dtz) + cnt50 <= 99) {
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            tb_soft_result =
+                (dtz > 0) ? GameResult::BLACK_WON : GameResult::WHITE_WON;
+          }
         }
       }
     }
@@ -2444,6 +2460,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
   }
 
   // Backup V value up to a root. After 1 visit, V = Q.
+  const int history_len = node_to_process.history.GetLength();
+  const int path_size = static_cast<int>(path.size());
+  int path_idx = path_size - 1;
   for (auto it = path.crbegin(); it != path.crend();
        /* ++it in the body */) {
     n->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
@@ -2464,6 +2483,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
     // Nothing left to do without ancestors to update.
     if (++it == path.crend()) break;
+    --path_idx;
     auto [p, pr, pm] = *it;
     const auto& pl = p->GetLowNode();
 
@@ -2492,6 +2512,17 @@ void SearchWorker::DoBackupUpdateSingleNode(
             MaybeSetBounds(p, m, &n_to_fix, &v_delta, &d_delta, &m_delta);
       } else {
         update_parent_bounds = MaybeRefineTerminal(p, pl);
+      }
+      if (update_parent_bounds && pl->IsTerminal() &&
+          pl->GetTerminalType() == Terminal::EndOfGame &&
+          pl->GetWL() != 0.0f && history_len >= path_size && path_idx >= 0) {
+        const Position& p_pos = node_to_process.history.GetPositionAt(
+            history_len - path_size + path_idx);
+        const GameResult low_res =
+            pl->GetWL() > 0.0f ? GameResult::WHITE_WON : GameResult::BLACK_WON;
+        search_->mate_proof_cache_.Store(
+            p_pos.GetBoard().Hash(), low_res,
+            static_cast<int>(std::round(pl->GetM())));
       }
     } else {
       update_parent_bounds = false;
