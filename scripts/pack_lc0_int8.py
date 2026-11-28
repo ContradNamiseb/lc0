@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pack a calibrated W8A8 Static INT8 Transformer or SE-ResNet into native Lc0 .pb.gz format for SYCL INT8.
+"""Pack a calibrated W8A8 Static INT8 Transformer or SE-ResNet into native Lc0 .pb.gz format.
 
-Uses the INT8 quantization slots in proto/net.proto:
+Uses the INT8 quantization slots in proto/net.proto and sets min_version 0.34.0:
   - Weights::Layer::Encoding::INT8 = 5 (raw signed int8 bytes, 1 byte/weight)
   - MHA fields 13..20: q/k/v/dense_w_scales (FLOAT32 Layer) + qkv/dense act_scale (float) & act_zp (uint32)
   - FFN fields 5..10 : dense1/dense2_w_scales (FLOAT32 Layer) + dense1/dense2 act_scale (float) & act_zp (uint32)
@@ -86,6 +86,25 @@ def _field_varint(field_num: int, val: int) -> bytes:
 
 def _field_float(field_num: int, val: float) -> bytes:
     return _encode_varint((field_num << 3) | 5) + struct.pack("<f", float(val))
+
+
+def _encode_engine_version(major: int, minor: int, patch: int) -> bytes:
+    """Encode EngineVersion proto (major=1, minor=2, patch=3)."""
+    return (
+        _field_varint(1, major)
+        + _field_varint(2, minor)
+        + _field_varint(3, patch)
+    )
+
+
+def _write_deterministic_gzip(out_path: str, payload: bytes) -> None:
+    """Write gzip with zeroed header mtime and empty filename for byte-identical outputs."""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as raw_f:
+        with gzip.GzipFile(
+            filename="", mode="wb", fileobj=raw_f, compresslevel=6, mtime=0
+        ) as gz_f:
+            gz_f.write(payload)
 
 
 def _encode_layer_int8(w_row_major_i8: np.ndarray) -> bytes:
@@ -240,13 +259,19 @@ def pack_residual_int8_pb_gz(src_pb_path: str, blocks_q: list, out_pb_path: str)
 
     out_net = bytearray()
     weights_payload = None
+    wrote_min_version = False
     for fnum, wtype, raw, payload in _iter_proto_fields(net_bytes):
-        if fnum == 10 and wtype == 2:
+        if fnum == 3 and wtype == 2:
+            out_net.extend(_field_bytes(3, _encode_engine_version(0, 34, 0)))
+            wrote_min_version = True
+        elif fnum == 10 and wtype == 2:
             weights_payload = payload
         else:
             out_net.extend(raw)
     if weights_payload is None:
         raise RuntimeError(f"Source {src_pb_path} has no Weights field (10).")
+    if not wrote_min_version:
+        out_net.extend(_field_bytes(3, _encode_engine_version(0, 34, 0)))
 
     out_weights = bytearray()
     blk_seen = 0
@@ -275,9 +300,7 @@ def pack_residual_int8_pb_gz(src_pb_path: str, blocks_q: list, out_pb_path: str)
         raise RuntimeError(f"Residual block count mismatch: pb.gz had {blk_seen}, ONNX had {len(blocks_q)}")
 
     out_net.extend(_field_bytes(10, bytes(out_weights)))
-    os.makedirs(os.path.dirname(os.path.abspath(out_pb_path)), exist_ok=True)
-    with gzip.open(out_pb_path, "wb", compresslevel=6) as f:
-        f.write(bytes(out_net))
+    _write_deterministic_gzip(out_pb_path, bytes(out_net))
 
     src_mb = os.path.getsize(src_pb_path) / 1e6
     dst_mb = os.path.getsize(out_pb_path) / 1e6
@@ -293,13 +316,19 @@ def pack_int8_pb_gz(src_pb_path: str, encoders_q: list, out_pb_path: str) -> Non
     # Parse top-level Net, locating Weights (field 10)
     out_net = bytearray()
     weights_payload = None
+    wrote_min_version = False
     for fnum, wtype, raw, payload in _iter_proto_fields(net_bytes):
-        if fnum == 10 and wtype == 2:
+        if fnum == 3 and wtype == 2:
+            out_net.extend(_field_bytes(3, _encode_engine_version(0, 34, 0)))
+            wrote_min_version = True
+        elif fnum == 10 and wtype == 2:
             weights_payload = payload
         else:
             out_net.extend(raw)
     if weights_payload is None:
         raise RuntimeError(f"Source {src_pb_path} has no Weights field (10).")
+    if not wrote_min_version:
+        out_net.extend(_field_bytes(3, _encode_engine_version(0, 34, 0)))
 
     # Parse Weights, rewriting each repeated EncoderLayer (field 27) in order
     out_weights = bytearray()
@@ -366,9 +395,7 @@ def pack_int8_pb_gz(src_pb_path: str, encoders_q: list, out_pb_path: str) -> Non
         raise RuntimeError(f"Encoder count mismatch: pb.gz had {enc_seen}, ONNX had {len(encoders_q)}")
 
     out_net.extend(_field_bytes(10, bytes(out_weights)))
-    os.makedirs(os.path.dirname(os.path.abspath(out_pb_path)), exist_ok=True)
-    with gzip.open(out_pb_path, "wb", compresslevel=6) as f:
-        f.write(bytes(out_net))
+    _write_deterministic_gzip(out_pb_path, bytes(out_net))
 
     src_mb = os.path.getsize(src_pb_path) / 1e6
     dst_mb = os.path.getsize(out_pb_path) / 1e6
