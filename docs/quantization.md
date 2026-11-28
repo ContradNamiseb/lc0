@@ -146,12 +146,12 @@ edits the protobuf directly (no `protoc` needed) and leaves every other layer
 byte-for-byte unchanged. The `net.proto` fields are:
 
 - `Weights.Layer.Encoding.INT8 = 5`: raw signed bytes, one per weight.
-- `Weights.MHA` fields 13–20: per-channel weight scales for Q, K, V and the
-  output projection, and the activation scale and zero point of the QKV input
-  and the output-projection input.
-- `Weights.FFN` fields 5–10: the same for the two feed-forward layers.
-- `Weights.ConvBlock` fields 7–9: per-channel weight scales, and the input
-  activation scale and zero point.
+- `Weights.Layer.scales` (field 6, packed repeated float): per-output-row
+  weight scales (`value = int8 * scales[row]`).
+- `Weights.int8_calibration` (field 103): `Int8Calibration` containing one
+  `Int8Site` per quantized layer (`block`, `kind` such as `ATTN_IN`/`FFN_IN`/
+  `RESIDUAL_CONV1`, and uniform per-input-channel `FLOAT32` `Layer` vectors `r`
+  and `m` encoding `1 / act_scale` and `(128 - act_zp) * act_scale`).
 
 The file-level `weights_encoding` stays `LINEAR16`, because only some layers
 are INT8, so `lc0 describenet` reports these nets exactly like their FP

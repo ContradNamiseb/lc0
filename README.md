@@ -8,10 +8,12 @@ on `lc0 0.34.0` or later decode the INT8 weights to FP32 per layer on load. The
 nets were not retrained: they come from post-training quantization, calibrated
 on 1,024 positions from real lc0 games.
 
-**Compatibility:** these files carry `min_version 0.34.0` and use `Encoding::INT8 = 5`.
-Older releases (`v0.32.1`, `v0.33.0-rc0`) refuse them with a version error;
-builds from `0.34.0` onward with the INT8 decode run them on every backend
-(dequantizing INT8 weights per output channel to FP32 on load). `feature/blas-int8`
+**Compatibility:** these files carry `min_version 0.34.0`, store INT8 weights with
+`Encoding::INT8 = 5` and per-row `Layer.scales` (field 6), and record activation
+calibration in `Weights.int8_calibration` (field 103). Older releases
+(`v0.32.1`, `v0.33.0-rc0`) refuse them with a version error; builds from `0.34.0`
+onward with the INT8 decode run them on every backend (dequantizing INT8 weights
+per output channel to FP32 on load). `feature/blas-int8`
 (and [`feature/sycl-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/sycl-int8))
 run them in W8A8 INT8.
 
