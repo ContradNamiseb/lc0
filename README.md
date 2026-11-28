@@ -96,14 +96,15 @@ with the SYCL INT8 nets yet (see the CPU FastChess match results below).
 ### On the CPU
 
 The [`feature/blas-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/blas-int8)
-branch runs the same files in INT8 on the CPU with `--backend=blas` or
-`--backend=eigen`. On x86-64 CPUs with AVX-512 VNNI or AVX-VNNI it uses custom
+branch runs the same files in INT8 on the CPU with `--backend=blas-auto` or
+`--backend=eigen-auto` (plain `--backend=blas` and `--backend=eigen` force FP32).
+On x86-64 CPUs with AVX-512 VNNI or AVX-VNNI it uses custom
 runtime-dispatched VNNI kernels by default (no MKL required), and falls back to
 FP32 when VNNI is unavailable (MKL INT8 `cblas_gemm_s8u8s32` saturates without
 VNNI and is used only on VNNI CPUs whose build lacks compiled VNNI kernels;
-selectable with `--backend-opts=int8_kernel=auto|vnni|avx512|avx|mkl`).
+selectable with `--backend-opts=int8_kernel=auto|mkl`).
 
-**AVX-512 VNNI (`int8_kernel=auto` / `avx512`):** pre-packed weight panels,
+**AVX-512 VNNI (`int8_kernel=auto`):** pre-packed weight panels,
 fused epilogues, direct 9-tap NHWC residual-tower convolutions with fused SE
 pooling, and whole-layer threading. On the same laptop's i5-1135G7 CPU,
 `backendbench` comparing `master` (`fd41ee6b`) FP32 on the original nets against
@@ -150,7 +151,7 @@ batch 16), `7b1cc65e` raises mean throughput over `097a16be` VNNI to:
 | T74 | 1,653 / 1,545 nps | 2,326 / 2,547 / 3,739 nps | +40.7% / +64.9% |
 | T1 | 435 / 425 nps | 617 / 679 / 753 nps | +41.8% / +59.6% |
 
-On top of those T79-focused changes, **T1 Transformer & Smolgen ablations (`A + B + C1`)** in `experiment/t79-ablations` parallelized `ip_emb` / PE prep / input gating / `ValueHead` / `MovesLeft` / policy promotion (**A**), fused L1d-resident `depth=32` `Q·K^T + smolgen -> Softmax64 -> Attn·V` (`MhaAttentionHead32Avx512`, also active on `blas-fp32` within `4.1e-6` of MKL SGEMM) with head-sharded `smolgen_global` (`ForwardPreparedRange`) (**B**), and fused `smol_ln1`/`smol_ln2` + dual `ln2` static/dynamic quantization (**C1**) — while discarding a `6×64` VNNI GEMM microkernel (**C2**) that regressed on Tiger Lake (`t=1 B=16`: `239` vs `253–260` median nps).
+On top of those T79-focused changes, **T1 Transformer & Smolgen ablations (`A + B + C1`)** in `experiment/t79-ablations` parallelized `ip_emb` / PE prep / input gating / `ValueHead` / `MovesLeft` / policy promotion (**A**), fused L1d-resident `depth=32` `Q·K^T + smolgen -> Softmax64 -> Attn·V` (`MhaAttentionHead32Avx512`, also active on `--backend=blas` within `4.1e-6` of MKL SGEMM) with head-sharded `smolgen_global` (`ForwardPreparedRange`) (**B**), and fused `smol_ln1`/`smol_ln2` + dual `ln2` static/dynamic quantization (**C1**) — while discarding a `6×64` VNNI GEMM microkernel (**C2**) that regressed on Tiger Lake (`t=1 B=16`: `239` vs `253–260` median nps).
 
 In independent 3-round alternating benchmarks (`master` FP32 `fd41ee6b` → `097a16be` → `8cbdce7d` → `1b3540e2` INT8, medians):
 - **`backendbench t=1, B=16`:** T74 `337 → 784 → 903 → 926`, T79 `111 → 263 → 279 → 291`, T1 `67 → 145 → 219 → 224` nps.
