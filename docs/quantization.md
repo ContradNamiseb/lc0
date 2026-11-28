@@ -12,10 +12,10 @@ original .pb.gz ──lc0 leela2onnx──> FP32 ONNX
                                        │  (calibration on 1,024 game positions)
                                        ▼
                           quantized ONNX (QDQ) + OpenVINO IR
-                                       │  pack_lc0_sycl_int8.py
+                                       │  pack_lc0_int8.py
 original .pb.gz ──────────────────────►│
                                        ▼
-                        INT8 .pb.gz  ──>  lc0 --backend=sycl-int8
+                        INT8 .pb.gz  ──>  lc0 --backend=blas / sycl-int8
 ```
 
 The method is post-training quantization with static scales: no retraining,
@@ -138,12 +138,12 @@ different first move from the starting position (`d2d4` instead of `e2e4`).
 
 ## Packing into lc0's `.pb.gz`
 
-[`scripts/pack_lc0_sycl_int8.py`](../scripts/pack_lc0_sycl_int8.py) reads the
+[`scripts/pack_lc0_int8.py`](../scripts/pack_lc0_int8.py) reads the
 int8 weights, per-channel scales, activation scales, zero points and corrected
 biases from the quantized ONNX model. It writes them into a copy of the original
-`.pb.gz`. It edits the protobuf directly (no `protoc` needed) and leaves every
-other layer byte-for-byte unchanged. The new `net.proto` fields, defined on
-`feature/sycl-int8`, are:
+`.pb.gz`, sets `min_version 0.34.0`, and writes a deterministic gzip stream. It
+edits the protobuf directly (no `protoc` needed) and leaves every other layer
+byte-for-byte unchanged. The `net.proto` fields are:
 
 - `Weights.Layer.Encoding.INT8 = 5`: raw signed bytes, one per weight.
 - `Weights.MHA` fields 13–20: per-channel weight scales for Q, K, V and the
@@ -155,17 +155,19 @@ other layer byte-for-byte unchanged. The new `net.proto` fields, defined on
 
 The file-level `weights_encoding` stays `LINEAR16`, because only some layers
 are INT8, so `lc0 describenet` reports these nets exactly like their FP
-originals. Stock lc0 can run `describenet` on them, but stops with
-`Unknown layer encoding Encoding(5)` when it loads them for search.
+originals. `lc0 0.34.0` or later (with the INT8-to-FP32 decode) runs them on
+every backend, while `blas-int8` (and `feature/sycl-int8`) run them in INT8.
+Older releases (`v0.32.1`, `v0.33.0-rc0`) refuse the nets with `Invalid weight
+file: lc0 version >= 0.34.0 required.`
 
 In the quantized convolution blocks, batch norm is already folded into the
 weights and biases, so the batch-norm fields are left empty. The loader
 rejects an INT8 block that still has them, so batch norm can't be applied
 twice.
 
-All three nets in `nets/` were checked: running the pack script from
-`feature/sycl-int8` on the source nets and the quantized ONNX models gives
-byte-identical weights. The `.pb.gz` files differ only in gzip metadata.
+All three nets in `nets/` are deterministic: running `pack_lc0_int8.py` twice
+on the source nets and the quantized ONNX models gives byte-identical `.pb.gz`
+files.
 
 ## Running on SYCL
 
@@ -244,12 +246,12 @@ python scripts/quantize_lc0_int8.py --lc0 <lc0.exe> --weights 744021.pb.gz --arc
 Step 2:
 
 ```
-python scripts/pack_lc0_sycl_int8.py --src-pb 744021.pb.gz --qdq-onnx out/t74_744021_int8.onnx --out-pb t74-744021-sycl-int8.pb.gz
+python scripts/pack_lc0_int8.py --src-pb 744021.pb.gz --qdq-onnx out/t74_744021_int8.onnx --out-pb t74-744021-int8.pb.gz
 ```
 
 About the scripts:
 
-- `pack_lc0_sycl_int8.py` is the same file as on `feature/sycl-int8`.
+- `pack_lc0_int8.py` is updated from `pack_lc0_sycl_int8.py` to set `min_version 0.34.0` and write deterministic gzip output.
 - `quantize_lc0_int8.py` is the file from `feature/openvino-int8-static`
   with two options added:
   - `--pgn-fractions` sets how many positions come from each PGN. The

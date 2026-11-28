@@ -1,24 +1,27 @@
 # Quantized lc0 nets (W8A8 INT8)
 
-INT8 versions of three lc0 nets, stored in lc0's own `.pb.gz` format, for the
-SYCL backend on Intel GPUs. Weights are 8-bit integers and the inputs of each
-quantized layer are 8-bit too (W8A8), so the heavy matrix work runs on the
-GPU's integer dot-product units (DP4A) instead of in FP16. The nets were not
-retrained: they come from post-training quantization, calibrated on 1,024
-positions from real lc0 games.
+INT8 versions of three lc0 nets, stored in lc0's own `.pb.gz` format. Weights
+are 8-bit integers and the inputs of each quantized layer are 8-bit too (W8A8),
+so integer backends (`blas-int8` on VNNI CPUs, `sycl-int8` on Intel GPUs) run
+the heavy matrix and convolution work in INT8, while floating-point backends
+on `lc0 0.34.0` or later decode the INT8 weights to FP32 per layer on load. The
+nets were not retrained: they come from post-training quantization, calibrated
+on 1,024 positions from real lc0 games.
 
-**Engine:** these files need the SYCL INT8 build of lc0 from the
-[`feature/sycl-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/sycl-int8)
-branch. Stock lc0 can't read them, because they use a new weight encoding
-(`INT8 = 5`) and new fields in `net.proto`.
+**Compatibility:** these files carry `min_version 0.34.0` and use `Encoding::INT8 = 5`.
+Older releases (`v0.32.1`, `v0.33.0-rc0`) refuse them with a version error;
+builds from `0.34.0` onward with the INT8 decode run them on every backend
+(dequantizing INT8 weights per output channel to FP32 on load). `feature/blas-int8`
+(and [`feature/sycl-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/sycl-int8))
+run them in W8A8 INT8.
 
 ## The nets
 
 | File | Made from | Architecture | Size |
 | --- | --- | --- | --- |
-| [`nets/t1-256x10-sycl-int8.pb.gz`](nets/t1-256x10-sycl-int8.pb.gz) | `t1-256x10-distilled-swa-2432500` | transformer, 10 encoders × 256 | 37.1 → 29.5 MB |
-| [`nets/t74-744021-sycl-int8.pb.gz`](nets/t74-744021-sycl-int8.pb.gz) | `744021` (T74) | SE-ResNet, 10 blocks × 128, ReLU | 6.4 → 3.5 MB |
-| [`nets/t79-791556-sycl-int8.pb.gz`](nets/t79-791556-sycl-int8.pb.gz) | `791556` (T79) | SE-ResNet, 15 blocks × 192, Mish | 18.6 → 9.1 MB |
+| [`nets/t1-256x10-int8.pb.gz`](nets/t1-256x10-int8.pb.gz) | `t1-256x10-distilled-swa-2432500` | transformer, 10 encoders × 256 | 37.1 → 29.5 MB |
+| [`nets/t74-744021-int8.pb.gz`](nets/t74-744021-int8.pb.gz) | `744021` (T74) | SE-ResNet, 10 blocks × 128, ReLU | 6.4 → 3.5 MB |
+| [`nets/t79-791556-int8.pb.gz`](nets/t79-791556-int8.pb.gz) | `791556` (T79) | SE-ResNet, 15 blocks × 192, Mish | 18.6 → 9.1 MB |
 
 [`nets/SHA256SUMS`](nets/SHA256SUMS) lists the checksums of these files and of
 the source nets they were made from.
@@ -30,19 +33,27 @@ layer norms and all output heads stay in floating point.
 
 ## Running them
 
-Build `feature/sycl-int8` with the SYCL Level Zero backend and oneDNN (oneDNN
+On CPU with `feature/blas-int8` (runs INT8 on x86-64 CPUs with AVX-512 VNNI or
+AVX-VNNI, and falls back to FP32 on CPUs without VNNI since MKL INT8 saturates
+without VNNI):
+
+```
+lc0 --weights=nets/t74-744021-int8.pb.gz --backend=blas
+```
+
+On Intel GPUs, build `feature/sycl-int8` with the SYCL Level Zero backend and oneDNN (oneDNN
 is needed for the two ResNets; see [the docs](docs/quantization.md#building-the-engine)),
 then:
 
 ```
-lc0 --weights=nets/t74-744021-sycl-int8.pb.gz --backend=sycl-int8
+lc0 --weights=nets/t74-744021-int8.pb.gz --backend=sycl-int8
 ```
 
-The log line `Using SYCL W8A8 INT8 ...` confirms the INT8 path is active. The
-same files also run in FP16 on that build, using their dequantized weights:
+The log line `Using SYCL W8A8 INT8 ...` (or `Using W8A8 INT8 ...` on `blas-int8`) confirms the INT8 path is active. The
+same files also run in FP16/FP32 on any backend with the INT8 weight decode:
 
 ```
-lc0 --weights=nets/t74-744021-sycl-int8.pb.gz --backend=sycl-fp16
+lc0 --weights=nets/t74-744021-int8.pb.gz --backend=sycl-fp16
 ```
 
 ## Speed and accuracy
@@ -88,8 +99,9 @@ The [`feature/blas-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/bla
 branch runs the same files in INT8 on the CPU with `--backend=blas` or
 `--backend=eigen`. On x86-64 CPUs with AVX-512 VNNI or AVX-VNNI it uses custom
 runtime-dispatched VNNI kernels by default (no MKL required), and falls back to
-MKL's `cblas_gemm_s8u8s32` when VNNI is unavailable (selectable with
-`--backend-opts=int8_kernel=auto|vnni|avx512|avx|mkl`).
+FP32 when VNNI is unavailable (MKL INT8 `cblas_gemm_s8u8s32` saturates without
+VNNI and is used only on VNNI CPUs whose build lacks compiled VNNI kernels;
+selectable with `--backend-opts=int8_kernel=auto|vnni|avx512|avx|mkl`).
 
 **AVX-512 VNNI (`int8_kernel=auto` / `avx512`):** pre-packed weight panels,
 fused epilogues, direct 9-tap NHWC residual-tower convolutions with fused SE
@@ -152,7 +164,7 @@ Accuracy across 300 held-out positions (`097a16be` → `1b3540e2` vs. `master` F
 Four 100-game (50 opening pairs, swapped colors, `UHO_2024_8mvs_+085_+094.epd`,
 `concurrency=1`, `0` forfeits) FastChess matches on the same i5-1135G7 (4C/8T)
 comparing `T74_blas_int8` (`feature/blas-int8` @ `7b1cc65e`,
-`t74-744021-sycl-int8.pb.gz`, `Backend=blas`, `threads=8`, `Threads=1`,
+`t74-744021-int8.pb.gz` / earlier `t74-744021-sycl-int8.pb.gz`, `Backend=blas`, `threads=8`, `Threads=1`,
 `MinibatchSize=16`) against clean `upstream/master` (`fd41ee6b`, ISPC + MKL
 AVX-512, `744021.pb.gz` and `791556.pb.gz`, `Backend=blas`, `threads=4`,
 `Threads=1`, `MinibatchSize=32`, match-tuned settings for each engine; resign
@@ -202,6 +214,12 @@ and `im2col` run on one thread. On 300 held-out positions, MKL INT8 picks the
 same best move as the original FP32 net on 91.3% (T1), 95.3% (T74) and 96.0%
 (T79).
 
+**Decoded FP32 playing strength (weight-only INT8 baseline):** borg tested
+`744021` against quantized `744021` (`t74-744021-sycl-int8.pb.gz`) decoded per
+channel to FP32 on his `int8-weights-fp32` branch (`851d5360`, FP32 inference
+without activation quantization): over 200 games, FP32 scored `+61 -60 =79`
+(`0.502`, `+1.7 ± 37.5` Elo, LOS `53.6%`, draw ratio `39.5%`).
+
 ## How they were made
 
 Two steps, both scripts in [`scripts/`](scripts):
@@ -212,10 +230,10 @@ Two steps, both scripts in [`scripts/`](scripts):
    (QuantizeLinear/DequantizeLinear pairs) plus an OpenVINO IR. Calibration
    uses MSE-optimal clipping, per-channel weight scales, SmoothQuant folded into
    the transformer's feed-forward layers, and fast bias correction.
-2. [`pack_lc0_sycl_int8.py`](scripts/pack_lc0_sycl_int8.py) copies the int8
+2. [`pack_lc0_int8.py`](scripts/pack_lc0_int8.py) copies the int8
    weights, scales, zero points and corrected biases from that ONNX model into
-   the original `.pb.gz`. Every layer that isn't quantized stays byte-for-byte
-   the same.
+   the original `.pb.gz` with `min_version 0.34.0`. Every layer that isn't
+   quantized stays byte-for-byte the same.
 
 [`docs/quantization.md`](docs/quantization.md) explains each step, the number
 format, what is and isn't quantized, the tools and versions used, and the

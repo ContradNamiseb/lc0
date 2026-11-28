@@ -32,15 +32,15 @@ See [`quantization.md`](quantization.md) for how the offline trunk calibration p
 
 ### 2. Format History: Built Originally as "Trunk-Only INT8" for GPU
 
-The `*-sycl-int8.pb.gz` weights were designed around a **trunk-only** PTQ strategy targeting Intel GPU DP4A (`feature/sycl-int8`, commit `b69a3302`) and OpenVINO: quantize the trunk (`>85%` of FLOPs) while keeping input convs, SE units, Smolgen, and heads in native FP16/FP32. On a GPU, running those small boundary layers in FP16 has negligible cost; on CPU (`feature/blas-int8`), Winograd FP32 policy convs and dense policy/Smolgen projections were significant bottlenecks, so `blas-int8` added load-time weight quantization and dynamic activation quantization later (commits `df0089da` and `7b1cc65e`) specifically for CPU speed.
+The trunk-only INT8 weights (originally named `*-sycl-int8.pb.gz`, now `*-int8.pb.gz`) were designed around a **trunk-only** PTQ strategy targeting Intel GPU DP4A (`feature/sycl-int8`, commit `b69a3302`) and OpenVINO: quantize the trunk (`>85%` of FLOPs) while keeping input convs, SE units, Smolgen, and heads in native FP16/FP32. On a GPU, running those small boundary layers in FP16 has negligible cost; on CPU (`feature/blas-int8`), Winograd FP32 policy convs and dense policy/Smolgen projections were significant bottlenecks, so `blas-int8` added load-time weight quantization and dynamic activation quantization later (commits `df0089da` and `7b1cc65e`) specifically for CPU speed.
 
 ### 3. Protobuf Schema (`proto/net.proto`) Has No Policy-Head INT8 Fields
 
 Commit `b69a3302` added `Weights::Layer::Encoding::INT8 = 5` and static calibration slots (`w_scales`, `act_scale`, `act_zp`) only to `ConvBlock`, `MHA`, and `FFN`. `PolicyHead` dense weights (`ip_pol_w`, `ip2_pol_w`, `ip3_pol_w`), `Smolgen`, and `ValueHead` matrices are stored as plain `Layer` messages with no protobuf fields for offline per-channel weight scales or activation zero-points.
 
-### 4. Compatibility with Existing `quantized-nets`
+### 4. Compatibility with `quantized-nets`
 
-Load-time weight quantization plus dynamic activation quantization allows `blas-int8` to accelerate every existing `*-sycl-int8.pb.gz` file out of the box—requiring **zero schema changes, zero re-calibration, and zero file regeneration**—while leaving full-precision weights intact on disk for GPU/FP16 backends that prefer running heads and Smolgen in FP16.
+Load-time weight quantization plus dynamic activation quantization allows `blas-int8` to accelerate the trunk-only `*-int8.pb.gz` files out of the box—requiring **zero schema changes, zero re-calibration, and zero file regeneration**—while leaving full-precision weights intact on disk for GPU/FP16/FP32 backends.
 
 ---
 
@@ -90,7 +90,7 @@ To test rather than assume the accuracy effect, we calibrated offline static QDQ
 ## Decision: Keep vs. Discard
 
 - **Keep:**
-  - The trunk-only `.pb.gz` weights in [`nets/`](../nets) (`t79-791556-sycl-int8.pb.gz`, `t74-744021-sycl-int8.pb.gz`, `t1-256x10-sycl-int8.pb.gz`) and their verified copy in `nets-backup-trunk-only/`.
+  - The trunk-only `.pb.gz` weights in [`nets/`](../nets) (`t79-791556-int8.pb.gz`, `t74-744021-int8.pb.gz`, `t1-256x10-int8.pb.gz`) and their verified backup copy in `nets-backup-trunk-only/`.
   - Runtime SmoothQuant-109 for `input_conv` (`T74`/`T79`) and runtime dynamic W8A8 (`Smolgen`, `AttentionPolicy`, `ConvPolicy`) in `feature/blas-int8`.
   - The verified `experiment/t79-ablations` inference optimizations (MKL OpenMP contention fix, vectorized `SELU` + 192d Q/K quantization reuse, integer-exponent `Exp`/`Mish3x` + pre-transposed SE, fused `InputConv` `nr=48`, and NHWC AVX-512 FP32 heads).
 - **Discard:**
