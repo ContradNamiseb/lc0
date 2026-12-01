@@ -501,10 +501,9 @@ EncoderBlock<use_eigen>::EncoderBlock(
       ffn_activation_(ffn_activation),
       alpha_(alpha),
       default_epsilon_(default_epsilon),
-      int8_kernel_(int8_kernel),
       use_avx512_simd_(
 #ifdef LC0_HAS_AVX512_VNNI
-          !use_eigen && CpuSupportsAvx512Vnni() &&
+          CpuSupportsAvx512Vnni() &&
           (!use_int8 || int8_kernel != Int8Kernel::kAvx2)
 #else
           false
@@ -512,7 +511,7 @@ EncoderBlock<use_eigen>::EncoderBlock(
               ),
       use_avx2_simd_(
 #ifdef LC0_HAS_AVX2_INT8
-          !use_eigen && !use_avx512_simd_ && CpuSupportsAvx2()
+          !use_avx512_simd_ && CpuSupportsAvx2()
 #else
           false
 #endif
@@ -654,9 +653,13 @@ bool EncoderBlock<use_eigen>::Eval(
   // Defer `smolgen_global` GEMM into the per-head MHA parallel region so each
   // core computes its slice of `qk` in L2 and immediately fuses
   // `Q*K^T + smolgen -> Softmax64 -> Attn*V` inside L1d!
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   const bool use_fused_mha_32 = !use_eigen && (d_model / heads == 32) &&
                                 (d_model % heads == 0) &&
                                 (use_avx512_simd_ || use_avx2_simd_);
+#else
+  const bool use_fused_mha_32 = false;
+#endif
 
   // Smolgen.
   if (mha.has_smolgen) {
@@ -693,6 +696,7 @@ bool EncoderBlock<use_eigen>::Eval(
     }
     // Layer Norm 1 + Dense 2.
     if (smolgen_dense2_int8_) {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
       if (int8_scratch.dynamic_scales.size() < batch_size) {
         int8_scratch.dynamic_scales.resize(batch_size);
       }
@@ -724,6 +728,7 @@ bool EncoderBlock<use_eigen>::Eval(
       smolgen_dense2_int8_->ForwardPrepared(
           batch_size, mha.smolgen.dense2_b.data(), smolgen_activation_,
           buffer2.data(), int8_scratch);
+#endif
     } else {
       run_ln(batch_size, hidden_size, buffer3.data(), 1.0f, nullptr,
              mha.smolgen.ln1_gammas.data(), mha.smolgen.ln1_betas.data(),
@@ -737,6 +742,7 @@ bool EncoderBlock<use_eigen>::Eval(
     // Layer Norm 2 + Global smolgen weights.
     if (smolgen_global_int8_) {
       const size_t total_heads = batch_size * heads;
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
       const size_t gen_per_head = generated_size / heads;
       if (int8_scratch.dynamic_scales.size() < total_heads) {
         int8_scratch.dynamic_scales.resize(total_heads);
@@ -785,6 +791,7 @@ bool EncoderBlock<use_eigen>::Eval(
         }
 #endif
       }
+#endif
       if (!use_fused_mha_32) {
         smolgen_global_int8_->ForwardPrepared(
             total_heads, nullptr, ACTIVATION_NONE, qk, int8_scratch);
@@ -860,6 +867,7 @@ bool EncoderBlock<use_eigen>::Eval(
   const int row_stride = static_cast<int>(d_model);  // heads * depth
   const float scaling = 1.0f / sqrtf(static_cast<float>(depth));
 
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   if (use_fused_mha_32) {
     GrowBuffer(int8_scratch.mha_v, rows * d_model);
     if (v_int8_) {
@@ -914,7 +922,9 @@ bool EncoderBlock<use_eigen>::Eval(
     } else {
       run_fused_heads(0, total_heads, 0);
     }
-  } else {
+  } else
+#endif
+  {
     // MHA is done per batch since there's a fourth dimension introduced.
     auto run_qk_batches = [&](size_t b0, size_t b1, size_t) {
 #ifdef USE_MKL
@@ -1192,6 +1202,7 @@ bool EncoderBlock<use_eigen>::Eval(
   // and smolgen_compress input quantization.
   bool next_qkv_quantized = false;
   if (next_smol_compress_quantized) *next_smol_compress_quantized = false;
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   if (next_qkv_int8) {
     if (next_qkv_int8->kernel() == Int8Kernel::kAvx2 && use_avx2_simd_) {
       int8_scratch.quantized_input_i16.Resize(rows * embedding_size_);
@@ -1248,6 +1259,10 @@ bool EncoderBlock<use_eigen>::Eval(
       next_qkv_quantized = true;
     }
   }
+#else
+  (void)next_qkv_int8;
+  (void)next_has_smol_compress;
+#endif
   if (!next_qkv_quantized) {
     run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
            weights_.ln2_gammas.data(), weights_.ln2_betas.data(),
@@ -1278,10 +1293,9 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
       default_activation_(default_activation),
       ffn_activation_(ffn_activation),
       alpha_(static_cast<float>(pow(2.0 * weights.encoder.size(), -0.25))),
-      int8_kernel_(int8_kernel),
       use_avx512_simd_(
 #ifdef LC0_HAS_AVX512_VNNI
-          !use_eigen && CpuSupportsAvx512Vnni() &&
+          CpuSupportsAvx512Vnni() &&
           (!use_int8 || int8_kernel != Int8Kernel::kAvx2)
 #else
           false
@@ -1289,7 +1303,7 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
               ),
       use_avx2_simd_(
 #ifdef LC0_HAS_AVX2_INT8
-          !use_eigen && !use_avx512_simd_ && CpuSupportsAvx2()
+          !use_avx512_simd_ && CpuSupportsAvx2()
 #else
           false
 #endif
@@ -1336,7 +1350,7 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
                                   dff_size, int8_kernel);
     }
   }
-  if (use_avx512_simd_ || use_avx2_simd_) {
+  if (!use_eigen && (use_avx512_simd_ || use_avx2_simd_)) {
     const size_t emb_in = has_residual_tower_
                               ? input_channels_
                               : input_channels_ + position_encoding_channels_;
@@ -1396,7 +1410,9 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
     } else {
       NchwToNhwc(batch_size, input_channels_, input, embedding_input);
     }
-  } else if (!is_pe_dense_embedding_ && (use_avx512_simd_ || use_avx2_simd_)) {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+  } else if (!is_pe_dense_embedding_ && !use_eigen &&
+             (use_avx512_simd_ || use_avx2_simd_)) {
     auto run_prep = [&](size_t b0, size_t b1, size_t) {
 #ifdef LC0_HAS_AVX512_VNNI
       if (use_avx512_simd_) {
@@ -1422,6 +1438,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
     } else {
       run_prep(0, batch_size, 0);
     }
+#endif
   } else {
     if (is_pe_dense_embedding_) {
       // NCHW to NHWC conversion of 12-channel slice of input.
@@ -1478,6 +1495,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
   // Layer norm for new encoding.
   if (is_pe_dense_embedding_) {
     const size_t ln_rows = batch_size * kSquares;
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
     if (use_avx512_simd_ || use_avx2_simd_) {
 #ifdef LC0_HAS_AVX2_INT8
       if (use_avx2_simd_) {
@@ -1513,7 +1531,9 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
         }
 #endif
       }
-    } else {
+    } else
+#endif
+    {
       LayerNorm2DWithSkipConnection(ln_rows, embedding_size_, flow.data(), 1.0f,
                                     (const float*)nullptr,
                                     weights_.ip_emb_ln_gammas.data(),
@@ -1522,6 +1542,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
   }
 
   // Input gating
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   if (!ip_mult_gate_nhwc_.empty() && !ip_add_gate_nhwc_.empty()) {
     auto run_gate = [&](size_t b0, size_t b1, size_t) {
 #ifdef LC0_HAS_AVX512_VNNI
@@ -1548,8 +1569,9 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
     } else {
       run_gate(0, batch_size, 0);
     }
-  } else if (weights_.ip_mult_gate.size() > 0 &&
-             weights_.ip_add_gate.size() > 0) {
+  } else
+#endif
+      if (weights_.ip_mult_gate.size() > 0 && weights_.ip_add_gate.size() > 0) {
     for (size_t batch = 0; batch < batch_size; batch++) {
       for (size_t i = 0; i < kSquares; i++) {
         for (size_t j = 0; j < embedding_size_; j++) {
@@ -1594,6 +1616,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
 
     // Layer Norm (optionally fused with encoder[0]'s QKV quantization).
     bool qkv_quantized = false;
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
     const Int8Weights* first_qkv =
         !encoders_.empty() ? encoders_[0].q_int8() : nullptr;
     if (use_avx512_simd_ || use_avx2_simd_) {
@@ -1655,7 +1678,9 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
         }
 #endif
       }
-    } else {
+    } else
+#endif
+    {
       LayerNorm2DWithSkipConnection(batch_size * kSquares, ffn.dense2_b.size(),
                                     buffer2.data(), alpha_, flow.data(),
                                     weights_.ip_emb_ffn_ln_gammas.data(),
@@ -1715,7 +1740,7 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
       default_activation_(default_activation),
       use_avx512_simd_(
 #ifdef LC0_HAS_AVX512_VNNI
-          !use_eigen && CpuSupportsAvx512Vnni() &&
+          CpuSupportsAvx512Vnni() &&
           (!use_int8 || int8_kernel != Int8Kernel::kAvx2)
 #else
           false
@@ -1723,7 +1748,7 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
               ),
       use_avx2_simd_(
 #ifdef LC0_HAS_AVX2_INT8
-          !use_eigen && !use_avx512_simd_ && CpuSupportsAvx2()
+          !use_avx512_simd_ && CpuSupportsAvx2()
 #else
           false
 #endif
@@ -1855,14 +1880,14 @@ void AttentionPolicyHead<use_eigen>::Eval(
 #endif
       }
 #ifdef LC0_HAS_AVX512_VNNI
-      if (use_avx512_simd_) {
+      if (!use_eigen && use_avx512_simd_) {
         AttentionPolicyPromoAvx512(policy_d_model, b, weights_.ip4_pol_w.data(),
                                    c);
         continue;
       }
 #endif
 #ifdef LC0_HAS_AVX2_INT8
-      if (use_avx2_simd_) {
+      if (!use_eigen && use_avx2_simd_) {
         AttentionPolicyPromoAvx2(policy_d_model, b, weights_.ip4_pol_w.data(),
                                  c);
         continue;

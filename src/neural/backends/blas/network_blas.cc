@@ -264,20 +264,20 @@ void BlasNetwork<use_eigen>::Forward(size_t batch_size, float* policies,
       }
       if (!nhwc_all_heads_) {
         NhwcToNchwFast(batch_size, residual_channels_, tensors[2], tensors[1],
-                       workspace.int8.pool);
+                       workspace.int8.pool, int8_kernel_ != Int8Kernel::kAvx2);
       }
     } else if (use_nhwc_residual_tower_) {
       network_[layer++]->Eval(batch_size, tensors[1], tensors[0], nullptr,
                               workspace);  // input conv
       NchwToNhwcFast(batch_size, residual_channels_, tensors[1], tensors[2],
-                     workspace.int8.pool);
+                     workspace.int8.pool, int8_kernel_ != Int8Kernel::kAvx2);
       for (size_t block = 0; block < num_residual_blocks_; block++) {
         network_[layer++]->Eval(batch_size, tensors[2], tensors[2], nullptr,
                                 workspace);  // residual block, in place NHWC
       }
       if (!nhwc_all_heads_) {
         NhwcToNchwFast(batch_size, residual_channels_, tensors[2], tensors[1],
-                       workspace.int8.pool);
+                       workspace.int8.pool, int8_kernel_ != Int8Kernel::kAvx2);
       }
     } else {
       network_[layer++]->Eval(batch_size, tensors[1], tensors[0], nullptr,
@@ -486,8 +486,9 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     } else if (!IsInt8SupportedOnHost(allow_mkl)) {
       if (!CpuHasVnni()) {
         CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
-             << " requested, but this CPU or build has no AVX2 INT8 kernel, "
-                "and MKL INT8 saturates without VNNI; falling back to FP32.";
+             << " requested, but this CPU or build has no VNNI or AVX2 INT8 "
+                "kernel, and MKL INT8 saturates without VNNI; falling back to "
+                "FP32.";
       } else {
         CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
              << " requested, but no VNNI, AVX2 or MKL INT8 kernel is "
@@ -861,8 +862,8 @@ std::unique_ptr<Network> MakeBlasNetworkAuto(
     CERR << "Switched to [" << base << "] (int8=false)...";
   } else if (has_int8 && !int8_supported) {
     if (!CpuHasVnni()) {
-      CERR << "No AVX2 INT8 kernel for this CPU or build (MKL INT8 saturates "
-              "without VNNI); falling back to ["
+      CERR << "No VNNI or AVX2 INT8 kernel for this CPU or build (MKL INT8 "
+              "saturates without VNNI); falling back to ["
            << base << "]...";
     } else {
       CERR << "No VNNI, AVX2" << (use_eigen ? "" : " or MKL INT8")

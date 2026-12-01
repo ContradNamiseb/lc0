@@ -263,7 +263,6 @@ class EncoderBlock {
   const ActivationFunction ffn_activation_;
   const float alpha_;
   const float default_epsilon_;
-  const Int8Kernel int8_kernel_;
   const bool use_avx512_simd_;
   const bool use_avx2_simd_;
   std::optional<Int8Weights> q_int8_;
@@ -306,7 +305,6 @@ class AttentionBody : public BaseLayer<use_eigen> {
   const ActivationFunction default_activation_;
   const ActivationFunction ffn_activation_;
   const float alpha_;
-  const Int8Kernel int8_kernel_;
   const bool use_avx512_simd_;
   const bool use_avx2_simd_;
   std::optional<DynamicInt8Weights> ip_emb_ffn_d1_int8_;

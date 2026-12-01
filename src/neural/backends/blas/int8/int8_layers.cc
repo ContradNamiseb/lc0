@@ -1210,7 +1210,7 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
         continue;
       }
 #endif
-      throw Exception("Convolve3Nhwc called without a VNNI kernel.");
+      throw Exception("Convolve3Nhwc called without a VNNI or AVX2 kernel.");
     }
   };
 
@@ -1226,7 +1226,7 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
   (void)scratch;
   (void)biases;
   (void)activation;
-  throw Exception("Convolve3Nhwc called without a VNNI kernel.");
+  throw Exception("Convolve3Nhwc called without a VNNI or AVX2 kernel.");
 #endif
 }
 
@@ -1506,6 +1506,7 @@ DynamicInt8Weights::DynamicInt8Weights(const float* weights_fp32,
 
 void DynamicInt8Weights::PrepareDynamicRows(size_t rows, const float* input,
                                             Int8Scratch& scratch) const {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   if (scratch.dynamic_scales.size() < rows) {
     scratch.dynamic_scales.resize(rows);
   }
@@ -1553,15 +1554,20 @@ void DynamicInt8Weights::PrepareDynamicRows(size_t rows, const float* input,
     return;
   }
 #endif
+  throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
+#else
   (void)rows;
   (void)input;
+  (void)scratch;
   throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
+#endif
 }
 
 void DynamicInt8Weights::ForwardPrepared(size_t rows, const float* biases,
                                          ActivationFunction activation,
                                          float* output,
                                          Int8Scratch& scratch) const {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   const float* r_scales = scratch.dynamic_scales.data();
   const float* r_mins = scratch.dynamic_mins.data();
   Int8ThreadPool* pool = scratch.pool;
@@ -1659,12 +1665,21 @@ void DynamicInt8Weights::ForwardPrepared(size_t rows, const float* biases,
   (void)activation;
   (void)output;
   throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
+#else
+  (void)rows;
+  (void)biases;
+  (void)activation;
+  (void)output;
+  (void)scratch;
+  throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
+#endif
 }
 
 void DynamicInt8Weights::ForwardPreparedRange(
     size_t row_begin, size_t row_end, const float* biases,
     ActivationFunction activation, float* output,
     const Int8Scratch& scratch) const {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   if (row_begin >= row_end) return;
   const float* r_scales = scratch.dynamic_scales.data();
   const float* r_mins = scratch.dynamic_mins.data();
@@ -1694,6 +1709,15 @@ void DynamicInt8Weights::ForwardPreparedRange(
   (void)activation;
   (void)output;
   throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
+#else
+  (void)row_begin;
+  (void)row_end;
+  (void)biases;
+  (void)activation;
+  (void)output;
+  (void)scratch;
+  throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
+#endif
 }
 
 void DynamicInt8Weights::Forward(size_t rows, const float* input,
@@ -1750,6 +1774,7 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
                                      ActivationFunction activation,
                                      float* output_nhwc,
                                      Int8Scratch& scratch) const {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
   const size_t padded_channels = ((input_channels_ + 3) / 4) * 4;
   constexpr size_t kPadSquares = 10 * 10;
   const size_t max_threads =
@@ -1832,6 +1857,15 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
   } else {
     run_boards(0, batch_size, 0);
   }
+#else
+  (void)batch_size;
+  (void)input_nhwc;
+  (void)biases;
+  (void)activation;
+  (void)output_nhwc;
+  (void)scratch;
+  throw Exception("DynamicConv3x3Int8 requires AVX-512 VNNI or AVX2.");
+#endif
 }
 
 }  // namespace blas_backend

@@ -83,19 +83,27 @@ inline void StorePartialPsAvx2(float* ptr, __m256 v, size_t n) {
 inline void LoadPartial16I32(const int32_t* ptr, size_t remaining, __m256i& v0,
                              __m256i& v1) {
   const size_t n0 = MinSize(8, remaining);
-  const size_t n1 = remaining > 8 ? MinSize(8, remaining - 8) : 0;
   v0 = _mm256_maskload_epi32(
       ptr, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMask8[n0])));
-  v1 = _mm256_maskload_epi32(
-      ptr + 8, _mm256_load_si256(reinterpret_cast<const __m256i*>(kMask8[n1])));
+  if (remaining > 8) {
+    const size_t n1 = MinSize(8, remaining - 8);
+    v1 = _mm256_maskload_epi32(
+        ptr + 8,
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(kMask8[n1])));
+  } else {
+    v1 = _mm256_setzero_si256();
+  }
 }
 
 inline void LoadPartial16F32(const float* ptr, size_t remaining, __m256& v0,
                              __m256& v1) {
   const size_t n0 = MinSize(8, remaining);
-  const size_t n1 = remaining > 8 ? MinSize(8, remaining - 8) : 0;
   v0 = LoadPartialPsAvx2(ptr, n0);
-  v1 = LoadPartialPsAvx2(ptr + 8, n1);
+  if (remaining > 8) {
+    v1 = LoadPartialPsAvx2(ptr + 8, MinSize(8, remaining - 8));
+  } else {
+    v1 = _mm256_setzero_ps();
+  }
 }
 
 inline void StorePartial16F32(float* dst, size_t remaining, __m256 v0,
@@ -2220,6 +2228,11 @@ void QuantizeDynamicRowsAvx2I16(size_t rows, size_t inputs, const float* input,
                                 int16_t* q_out, float* row_scales,
                                 float* row_mins) {
   for (size_t r = 0; r < rows; ++r) {
+    if (inputs == 0) {
+      row_scales[r] = 0.0f;
+      row_mins[r] = 0.0f;
+      continue;
+    }
     const float* row = input + r * inputs;
     int16_t* qrow = q_out + r * inputs;
     __m256 mn0 = _mm256_set1_ps(row[0]);
