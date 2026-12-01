@@ -2071,48 +2071,41 @@ void SearchWorker::ExtendNode(Node* node, int depth,
         (board.ours() | board.theirs()).count() <=
             search_->syzygy_tb_->max_cardinality()) {
       const int cnt50 = history->Last().GetRule50Ply();
-      if (cnt50 == 0) {
-        ProbeState state;
-        const WDLScore wdl =
-            search_->syzygy_tb_->probe_wdl(history->Last(), &state);
-        // Only fail state means the WDL is wrong, probe_wdl may produce correct
-        // result with a stat other than OK.
-        if (state != FAIL) {
-          search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-          // If the colors seem backwards, check the checkmate check above.
-          if (wdl == WDL_WIN) {
-            node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
-                            /*tb_bound=*/true);
-          } else if (wdl == WDL_LOSS) {
-            node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
-                            /*tb_bound=*/true);
-          } else {  // Cursed wins and blessed losses count as draws.
-            // TB nodes don't have NN evaluation, assign M from parent node.
-            float m = 0.0f;
-            // Need a lock to access parent, in case MakeSolid is in progress.
-            {
-              SharedMutex::SharedLock lock(search_->nodes_mutex_);
-              auto parent = node->GetParent();
-              if (parent) {
-                m = std::max(0.0f, parent->GetM() - 1.0f);
-              }
+      ProbeState state;
+      const WDLScore wdl =
+          search_->syzygy_tb_->probe_wdl(history->Last(), &state);
+      // Only fail state means the WDL is wrong, probe_wdl may produce correct
+      // result with a stat other than OK.
+      if (state != FAIL) {
+        // WDL wins/losses are only reliable at rule50 == 0; at cnt50 > 0, draws,
+        // cursed wins, and blessed losses remain hard draws since a higher
+        // 50-move clock only shrinks the remaining budget.
+        if (wdl == WDL_WIN || wdl == WDL_LOSS) {
+          if (cnt50 == 0) {
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            // If the colors seem backwards, check the checkmate check above.
+            if (wdl == WDL_WIN) {
+              node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
+                              /*tb_bound=*/true);
+            } else {
+              node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
+                              /*tb_bound=*/true);
             }
-            node->MakeTerminal(GameResult::DRAW, m, Node::Terminal::Tablebase);
-            return;
           }
-        }
-      } else {
-        ProbeState state;
-        const int dtz = search_->syzygy_tb_->probe_dtz(history->Last(), &state);
-        if (state != FAIL && dtz != 0 && std::abs(dtz) + cnt50 <= 99) {
+        } else {  // Draws, cursed wins, and blessed losses count as draws.
           search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-          if (dtz > 0) {
-            node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
-                            /*tb_bound=*/true);
-          } else {
-            node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
-                            /*tb_bound=*/true);
+          // TB nodes don't have NN evaluation, assign M from parent node.
+          float m = 0.0f;
+          // Need a lock to access parent, in case MakeSolid is in progress.
+          {
+            SharedMutex::SharedLock lock(search_->nodes_mutex_);
+            auto parent = node->GetParent();
+            if (parent) {
+              m = std::max(0.0f, parent->GetM() - 1.0f);
+            }
           }
+          node->MakeTerminal(GameResult::DRAW, m, Node::Terminal::Tablebase);
+          return;
         }
       }
     }
