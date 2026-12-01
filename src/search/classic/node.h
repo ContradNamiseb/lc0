@@ -258,20 +258,6 @@ class Node {
   // Idempotent and safe to call repeatedly: always recomputed from
   // currently-visited children, so a later-discovered faster win simply
   // displaces an earlier, slower one on the next call.
-  //
-  // Also handles the OTHER half of the same MCTS-Solver rule: if this
-  // node's mover has no winning child, but literally EVERY child is a
-  // decisive loss, this node is decisively lost too, and adopts the
-  // LONGEST such loss (delaying the inevitable), mirroring
-  // MaybeSetBounds's own losing_m pattern for its permanent-collapse
-  // case. This half is NOT symmetric with the winning side above, and
-  // deliberately checks every edge (not just visited ones): a single
-  // proven win can never be beaten by anything else, visited or not, so
-  // scanning only VisitedNodes() is safe there -- but "everything loses"
-  // is only true if literally everything has actually been resolved; an
-  // untouched sibling move could still turn out to be a draw or a win,
-  // so a single unvisited edge must block this conclusion entirely
-  // rather than just being skipped.
   bool UpdateBestKnownDecisiveChild();
   // When search decides to treat one visit as several (in case of collisions
   // or visiting terminal nodes several times), it amplifies the visit by
