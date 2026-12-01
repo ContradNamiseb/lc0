@@ -204,6 +204,9 @@ class Node {
   // Makes the node not terminal and updates its visits.
   void MakeNotTerminal();
   void SetBounds(GameResult lower, GameResult upper, bool tb_bound = false);
+  void ClearBounds() {
+    SetBounds(GameResult::BLACK_WON, GameResult::WHITE_WON, false);
+  }
 
   // If this node is not in the process of being expanded by another thread
   // (which can happen only if n==0 and n-in-flight==1), mark the node as

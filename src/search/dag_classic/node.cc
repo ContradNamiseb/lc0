@@ -229,7 +229,7 @@ void LowNode::MakeTerminal(GameResult result, float plies_left, Terminal type) {
 
 void LowNode::MakeNotTerminal(const Node* node) {
   assert(edges_);
-  if (!IsTerminal()) return;
+  if (!IsTerminal() || IsTransposition()) return;
 
   terminal_type_ = Terminal::NonTerminal;
   lower_bound_ = GameResult::BLACK_WON;
@@ -303,6 +303,13 @@ void Node::MakeNotTerminal(bool also_low_node) {
   terminal_type_ = Terminal::NonTerminal;
   repetition_ = false;
   if (low_node_) {  // Two-fold or derived terminal.
+    // Never mutate a shared transposition LowNode when reverting a terminal
+    // head; detach this Node instead so other parents stay intact.
+    if (also_low_node && low_node_->IsTerminal() &&
+        low_node_->IsTransposition()) {
+      Trim();
+      return;
+    }
     // Revert low node first.
     if (also_low_node && low_node_) low_node_->MakeNotTerminal(this);
 
@@ -669,9 +676,24 @@ void NodeTree::MakeMove(Move move) {
   for (auto& n : current_head_->Edges()) {
     if (n.GetMove() == move) {
       new_head = n.GetOrSpawnNode(current_head_);
-      // Ensure head is not terminal, so search can extend or visit children of
-      // "terminal" positions, e.g., WDL hits, converted terminals, 3-fold draw.
-      if (new_head->IsTerminal()) new_head->MakeNotTerminal();
+      // Ensure head is not terminal and carries no stale soft bounds across
+      // tree reuse, so search can re-evaluate history-dependent positions.
+      if (new_head->IsTerminal() ||
+          (new_head->GetLowNode() && new_head->GetLowNode()->IsTerminal())) {
+        new_head->MakeNotTerminal();
+      } else if (new_head->HasTightenedBounds() || new_head->IsRepetition() ||
+                 (new_head->GetLowNode() &&
+                  new_head->GetLowNode()->HasTightenedBounds())) {
+        if (new_head->GetLowNode() &&
+            new_head->GetLowNode()->HasTightenedBounds() &&
+            new_head->GetLowNode()->IsTransposition()) {
+          new_head->Trim();
+        } else {
+          new_head->ClearBounds();
+          new_head->ClearRepetition();
+          if (new_head->GetLowNode()) new_head->GetLowNode()->ClearBounds();
+        }
+      }
       break;
     }
   }
