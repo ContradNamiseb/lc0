@@ -2357,30 +2357,38 @@ void SearchWorker::ExtendNode(NodeToProcess& picked_node) {
           (board.ours() | board.theirs()).count() <=
               search_->syzygy_tb_->max_cardinality()) {
         const int cnt50 = history.Last().GetRule50Ply();
-        ProbeState state;
-        const WDLScore wdl =
-            search_->syzygy_tb_->probe_wdl(history.Last(), &state);
-        // Only fail state means the WDL is wrong, probe_wdl may produce
-        // correct result with a stat other than OK.
-        if (state != FAIL) {
-          if (wdl == WDL_WIN || wdl == WDL_LOSS) {
-            // WDL wins/losses are only reliable at rule50 == 0. At cnt50 > 0
-            // the budget can only shrink, so leave the node soft/unbounded.
-            if (cnt50 == 0) {
-              search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-              tb_soft_result = (wdl == WDL_WIN) ? GameResult::BLACK_WON
-                                                : GameResult::WHITE_WON;
-            }
-          } else {  // Draws, cursed wins, and blessed losses count as draws.
+        if (cnt50 == 0) {
+          ProbeState state;
+          const WDLScore wdl =
+              search_->syzygy_tb_->probe_wdl(history.Last(), &state);
+          // Only fail state means the WDL is wrong, probe_wdl may produce
+          // correct result with a stat other than OK.
+          if (state != FAIL) {
             search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-            // TB nodes don't have NN evaluation, assign M from parent node.
-            float m = 0.0f;
-            if (path.size() > 1) {
-              auto parent = std::get<0>(path[path.size() - 2]);
-              m = std::max(0.0f, parent->GetM() - 1.0f);
+            // If the colors seem backwards, check the checkmate check above.
+            if (wdl == WDL_WIN) {
+              tb_soft_result = GameResult::BLACK_WON;
+            } else if (wdl == WDL_LOSS) {
+              tb_soft_result = GameResult::WHITE_WON;
+            } else {  // Cursed wins and blessed losses count as draws.
+              // TB nodes don't have NN evaluation, assign M from parent node.
+              float m = 0.0f;
+              if (path.size() > 1) {
+                auto parent = std::get<0>(path[path.size() - 2]);
+                m = std::max(0.0f, parent->GetM() - 1.0f);
+              }
+              node->MakeTerminal(GameResult::DRAW, m, Terminal::Tablebase);
+              return;
             }
-            node->MakeTerminal(GameResult::DRAW, m, Terminal::Tablebase);
-            return;
+          }
+        } else {
+          ProbeState state;
+          const int dtz =
+              search_->syzygy_tb_->probe_dtz(history.Last(), &state);
+          if (state != FAIL && dtz != 0 && std::abs(dtz) + cnt50 <= 99) {
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            tb_soft_result =
+                (dtz > 0) ? GameResult::BLACK_WON : GameResult::WHITE_WON;
           }
         }
       }
