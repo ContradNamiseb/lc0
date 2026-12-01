@@ -473,13 +473,9 @@ void NodeTree::MakeMove(Move move) {
   for (auto& n : current_head_->Edges()) {
     if (n.GetMove() == move) {
       new_head = n.GetOrSpawnNode(current_head_);
-      // Ensure head is not terminal and carries no stale soft bounds across
-      // tree reuse, so search can re-evaluate history-dependent positions.
-      if (new_head->IsTerminal()) {
-        new_head->MakeNotTerminal();
-      } else if (new_head->HasTightenedBounds()) {
-        new_head->ClearBounds();
-      }
+      // Ensure head is not terminal, so search can extend or visit children of
+      // "terminal" positions, e.g., WDL hits, converted terminals, 3-fold draw.
+      if (new_head->IsTerminal()) new_head->MakeNotTerminal();
       break;
     }
   }

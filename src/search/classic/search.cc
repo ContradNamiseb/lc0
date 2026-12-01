@@ -1581,15 +1581,6 @@ void SearchWorker::EnsureNodeTwoFoldCorrectForDepth(Node* child_node,
     }
     // Mark the prior twofold draw as non terminal to extend it again.
     child_node->MakeNotTerminal();
-    // Clear any non-terminal soft bounds along the reverted ancestor chain so
-    // bounds derived from the invalidated twofold draw do not linger.
-    Node* ancestor = child_node->GetParent();
-    for (int i = 1; i <= depth && ancestor != nullptr;
-         ++i, ancestor = ancestor->GetParent()) {
-      if (!ancestor->IsTerminal() && ancestor->HasTightenedBounds()) {
-        ancestor->ClearBounds();
-      }
-    }
     // When reverting the visits, we also need to revert the initial
     // visits, as we reused fewer nodes than anticipated.
     search_->initial_visits_ -= terminal_visits;

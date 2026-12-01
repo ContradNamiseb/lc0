@@ -2647,14 +2647,10 @@ void SearchWorker::DoBackupUpdateSingleNode(
                             node_to_process.multivisit);
   }
 
-  bool bounds_invalidated = false;
   if (nr >= 2) {
     // Three-fold itself has to be handled as a terminal to produce relevant
     // results. Unlike two-folds that can keep updating their "real" values.
-    if (!n->IsRepetition()) {
-      n->SetRepetition();
-      if (params_.GetStickyEndgames()) update_parent_bounds = true;
-    }
+    n->SetRepetition();
     v = 0.0f;
     d = 1.0f;
     m = 1;
@@ -2682,10 +2678,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
     // repetitions valid on the current path.
     // Only do this after edge update to have good values if play goes here.
     if (nr == 1 && !n->IsTerminal()) {
-      if (!n->IsRepetition()) {
-        n->SetRepetition();
-        if (params_.GetStickyEndgames()) update_parent_bounds = true;
-      }
+      n->SetRepetition();
       v = 0.0f;
       d = 1.0f;
       m = nm + 1;
@@ -2719,8 +2712,8 @@ void SearchWorker::DoBackupUpdateSingleNode(
     // low nodes when a child proves a better terminal outcome.
     if (update_parent_bounds && p != search_->root_node_) {
       if (!pl->IsTerminal()) {
-        update_parent_bounds = MaybeSetBounds(
-            p, m, &n_to_fix, &v_delta, &d_delta, &m_delta, &bounds_invalidated);
+        update_parent_bounds =
+            MaybeSetBounds(p, m, &n_to_fix, &v_delta, &d_delta, &m_delta);
       } else {
         update_parent_bounds = MaybeRefineTerminal(p, pl);
       }
@@ -2807,8 +2800,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
 bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
                                   float* v_delta, float* d_delta,
-                                  float* m_delta,
-                                  bool* bounds_invalidated) const {
+                                  float* m_delta) const {
   auto losing_m = 0.0f;
   auto best_eog_win_m = std::numeric_limits<float>::infinity();
   auto best_tb_win_m = std::numeric_limits<float>::infinity();
@@ -2818,7 +2810,6 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
   auto has_non_tb_draw_or_win = false;
   auto all_hard = true;
   auto any_tb = false;
-  auto has_repetition_child = false;
 
   // Determine the maximum (lower, upper) bounds across all edges.
   // (-1,-1) Loss (initial and lowest bounds)
@@ -2836,16 +2827,6 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
     if (edge.GetN() == 0) {
       upper = GameResult::WHITE_WON;
       all_hard = false;
-      continue;
-    }
-    // Path-local repetition draws override any history-blind child bounds on
-    // this path without writing DRAW into a shared child LowNode.
-    if (edge.IsRepetition()) {
-      lower = std::max(GameResult::DRAW, lower);
-      upper = std::max(GameResult::DRAW, upper);
-      all_hard = false;
-      has_repetition_child = true;
-      has_non_tb_draw_or_win = true;
       continue;
     }
     const auto [edge_lower, edge_upper] = edge.GetBounds();
@@ -2886,14 +2867,9 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
   // Can't Lose ( 0, 1) -> (-1, 0) Can't Win
   //        Win ( 1, 1) -> (-1,-1) Loss
 
+  // Nothing left to do for ancestors if the parent would be a regular node.
   const auto& pl = p->GetLowNode();
-  const bool invalidated_context =
-      has_repetition_child || (bounds_invalidated && *bounds_invalidated);
-
-  // Nothing left to do for ancestors if the parent would be a regular node,
-  // unless we are clearing previously propagated bounds after invalidation.
-  if (lower == GameResult::BLACK_WON && upper == GameResult::WHITE_WON &&
-      (!invalidated_context || !pl->HasTightenedBounds())) {
+  if (lower == GameResult::BLACK_WON && upper == GameResult::WHITE_WON) {
     return false;
   }
 
@@ -2924,7 +2900,6 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
     *m_delta = pl->GetM() + 1 - p->GetM();
     p->MakeTerminal(-upper, terminal_m + 1.0f,
                     prefer_tb ? Terminal::Tablebase : Terminal::EndOfGame);
-    if (bounds_invalidated) *bounds_invalidated = false;
     return true;
   }
 
@@ -2939,20 +2914,9 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
 
   const auto [old_pl_lower, old_pl_upper] = pl->GetBounds();
   const bool old_pl_tb = pl->IsTbBound();
-  if (invalidated_context) {
-    if (lower < old_pl_lower || upper > old_pl_upper) {
-      pl->ClearBounds();
-      p->ClearBounds();
-      if (bounds_invalidated) *bounds_invalidated = true;
-      return true;
-    }
-    // Never write a path-local repetition tightening into a shared LowNode.
-    if (has_repetition_child && pl->IsTransposition()) {
-      return false;
-    }
-  }
   // Never widen an existing soft bound (e.g. a TB soft bound seeded on pl)
-  // when children only prove a looser partial bound.
+  // when children only prove a looser partial bound. Disjoint bounds (e.g. a
+  // path-local 3-fold draw overriding a history-blind TB loss) are accepted.
   bool pl_changed = true;
   if (lower <= old_pl_lower && upper >= old_pl_upper) {
     if (lower < old_pl_lower || upper > old_pl_upper) {
