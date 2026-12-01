@@ -225,40 +225,6 @@ class Node {
   void AdjustForTerminal(float v, float d, float m, int multivisit);
   // Revert visits to a node which ended in a now reverted terminal.
   void RevertTerminalVisits(float v, float d, float m, int multivisit);
-  // If this (non-terminal) node has a visited child that is itself a
-  // decisively-proven win for this node's own mover, snaps this node's own
-  // WL/D/M to match the fastest (shortest M) such child, in place of
-  // whatever plain running average FinalizeScoreUpdate would otherwise
-  // leave them at. Returns true if it adopted one, false if none qualified
-  // (left completely untouched). See the call site in search.cc
-  // (DoBackupUpdateSingleNode) for the full rationale: a rational mover,
-  // having found ANY proven win among their options, always takes it over
-  // an unresolved or slower alternative, so this node's own true value is
-  // at least that good -- a plain average across every continuation
-  // explored so far (some of which may be far slower, or not resolved at
-  // all) can systematically under-represent that, in exactly the "found
-  // the right move, reported a much longer mate than actually needed" way
-  // this was written to fix.
-  //
-  // A "decisive" child is one that's either genuinely Node::Terminal, or
-  // was itself adopted by this same call one level further down: adoption
-  // always sets wl_ to exactly +-1 (the same exact value MakeTerminal uses
-  // for a clean win/loss, which ordinary network evaluation essentially
-  // never produces exactly), so checking for that exact value is how a
-  // caller can cascade this more than one level up in a single backup
-  // pass without needing a new persistent per-node flag -- see the return
-  // value's use at the call site. A concurrent, unrelated backup through a
-  // different child can transiently dilute that exact value via ordinary
-  // averaging before this next runs on the same node; that's fine here --
-  // this whole mechanism is a soft, best-effort aid to PUCT and reporting,
-  // nothing the terminal/bounds machinery depends on, so an occasionally-
-  // missed cascade just delays the correction by one more visit rather
-  // than being any kind of correctness issue.
-  //
-  // Idempotent and safe to call repeatedly: always recomputed from
-  // currently-visited children, so a later-discovered faster win simply
-  // displaces an earlier, slower one on the next call.
-  bool UpdateBestKnownDecisiveChild();
   // When search decides to treat one visit as several (in case of collisions
   // or visiting terminal nodes several times), it amplifies the visit by
   // incrementing n_in_flight.

@@ -397,35 +397,6 @@ void Node::RevertTerminalVisits(float v, float d, float m, int multivisit) {
   }
 }
 
-bool Node::UpdateBestKnownDecisiveChild() {
-  Node* best = nullptr;
-  for (Node* child : VisitedNodes()) {
-    // See the declaration comment in node.h for why "was itself adopted"
-    // (exact wl_ of +-1, without necessarily being Node::Terminal) counts
-    // here too, not just a literal terminal.
-    const bool decisive = child->IsTerminal() || child->GetWL() == 1.0f ||
-                          child->GetWL() == -1.0f;
-    if (!decisive) continue;
-    // child->GetWL() is already expressed from this node's own mover's
-    // perspective (child's "value from whoever's move created it" is
-    // exactly this node's own mover, since this node's mover is the one
-    // who made that move) -- no sign flip needed to compare siblings, same
-    // convention MaybeSetBounds already relies on when aggregating over
-    // p->Edges(). Positive means a win for this node's mover.
-    if (child->GetWL() <= 0.0f) continue;
-    if (!best || child->GetM() < best->GetM()) best = child;
-  }
-  if (!best) return false;
-  // This node's own WL/D/M, unlike a child's, must be expressed from
-  // whoever's move created *this* node (i.e. one ply further back) --
-  // hence the sign flip here, matching MakeTerminal(-upper, ...) in
-  // MaybeSetBounds for the equivalent full-collapse case.
-  wl_ = -best->GetWL();
-  d_ = best->GetD();
-  m_ = best->GetM() + 1.0f;
-  return true;
-}
-
 void Node::UpdateChildrenParents() {
   if (!solid_children_) {
     Node* cur_child = child_.get();

@@ -809,25 +809,6 @@ std::vector<EdgeAndNode> Search::GetBestChildrenNoTemperature(Node* parent,
           }
           return wl < 0.0 ? kTerminalLoss : kTerminalWin;
         };
-        // Tried extending this rank to also treat a node "adopted" by
-        // Node::UpdateBestKnownDecisiveChild (wl_ snapped to exactly +-1
-        // without being formally Node::Terminal) the same as a literal
-        // proven child, matching PN-MCTS's "always prefer a proven child
-        // outright" final-move-selection rule. Reverted: a full 740-EPD
-        // sweep showed a real regression from it, not just an ambiguous
-        // aggregate -- two positions that were previously solved exactly
-        // (matetrackpv.epd lines 4447 and 5271) lost their mate claim
-        // entirely once this shipped, one of them (5271) with the SAME
-        // move still chosen, just no longer confirmed. Most likely cause:
-        // this rank is also read by current_best_edge_ updates *during*
-        // search (not just final reporting), so always outranking any
-        // higher-N non-adopted candidate could destabilize which edge
-        // current_best_edge_ tracks mid-search, pulling attention away
-        // from a line that was actually converging correctly. The backup
-        // cascade this was meant to complement (UpdateBestKnownDecisiveChild
-        // itself) still stands on its own -- it only touches WL/D/M, never
-        // this ranking -- and the same sweep showed it to be a clean, if
-        // modest, improvement by itself.
 
         // If moves have different outcomes, prefer better outcome.
         const auto a_rank = GetEdgeRank(a);
@@ -2361,10 +2342,6 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float m_delta = 0.0f;
   uint32_t solid_threshold =
       static_cast<uint32_t>(params_.GetSolidTreeThreshold());
-  // Tracks whether the PREVIOUS node processed in this walk (n's own
-  // child, since the walk goes leaf -> root) is terminal -- see the
-  // UpdateBestKnownDecisiveChild call below for why.
-  bool child_is_terminal = node->IsTerminal();
   for (Node *n = node, *p; n != search_->root_node_->GetParent(); n = p) {
     p = n->GetParent();
 
@@ -2379,33 +2356,6 @@ void SearchWorker::DoBackupUpdateSingleNode(
     if (n_to_fix > 0 && !n->IsTerminal()) {
       n->AdjustForTerminal(v_delta, d_delta, m_delta, n_to_fix);
     }
-    bool n_adopted_decisive_child = false;
-    if (!n->IsTerminal() && child_is_terminal) {
-      // A child just became terminal (this pass, or an earlier one -- it
-      // doesn't matter which, this is idempotent), or was itself adopted
-      // by this same mechanism one level down (see child_is_terminal's
-      // update below, and the return-value comment on
-      // UpdateBestKnownDecisiveChild). n itself isn't terminal -- proving
-      // that needs EVERY child resolved, which MaybeSetBounds below still
-      // requires exactly as before, untouched -- but n's mover having
-      // found even one decisively-proven winning child among possibly
-      // many unresolved ones is real information a plain running average
-      // can bury under whatever else has been explored under n, some of
-      // it possibly much slower. Only touches n's own WL/D/M (not its
-      // bounds/terminal status), so this can never make MaybeSetBounds
-      // collapse anything it wouldn't have otherwise -- it only helps
-      // PUCT and reporting recognize sooner what's already true. See
-      // Node::UpdateBestKnownDecisiveChild.
-      // Must run AFTER FinalizeScoreUpdate above, not before -- otherwise
-      // that call's own averaging would immediately blend this override
-      // back toward the old, unresolved value.
-      n_adopted_decisive_child = n->UpdateBestKnownDecisiveChild();
-    }
-    // Feeds the next iteration (n's own parent): carrying "adopted" the
-    // same as "genuinely terminal" is what lets a single backup pass
-    // cascade a decisive discovery all the way to the root in one go,
-    // rather than needing one more separate playout per extra level.
-    child_is_terminal = n->IsTerminal() || n_adopted_decisive_child;
     if (n->GetN() >= solid_threshold) {
       if (n->MakeSolid() && n == search_->root_node_) {
         // If we make the root solid, the current_best_edge_ becomes invalid and
