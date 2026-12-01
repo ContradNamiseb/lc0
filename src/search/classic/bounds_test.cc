@@ -709,6 +709,8 @@ TEST(ClassicBoundsTest, RefineTerminalWaitsForUnvisitedTablebaseWin) {
   SearchBoundsTestPeer::Backup(worker, c2, 1.0f, 0.0f, 6.0f, 2);
   EXPECT_TRUE(p->IsTbTerminal());
   EXPECT_FLOAT_EQ(p->GetM(), 7.0f);
+}
+
 TEST(ClassicBoundsTest, MateIn1LeafPvEndsInCheckmate) {
   // 1. Winning mate-in-2 (7k/6p1/5K2/8/8/8/8/6R1 w - - 0 1: 1. Kf7 Kh7 2. Rh1#
   //    or 1. Rxg7 Kh8 2. Kg6 ...; fastest is M2 = 3 plies).
@@ -1286,6 +1288,8 @@ TEST(DagClassicBoundsTest, RefineTerminalWaitsForUnvisitedCheckmate) {
   EXPECT_FLOAT_EQ(p->GetM(), 2.0f);
   EXPECT_TRUE(pl->WLDMInvariantsHold());
   EXPECT_TRUE(p->WLDMInvariantsHold());
+}
+
 TEST(DagClassicBoundsTest, MateProofCacheHitAndEvictionPvEndsInCheckmate) {
   // Position after 1. Kf2 Kh1 2. Ne3 Kh2 in the knights mate-6:
   // White has forced mate in 4 (7 plies: e3f1 h2h1 f4h3 g4h3 g3g4 h3h2 f1g3#).
