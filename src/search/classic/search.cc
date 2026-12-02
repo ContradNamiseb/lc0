@@ -265,11 +265,26 @@ inline double WDLRescale(float& v, float& d, float wdl_rescale_ratio,
   }
   return 0;
 }
+
+bool IsProvenRootWin(const EdgeAndNode& edge) {
+  if (edge.GetN() == 0) return false;
+  const auto [lo, hi] = edge.GetBounds();
+  return lo == GameResult::WHITE_WON && hi == GameResult::WHITE_WON;
+}
+
+bool IsSoftTbProvenOutcome(const EdgeAndNode& edge) {
+  if (edge.GetN() == 0 || edge.IsTerminal()) return false;
+  const auto [lo, hi] = edge.GetBounds();
+  return lo == hi && lo != GameResult::DRAW;
+}
 }  // namespace
 
-void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
+void Search::SendUciInfo(bool is_final) REQUIRES(nodes_mutex_)
+    REQUIRES(counters_mutex_) {
   const auto max_pv = params_.GetMultiPv();
-  const auto edges = GetBestChildrenNoTemperature(root_node_, max_pv, 0);
+  const auto edges =
+      is_final ? GetFinalBestChildrenNoTemperature(max_pv)
+               : GetBestChildrenNoTemperature(root_node_, max_pv, 0);
   const auto score_type = params_.GetScoreType();
   const auto per_pv_counters = params_.GetPerPvCounters();
   const auto draw_score = GetDrawScore(false);
@@ -306,6 +321,13 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
     auto& uci_info = uci_infos.back();
     auto wl = edge.GetWL(default_wl);
     auto d = edge.GetD(default_d);
+    auto q = edge.GetQ(default_q, draw_score);
+    if (IsSoftTbProvenOutcome(edge)) {
+      const auto [lo, hi] = edge.GetBounds();
+      wl = (lo == GameResult::WHITE_WON) ? 1.0f : -1.0f;
+      d = 0.0f;
+      q = wl;
+    }
     float mu_uci = 0.0f;
     if (score_type == "WDL_mu" || (params_.GetWDLRescaleDiff() != 0.0f &&
                                    contempt_mode_ != ContemptMode::NONE)) {
@@ -320,7 +342,6 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
               : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
           sign, true, params_.GetWDLMaxS());
     }
-    const auto q = edge.GetQ(default_q, draw_score);
     if (edge.IsTerminal() && !edge.IsTbTerminal() && wl != 0.0f) {
       uci_info.mate = std::copysign(
           std::round(edge.GetM(0.0f)) / 2 + 1, wl);
@@ -666,8 +687,8 @@ void Search::MaybeTriggerStop(const IterationStats& stats,
   // If we are the first to see that stop is needed.
   if (stop_.load(std::memory_order_acquire) && ok_to_respond_bestmove_ &&
       !bestmove_is_sent_) {
-    SendUciInfo();
     EnsureBestMoveKnown();
+    SendUciInfo(/*is_final=*/true);
     SendMovesStats();
     BestMoveInfo info(final_bestmove_, final_pondermove_);
     uci_responder_->OutputBestMove(&info);
@@ -687,9 +708,16 @@ Eval Search::GetBestEval(Move* move, bool* is_terminal) const {
   float parent_d = root_node_->GetD();
   float parent_m = root_node_->GetM();
   if (!root_node_->HasChildren()) return {parent_wl, parent_d, parent_m};
-  EdgeAndNode best_edge = GetBestChildNoTemperature(root_node_, 0);
+  const auto final_edges = GetFinalBestChildrenNoTemperature(1);
+  if (final_edges.empty()) return {parent_wl, parent_d, parent_m};
+  const EdgeAndNode best_edge = final_edges.front();
   if (move) *move = best_edge.GetMove(played_history_.IsBlackToMove());
   if (is_terminal) *is_terminal = best_edge.IsTerminal();
+  if (IsSoftTbProvenOutcome(best_edge)) {
+    const auto [lo, hi] = best_edge.GetBounds();
+    return {(lo == GameResult::WHITE_WON) ? 1.0f : -1.0f, 0.0f,
+            best_edge.GetM(parent_m - 1) + 1};
+  }
   return {best_edge.GetWL(parent_wl), best_edge.GetD(parent_d),
           best_edge.GetM(parent_m - 1) + 1};
 }
@@ -744,9 +772,11 @@ void Search::EnsureBestMoveKnown() REQUIRES(nodes_mutex_)
     }
   }
 
+  auto final_edges = GetFinalBestChildrenNoTemperature(1);
   auto bestmove_edge = temperature
                            ? GetBestRootChildWithTemperature(temperature)
-                           : GetBestChildNoTemperature(root_node_, 0);
+                           : (final_edges.empty() ? EdgeAndNode()
+                                                  : final_edges.front());
   final_bestmove_ = bestmove_edge.GetMove(played_history_.IsBlackToMove());
 
   if (bestmove_edge.GetN() > 0 && bestmove_edge.node()->HasChildren()) {
@@ -849,6 +879,79 @@ EdgeAndNode Search::GetBestChildNoTemperature(Node* parent, int depth) const {
   return res.empty() ? EdgeAndNode() : res.front();
 }
 
+std::vector<EdgeAndNode> Search::GetFinalBestChildrenNoTemperature(
+    int count) const {
+  if (root_node_->GetN() == 0) return {};
+  const float draw_score = GetDrawScore(false);
+  std::vector<EdgeAndNode> edges;
+  bool has_proven_win = false;
+  for (auto& edge : root_node_->Edges()) {
+    if (!root_move_filter_.empty() &&
+        std::find(root_move_filter_.begin(), root_move_filter_.end(),
+                  edge.GetMove()) == root_move_filter_.end()) {
+      continue;
+    }
+    if (IsProvenRootWin(edge)) has_proven_win = true;
+    edges.push_back(edge);
+  }
+  if (!has_proven_win) {
+    return GetBestChildrenNoTemperature(root_node_, count, 0);
+  }
+  const auto middle = (static_cast<int>(edges.size()) > count)
+                          ? edges.begin() + count
+                          : edges.end();
+  std::partial_sort(
+      edges.begin(), middle, edges.end(),
+      [draw_score](const auto& a, const auto& b) {
+        auto FinalTier = [](const EdgeAndNode& edge) {
+          if (!IsProvenRootWin(edge)) return 0;
+          return (edge.IsTerminal() && !edge.IsTbTerminal()) ? 2 : 1;
+        };
+        const int a_tier = FinalTier(a);
+        const int b_tier = FinalTier(b);
+        if (a_tier != b_tier) return a_tier > b_tier;
+
+        if (a_tier == 2) {
+          if (a.GetM(0.0f) != b.GetM(0.0f)) return a.GetM(0.0f) < b.GetM(0.0f);
+        }
+        if (a_tier >= 1) {
+          if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
+          if (a.GetQ(0.0f, draw_score) != b.GetQ(0.0f, draw_score)) {
+            return a.GetQ(0.0f, draw_score) > b.GetQ(0.0f, draw_score);
+          }
+          return a.GetP() > b.GetP();
+        }
+
+        enum EdgeRank {
+          kTerminalLoss,
+          kTablebaseLoss,
+          kNonTerminal,
+        };
+        auto GetFallbackRank = [](const EdgeAndNode& edge) {
+          const auto wl = edge.GetWL(0.0f);
+          if (edge.GetN() == 0 || !edge.IsTerminal() || !wl) {
+            return kNonTerminal;
+          }
+          return edge.IsTbTerminal() ? kTablebaseLoss : kTerminalLoss;
+        };
+        const auto a_rank = GetFallbackRank(a);
+        const auto b_rank = GetFallbackRank(b);
+        if (a_rank != b_rank) return a_rank > b_rank;
+        if (a_rank == kNonTerminal) {
+          if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
+          if (a.GetQ(0.0f, draw_score) != b.GetQ(0.0f, draw_score)) {
+            return a.GetQ(0.0f, draw_score) > b.GetQ(0.0f, draw_score);
+          }
+          return a.GetP() > b.GetP();
+        }
+        return a.GetM(0.0f) > b.GetM(0.0f);
+      });
+  if (count < static_cast<int>(edges.size())) {
+    edges.resize(count);
+  }
+  return edges;
+}
+
 // Returns a child of a root chosen according to weighted-by-temperature visit
 // count.
 EdgeAndNode Search::GetBestRootChildWithTemperature(float temperature) const {
@@ -863,12 +966,23 @@ EdgeAndNode Search::GetBestRootChildWithTemperature(float temperature) const {
   const float fpu =
       GetFpu(params_, root_node_, /* is_root= */ true, draw_score);
 
+  bool has_proven_win = false;
   for (auto& edge : root_node_->Edges()) {
     if (!root_move_filter_.empty() &&
         std::find(root_move_filter_.begin(), root_move_filter_.end(),
                   edge.GetMove()) == root_move_filter_.end()) {
       continue;
     }
+    if (IsProvenRootWin(edge)) has_proven_win = true;
+  }
+
+  for (auto& edge : root_node_->Edges()) {
+    if (!root_move_filter_.empty() &&
+        std::find(root_move_filter_.begin(), root_move_filter_.end(),
+                  edge.GetMove()) == root_move_filter_.end()) {
+      continue;
+    }
+    if (has_proven_win && !IsProvenRootWin(edge)) continue;
     if (edge.GetN() + offset > max_n) {
       max_n = edge.GetN() + offset;
       max_eval = edge.GetQ(fpu, draw_score);
@@ -884,6 +998,7 @@ EdgeAndNode Search::GetBestRootChildWithTemperature(float temperature) const {
                   edge.GetMove()) == root_move_filter_.end()) {
       continue;
     }
+    if (has_proven_win && !IsProvenRootWin(edge)) continue;
     if (edge.GetQ(fpu, draw_score) < min_eval) continue;
     sum += std::pow(
         std::max(0.0f,
@@ -906,6 +1021,7 @@ EdgeAndNode Search::GetBestRootChildWithTemperature(float temperature) const {
                   edge.GetMove()) == root_move_filter_.end()) {
       continue;
     }
+    if (has_proven_win && !IsProvenRootWin(edge)) continue;
     if (edge.GetQ(fpu, draw_score) < min_eval) continue;
     if (idx-- == 0) return edge;
   }

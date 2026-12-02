@@ -112,6 +112,7 @@ class Search {
   EdgeAndNode GetBestChildNoTemperature(Node* parent, int depth) const;
   std::vector<EdgeAndNode> GetBestChildrenNoTemperature(Node* parent, int count,
                                                         int depth) const;
+  std::vector<EdgeAndNode> GetFinalBestChildrenNoTemperature(int count) const;
   EdgeAndNode GetBestRootChildWithTemperature(float temperature) const;
 
   int64_t GetTimeSinceStart() const;
@@ -127,11 +128,11 @@ class Search {
     bool stm_wins;
   };
   // Requires nodes_mutex_ and counters_mutex_ to be held.
-  void CollectUciInfo(const classic::IterationStats& stats,
+  void CollectUciInfo(const classic::IterationStats& stats, bool is_final,
                       std::vector<ThinkingInfo>* uci_infos,
                       std::vector<PendingMatePv>* pending_pvs);
   // Requires nodes_mutex_ and counters_mutex_ to be held.
-  void SendUciInfo(const classic::IterationStats& stats);
+  void SendUciInfo(const classic::IterationStats& stats, bool is_final = false);
   // Cold-path PV completion for childless EndOfGame mate leaves (1-ply mate-in-1
   // leaves and MateProofCache hits). Lock-free (uses only MateProofCache::Probe).
   void CompleteMatePv(ChessBoard board, bool flip, int rem_plies,
