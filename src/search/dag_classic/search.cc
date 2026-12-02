@@ -2513,7 +2513,7 @@ void SearchWorker::DoBackupUpdate() {
 bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
     Node* n, const std::shared_ptr<LowNode>& nl, float& v, float& d, float& m,
     uint32_t& n_to_fix, float& v_delta, float& d_delta, float& m_delta,
-    bool& update_parent_bounds) const {
+    bool& update_parent_bounds, bool skip_transposition_sync) const {
   if (n->IsTerminal()) {
     if (nl && nl->IsTerminal() && params_.GetStickyEndgames()) {
       const float nl_m = nl->GetM() + 1.0f;
@@ -2552,6 +2552,12 @@ bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
     return true;
   }
 
+  // A path-local repetition invalidation must not re-adopt the shared LowNode's
+  // history-blind values; keep the draw values for this path.
+  if (skip_transposition_sync && nl->IsTransposition() && !nl->IsTerminal()) {
+    return false;
+  }
+
   // Use information from transposition or a new terminal.
   if (nl->IsTransposition() || nl->IsTerminal() || n->GetN() < nl->GetN()) {
     // Adapt information from low node to node by flipping Q sign, bounds,
@@ -2588,8 +2594,21 @@ bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
         const auto [old_lower, old_upper] = n->GetBounds();
         if (old_lower != new_lower || old_upper != new_upper ||
             n->IsTbBound() != new_tb_bound) {
-          n->SetBounds(new_lower, new_upper, new_tb_bound);
-          update_parent_bounds = true;
+          // Do not re-instate a shared LowNode's history-blind bounds on a
+          // node that has a path-local repetition child. This can happen on a
+          // later non-repeating backup when MaybeSetBounds did not run.
+          bool has_repetition_child = false;
+          for (const auto& edge : n->Edges()) {
+            if (edge.IsRepetition()) {
+              has_repetition_child = true;
+              break;
+            }
+          }
+          if (!(nl->IsTransposition() && nl->HasTightenedBounds() &&
+                has_repetition_child)) {
+            n->SetBounds(new_lower, new_upper, new_tb_bound);
+            update_parent_bounds = true;
+          }
         }
       }
     }
@@ -2656,6 +2675,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
   }
 
   bool bounds_invalidated = false;
+  bool path_invalidated = false;
   if (nr >= 2) {
     // Three-fold itself has to be handled as a terminal to produce relevant
     // results. Unlike two-folds that can keep updating their "real" values.
@@ -2728,7 +2748,8 @@ void SearchWorker::DoBackupUpdateSingleNode(
     if (update_parent_bounds && p != search_->root_node_) {
       if (!pl->IsTerminal()) {
         update_parent_bounds = MaybeSetBounds(
-            p, m, &n_to_fix, &v_delta, &d_delta, &m_delta, &bounds_invalidated);
+            p, m, &n_to_fix, &v_delta, &d_delta, &m_delta, &bounds_invalidated,
+            &path_invalidated);
       } else {
         update_parent_bounds = MaybeRefineTerminal(p, pl);
       }
@@ -2781,7 +2802,8 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
     MaybeAdjustForTerminalOrTransposition(p, pl, v, d, m, n_to_fix, v_delta,
                                           d_delta, m_delta,
-                                          update_parent_bounds);
+                                          update_parent_bounds,
+                                          path_invalidated);
 
     // Update the stats.
     // Best move.
@@ -2815,8 +2837,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
 bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
                                   float* v_delta, float* d_delta,
-                                  float* m_delta,
-                                  bool* bounds_invalidated) const {
+                                  float* m_delta, bool* bounds_invalidated,
+                                  bool* path_invalidated) const {
+  if (path_invalidated) *path_invalidated = false;
   auto losing_m = 0.0f;
   auto best_eog_win_m = std::numeric_limits<float>::infinity();
   auto best_tb_win_m = std::numeric_limits<float>::infinity();
@@ -2949,8 +2972,16 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
   const bool old_pl_tb = pl->IsTbBound();
   if (invalidated_context) {
     if (lower < old_pl_lower || upper > old_pl_upper) {
-      pl->ClearBounds();
-      p->ClearBounds();
+      if (has_repetition_child && pl->IsTransposition()) {
+        // This invalidation is path-local. Never strip a shared LowNode's TB
+        // bounds (and with them the 0.95 Q band) for every other path that
+        // transposes here; clear only this node's bounds and propagate.
+        p->ClearBounds();
+        if (path_invalidated) *path_invalidated = true;
+      } else {
+        pl->ClearBounds();
+        p->ClearBounds();
+      }
       if (bounds_invalidated) *bounds_invalidated = true;
       return true;
     }

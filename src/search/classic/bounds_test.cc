@@ -1494,7 +1494,8 @@ TEST(DagClassicBoundsTest,
   SearchWorker worker(&search, search.GetParams());
 
   // Backing up c1 as a 3-fold repetition overrides its TB win -> invalidates
-  // pl and p's stale win bounds, without writing a path-local draw onto c1_ln.
+  // p's stale win bounds, without writing a path-local draw onto c1_ln or
+  // stripping the shared pl's TB bounds.
   ASSERT_TRUE(root->TryStartScoreUpdate());
   ASSERT_TRUE(p->TryStartScoreUpdate());
   ASSERT_TRUE(c1->TryStartScoreUpdate());
@@ -1504,9 +1505,36 @@ TEST(DagClassicBoundsTest,
   EXPECT_TRUE(c1->IsRepetition());
   EXPECT_EQ(c1_ln->GetBounds(),
             (Bounds{GameResult::BLACK_WON, GameResult::BLACK_WON}));
-  EXPECT_EQ(pl->GetBounds(), (Bounds{GameResult::BLACK_WON, GameResult::WHITE_WON}));
-  EXPECT_FALSE(pl->IsTbBound());
-  EXPECT_EQ(p->GetBounds(), (Bounds{GameResult::BLACK_WON, GameResult::WHITE_WON}));
+  // The path node is invalidated, but the shared LowNode keeps its TB bound:
+  // clearing it would disable the 0.95 Q band for every other path through pl.
+  EXPECT_EQ(pl->GetBounds(),
+            (Bounds{GameResult::WHITE_WON, GameResult::WHITE_WON}));
+  EXPECT_TRUE(pl->IsTbBound());
+  EXPECT_EQ(p->GetBounds(),
+            (Bounds{GameResult::BLACK_WON, GameResult::WHITE_WON}));
+  EXPECT_FALSE(p->IsTbBound());
+  EXPECT_EQ(other_p->GetBounds(),
+            (Bounds{GameResult::BLACK_WON, GameResult::BLACK_WON}));
+  EXPECT_TRUE(other_p->IsTbBound());
+
+  // A later non-repeating backup through the same shared pl must not re-sync
+  // p's history-blind TB bounds from pl.
+  auto p_it = p->Edges();
+  ++p_it;
+  Node* c2 = p_it.GetOrSpawnNode(p);
+  auto c2_ln = std::make_shared<LowNode>(MoveList{MakeMove("d7d5")});
+  c2_ln->FinalizeScoreUpdate(0.0f, 0.0f, 10.0f, 1);
+  c2->SetLowNode(c2_ln);
+  c2->TryStartScoreUpdate();
+  c2->FinalizeScoreUpdate(0.0f, 0.0f, 10.0f, 1);
+
+  ASSERT_TRUE(root->TryStartScoreUpdate());
+  ASSERT_TRUE(p->TryStartScoreUpdate());
+  ASSERT_TRUE(c2->TryStartScoreUpdate());
+  BackupPath path2 = {{root, 0, 0}, {p, 0, 0}, {c2, 0, 0}};
+  SearchBoundsTestPeer::Backup(worker, path2, tree.GetPositionHistory());
+  EXPECT_EQ(p->GetBounds(),
+            (Bounds{GameResult::BLACK_WON, GameResult::WHITE_WON}));
   EXPECT_FALSE(p->IsTbBound());
 }
 

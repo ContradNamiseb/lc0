@@ -617,12 +617,14 @@ class SearchWorker {
                                              float& v, float& d, float& m,
                                              uint32_t& n_to_fix, float& v_delta,
                                              float& d_delta, float& m_delta,
-                                             bool& update_parent_bounds) const;
+                                             bool& update_parent_bounds,
+                                             bool skip_transposition_sync = false) const;
   void DoBackupUpdateSingleNode(const NodeToProcess& node_to_process);
   // Returns whether a node's bounds were set or invalidated based on children.
   bool MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix, float* v_delta,
                       float* d_delta, float* m_delta,
-                      bool* bounds_invalidated = nullptr) const;
+                      bool* bounds_invalidated = nullptr,
+                      bool* path_invalidated = nullptr) const;
   // Refines an already-terminal low node's moves-left or upgrades Tablebase to
   // EndOfGame when a child proves a strictly better terminal.
   bool MaybeRefineTerminal(Node* p, const std::shared_ptr<LowNode>& pl) const;
