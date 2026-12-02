@@ -394,9 +394,10 @@ void Search::CollectUciInfo(const classic::IterationStats& stats, bool is_final,
               : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
           sign, true, params_.GetWDLMaxS());
     }
-    if (edge.IsTerminal() && !edge.IsTbTerminal() && wl != 0.0f) {
+    if (edge.IsTerminal() && wl != 0.0f) {
       uci_info.mate = std::copysign(
-          std::round(edge.GetM(0.0f) + 1) / 2, wl);
+          std::round(edge.GetM(0.0f) + 1) / 2 + (edge.IsTbTerminal() ? 100 : 0),
+          wl);
     } else if (score_type == "centipawn_with_drawscore") {
       uci_info.score = 90 * tan(1.5637541897 * q);
     } else if (score_type == "centipawn") {
