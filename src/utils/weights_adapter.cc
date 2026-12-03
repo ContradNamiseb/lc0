@@ -55,7 +55,9 @@ float LayerAdapter::Iterator::ExtractValue(const std::byte* ptr,
     }
     case pblczero::Weights::Layer::INT8: {
       const float value = static_cast<float>(*reinterpret_cast<const int8_t*>(ptr));
-      if (adapter->scales_ == nullptr) return value;
+      if (adapter->scales_ == nullptr) {
+        throw Exception("INT8 layer missing per-row scales");
+      }
       const size_t idx =
           static_cast<size_t>(ptr - adapter->data_) / adapter->element_size_;
       return value * (*adapter->scales_)[idx / adapter->row_size_];

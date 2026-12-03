@@ -303,7 +303,8 @@ class EncoderBlock {
             const int32_t* int32_zero_co = nullptr,
             bool qkv_already_quantized = false,
             uint8_t* ln2_quantized_out = nullptr,
-            float next_qkv_inv_scale = 0.0f, int next_qkv_zp = 0);
+            float next_qkv_inv_scale = 0.0f, int next_qkv_zp = 0,
+            bool use_int8_ln_fusion = true);
 
   bool uses_int8() const { return use_int8_; }
   int d_model() const { return mha_q_size_; }

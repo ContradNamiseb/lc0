@@ -2072,7 +2072,8 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
                                   const int32_t* int32_zero_co,
                                   bool qkv_already_quantized,
                                   uint8_t* ln2_quantized_out,
-                                  float next_qkv_inv_scale, int next_qkv_zp) {
+                                  float next_qkv_inv_scale, int next_qkv_zp,
+                                  bool use_int8_ln_fusion) {
 
   //CERR << "EncoderBlock<DataType>::Eval. ";
 
@@ -2309,7 +2310,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
   // buffer1/in_out_tensor -> scratch
-  if (run_int8) {
+  if (run_int8 && use_int8_ln_fusion) {
     // Fuse LN1 with the quantization of the FFN dense1 input.
     LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1,
                         mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
@@ -2326,6 +2327,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   if (run_int8) {
     // Super-fused W8A8 FFN: LN1 already wrote u8 -> FFN1 (s32) -> [dequant+bias1+act+quant u8] -> FFN2 (s32) -> buffer1
     const int batch = N * 64;
+    if (!use_int8_ln_fusion) {
+      quantizeToU8<DataType>(int8_act_buf, scratch,
+                             batch * embedding_op_size_,
+                             ffn_dense1_inv_act_scale_, ffn_dense1_act_zp_,
+                             sycl_queue);
+    }
     oneapi::mkl::blas::column_major::gemm_bias(
         sycl_queue, transpose_type_transpose, transpose_type_notranspose,
         oneapi::mkl::offset::fix, ffn_dense1_size_, batch, embedding_op_size_,
@@ -2867,14 +2874,15 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
     EncoderBlock<DataType>* next = has_next ? encoder_weights_[i + 1] : nullptr;
     const bool fuse_next =
         use_int8_ln_fusion_ && has_next && pEnc->uses_int8() &&
-        int8_act_buf_ != nullptr && int32_gemm_buf_ != nullptr &&
-        int32_zero_co_ != nullptr && next->qkv_inv_scale() > 0.0f;
+        next->uses_int8() && int8_act_buf_ != nullptr &&
+        int32_gemm_buf_ != nullptr && int32_zero_co_ != nullptr &&
+        next->qkv_inv_scale() > 0.0f;
     pEnc->Eval(N, output_tensor, (DataType*)scratch, buffer1, buffer2,
                sycl_queue, offset_pointers, int8_act_buf_, int32_gemm_buf_,
                int32_zero_co_, prev_qkv_quantized,
                fuse_next ? int8_act_buf_ : nullptr,
                fuse_next ? next->qkv_inv_scale() : 0.0f,
-               fuse_next ? next->qkv_zp() : 0);
+               fuse_next ? next->qkv_zp() : 0, use_int8_ln_fusion_);
     prev_qkv_quantized = fuse_next;
   }  // End of encoder blocks
 }
@@ -3064,6 +3072,7 @@ struct Int8ResidualTower<DataType>::Impl {
     dnnl::memory m_in_u8_blk;
     size_t in_u8_bytes = 0;
     size_t in_src_bytes = 0;
+    bool in_reord_needed = false;
     dnnl::memory m_buf_a;
     dnnl::memory m_buf_b;
     dnnl::memory m_u1;
@@ -3266,9 +3275,12 @@ struct Int8ResidualTower<DataType>::Impl {
 
     if (input_conv != nullptr) {
       has_input_conv_ = true;
+      if (input_conv->weights.size() % (C_ * 9) != 0) {
+        throw Exception("Invalid INT8 input convolution weight dimensions.");
+      }
       input_channels_ =
           static_cast<int>(input_conv->weights.size() / (C_ * 9));
-      if (input_channels_ <= 0 ||
+      if (input_channels_ != kInputPlanes || input_channels_ <= 109 ||
           input_conv->biases.size() != static_cast<size_t>(C_)) {
         throw Exception("Invalid INT8 input convolution weights.");
       }
@@ -3320,7 +3332,7 @@ struct Int8ResidualTower<DataType>::Impl {
           dnnl::algorithm::convolution_direct,
           dnnl::memory::desc({32, input_channels_, 8, 8},
                              dnnl::memory::data_type::u8,
-                             dnnl::memory::format_tag::nhwc),
+                             dnnl::memory::format_tag::any),
           in_wei_any, bia_md_,
           dnnl::memory::desc({32, C_, 8, 8}, kIoType,
                              dnnl::memory::format_tag::nhwc),
@@ -3390,22 +3402,30 @@ struct Int8ResidualTower<DataType>::Impl {
           dnnl::memory::format_tag::nhwc);
       auto in_pd = dnnl::convolution_forward::primitive_desc(
           eng_, dnnl::prop_kind::forward_inference,
-          dnnl::algorithm::convolution_direct, in_nhwc_md, input_w_md_,
-          bia_md_, plan.nhwc_io_md, {1, 1}, {1, 1}, {1, 1}, input_attr_);
+          dnnl::algorithm::convolution_direct,
+          dnnl::memory::desc({B, input_channels_, 8, 8},
+                             dnnl::memory::data_type::u8,
+                             dnnl::memory::format_tag::any),
+          input_w_md_, bia_md_, plan.nhwc_io_md, {1, 1}, {1, 1}, {1, 1},
+          input_attr_);
       plan.in_conv = dnnl::convolution_forward(in_pd);
       plan.in_u8_bytes =
           static_cast<size_t>(B) * 64 * static_cast<size_t>(input_channels_);
-      plan.in_src_bytes = in_pd.src_desc().get_size();
+      plan.in_reord_needed = !(in_pd.src_desc() == in_nhwc_md);
+      plan.in_src_bytes =
+          plan.in_reord_needed ? in_pd.src_desc().get_size() : 0;
       plan.m_in_u8_nhwc = dnnl::sycl_interop::make_memory(
           in_nhwc_md, eng_, dnnl::sycl_interop::memory_kind::usm,
           DNNL_MEMORY_NONE);
-      plan.m_in_u8_blk = dnnl::sycl_interop::make_memory(
-          in_pd.src_desc(), eng_, dnnl::sycl_interop::memory_kind::usm,
-          DNNL_MEMORY_NONE);
-      plan.in_reord = dnnl::reorder(dnnl::reorder::primitive_desc(
-          eng_, in_nhwc_md, eng_, in_pd.src_desc()));
-      plan.args_ir[DNNL_ARG_FROM] = plan.m_in_u8_nhwc;
-      plan.args_ir[DNNL_ARG_TO] = plan.m_in_u8_blk;
+      if (plan.in_reord_needed) {
+        plan.m_in_u8_blk = dnnl::sycl_interop::make_memory(
+            in_pd.src_desc(), eng_, dnnl::sycl_interop::memory_kind::usm,
+            DNNL_MEMORY_NONE);
+        plan.in_reord = dnnl::reorder(dnnl::reorder::primitive_desc(
+            eng_, in_nhwc_md, eng_, in_pd.src_desc()));
+        plan.args_ir[DNNL_ARG_FROM] = plan.m_in_u8_nhwc;
+        plan.args_ir[DNNL_ARG_TO] = plan.m_in_u8_blk;
+      }
     }
     auto pd1 = dnnl::convolution_forward::primitive_desc(
         eng_, dnnl::prop_kind::forward_inference,
@@ -3439,7 +3459,8 @@ struct Int8ResidualTower<DataType>::Impl {
         plan.nhwc_io_md, eng_, dnnl::sycl_interop::memory_kind::usm,
         DNNL_MEMORY_NONE);
     if (has_input_conv_) {
-      plan.args_in[DNNL_ARG_SRC] = plan.m_in_u8_blk;
+      plan.args_in[DNNL_ARG_SRC] =
+          plan.in_reord_needed ? plan.m_in_u8_blk : plan.m_in_u8_nhwc;
       plan.args_in[DNNL_ARG_DST] = plan.m_buf_a;
       plan.args_in[DNNL_ARG_WEIGHTS] = input_w_mem_;
       plan.args_in[DNNL_ARG_BIAS] = m_input_b_;
@@ -3499,7 +3520,10 @@ struct Int8ResidualTower<DataType>::Impl {
     uint8_t* base_ptr = static_cast<uint8_t*>(scratch);
     if (total_needed > scratch_size) {
       if (total_needed > extra_scratch_size_) {
-        if (extra_scratch_) sycl::free(extra_scratch_, sycl_queue);
+        if (extra_scratch_) {
+          sycl_queue.wait();
+          sycl::free(extra_scratch_, sycl_queue);
+        }
         extra_scratch_ = sycl::malloc_device(total_needed, sycl_queue);
         extra_scratch_size_ = total_needed;
       }
@@ -3520,7 +3544,9 @@ struct Int8ResidualTower<DataType>::Impl {
 
     if (has_input_conv_) {
       plan.m_in_u8_nhwc.set_data_handle(in_u8_ptr);
-      plan.m_in_u8_blk.set_data_handle(in_src_ptr);
+      if (plan.in_reord_needed) {
+        plan.m_in_u8_blk.set_data_handle(in_src_ptr);
+      }
       const int cin = input_channels_;
       const float p109 = plane109_scale_;
       sycl_queue.parallel_for(
@@ -3542,10 +3568,14 @@ struct Int8ResidualTower<DataType>::Impl {
               in_u8_ptr[i] = 0;
             }
           });
-      plan.args_ir[DNNL_ARG_FROM] = plan.m_in_u8_nhwc;
-      plan.args_ir[DNNL_ARG_TO] = plan.m_in_u8_blk;
-      plan.in_reord.execute(strm_, plan.args_ir);
-      plan.args_in[DNNL_ARG_SRC] = plan.m_in_u8_blk;
+      if (plan.in_reord_needed) {
+        plan.args_ir[DNNL_ARG_FROM] = plan.m_in_u8_nhwc;
+        plan.args_ir[DNNL_ARG_TO] = plan.m_in_u8_blk;
+        plan.in_reord.execute(strm_, plan.args_ir);
+        plan.args_in[DNNL_ARG_SRC] = plan.m_in_u8_blk;
+      } else {
+        plan.args_in[DNNL_ARG_SRC] = plan.m_in_u8_nhwc;
+      }
       plan.args_in[DNNL_ARG_DST] = plan.m_buf_a;
       plan.in_conv.execute(strm_, plan.args_in);
     } else {

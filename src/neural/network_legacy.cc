@@ -298,9 +298,12 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
     if (block.act_scale() <= 0.0f || block.act_zp() > 255) {
       throw Exception("Invalid ConvBlock INT8 activation scale or zero-point.");
     }
+    w_scales = LayerAdapter(block.w_scales()).as_vector();
+    if (biases.size() != w_scales.size()) {
+      throw Exception("INT8 ConvBlock bias/scale dimensions mismatch");
+    }
     has_int8 = true;
     weights_i8 = LayerAdapter(block.weights()).as_int8_vector();
-    w_scales = LayerAdapter(block.w_scales()).as_vector();
     act_scale = block.act_scale();
     act_zp = static_cast<uint8_t>(block.act_zp());
     // Populate dequantized FP32 weights so non-INT8 backends stay functional.
@@ -362,6 +365,9 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
 
   const size_t out_channels = block.weights().scales_size();
   if (out_channels == 0) return;
+  if (biases.size() != out_channels) {
+    throw Exception("INT8 ConvBlock bias/scale dimensions mismatch");
+  }
   const size_t row_size = weights.size() / out_channels;
   if (row_size < 9 || row_size % 9 != 0) return;
   const size_t in_channels = row_size / 9;

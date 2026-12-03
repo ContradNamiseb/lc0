@@ -255,6 +255,12 @@ class SyclNetwork : public Network {
 
     // Select GPU to run on (for *the current* thread).
     multi_stream_ = options.GetOrDefault<bool>("multi_stream", false);
+    // Read both INT8 toggles unconditionally so they are valid backend options
+    // for every SYCL net, even when the net does not use that path.
+    const bool int8_input_conv_opt =
+        options.GetOrDefault<bool>("int8_input_conv", true);
+    const bool int8_ln_fusion_opt =
+        options.GetOrDefault<bool>("int8_ln_fusion", true);
 
     if constexpr (kEnableInt8) {
       bool has_int8_encoder_weights = false;
@@ -419,8 +425,7 @@ class SyclNetwork : public Network {
 #ifdef USE_SYCL_DNNL
       if constexpr (kEnableInt8) {
         if (use_int8_residual_) {
-          embed_int8_input_conv =
-              options.GetOrDefault<bool>("int8_input_conv", true);
+          embed_int8_input_conv = int8_input_conv_opt;
           int8_input_conv_embedded_ = embed_int8_input_conv;
         }
       }
@@ -531,8 +536,7 @@ class SyclNetwork : public Network {
           static_cast<InputEmbedding>(
               file.format().network_format().input_embedding()) ==
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
-          *sycl_queue_, use_int8_,
-          options.GetOrDefault<bool>("int8_ln_fusion", true));
+          *sycl_queue_, use_int8_, int8_ln_fusion_opt);
       if (use_int8_) {
         CERR << "Using SYCL W8A8 INT8 Transformer trunk (FP16 attention/smolgen/heads).";
       }
