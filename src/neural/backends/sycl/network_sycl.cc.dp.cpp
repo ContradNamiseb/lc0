@@ -260,7 +260,7 @@ class SyclNetwork : public Network {
     const bool int8_input_conv_opt =
         options.GetOrDefault<bool>("int8_input_conv", true);
     const bool int8_ln_fusion_opt =
-        options.GetOrDefault<bool>("int8_ln_fusion", false);
+        options.GetOrDefault<bool>("int8_ln_fusion", true);
 
     if constexpr (kEnableInt8) {
       bool has_int8_encoder_weights = false;
