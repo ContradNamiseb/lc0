@@ -81,7 +81,8 @@ class LayerAdapter {
     const std::byte* data_ = nullptr;
   };
 
-  LayerAdapter(const pblczero::Weights::Layer& layer);
+  explicit LayerAdapter(const pblczero::Weights::Layer& layer,
+                        const char* name = nullptr);
   std::vector<float> as_vector() const;
   std::vector<int8_t> as_int8_vector() const;
   pblczero::Weights::Layer::Encoding encoding() const { return encoding_; }
@@ -95,6 +96,8 @@ class LayerAdapter {
   const size_t element_size_ = 0;
   const std::byte* data_ = nullptr;
   const size_t size_ = 0;
+  const std::vector<float>* scales_ = nullptr;
+  size_t row_size_ = 0;
   const float min_;
   const float max_;
 };

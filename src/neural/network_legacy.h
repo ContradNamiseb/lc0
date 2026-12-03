@@ -31,7 +31,9 @@ struct BaseWeights {
 
   using Vec = std::vector<float>;
   struct ConvBlock {
-    explicit ConvBlock(const pblczero::Weights::ConvBlock& block);
+    explicit ConvBlock(const pblczero::Weights::ConvBlock& block,
+                       const pblczero::Weights::Int8Site* site = nullptr,
+                       const char* name = nullptr);
 
     Vec weights;
     Vec biases;
@@ -57,7 +59,10 @@ struct BaseWeights {
   };
 
   struct Residual {
-    explicit Residual(const pblczero::Weights::Residual& residual);
+    explicit Residual(
+        const pblczero::Weights::Residual& residual,
+        const pblczero::Weights::Int8Site* conv1_site = nullptr,
+        const pblczero::Weights::Int8Site* conv2_site = nullptr);
     ConvBlock conv1;
     ConvBlock conv2;
     SEunit se;
@@ -78,7 +83,9 @@ struct BaseWeights {
   };
 
   struct MHA {
-    explicit MHA(const pblczero::Weights::MHA& mha);
+    explicit MHA(const pblczero::Weights::MHA& mha,
+                 const pblczero::Weights::Int8Site* attn_in_site = nullptr,
+                 const pblczero::Weights::Int8Site* attn_out_site = nullptr);
     Vec q_w;
     Vec q_b;
     Vec k_w;
@@ -107,7 +114,9 @@ struct BaseWeights {
   };
 
   struct FFN {
-    explicit FFN(const pblczero::Weights::FFN& mha);
+    explicit FFN(const pblczero::Weights::FFN& mha,
+                 const pblczero::Weights::Int8Site* ffn_in_site = nullptr,
+                 const pblczero::Weights::Int8Site* ffn_mid_site = nullptr);
     Vec dense1_w;
     Vec dense1_b;
     Vec dense2_w;
@@ -126,7 +135,12 @@ struct BaseWeights {
   };
 
   struct EncoderLayer {
-    explicit EncoderLayer(const pblczero::Weights::EncoderLayer& encoder);
+    explicit EncoderLayer(
+        const pblczero::Weights::EncoderLayer& encoder,
+        const pblczero::Weights::Int8Site* attn_in_site = nullptr,
+        const pblczero::Weights::Int8Site* attn_out_site = nullptr,
+        const pblczero::Weights::Int8Site* ffn_in_site = nullptr,
+        const pblczero::Weights::Int8Site* ffn_mid_site = nullptr);
     MHA mha;
     Vec ln1_gammas;
     Vec ln1_betas;
