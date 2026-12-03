@@ -3,7 +3,7 @@
 
 Uses the uniform INT8 format in proto/net.proto and sets min_version 0.34.0:
   - Weights::Layer::Encoding::INT8 = 5 (raw signed int8 bytes, 1 byte/weight)
-  - Weights::Layer::scales = 6 (packed repeated float, per-output-row weight scales)
+  - Weights::Layer::scales = 6 (repeated float, one field per value, per-output-row weight scales)
   - Weights::int8_calibration = 103 (Int8Calibration with Int8Site entries storing
     per-input-channel activation reciprocal r = 1/act_scale and offset m = (128 - act_zp) * act_scale)
 
@@ -108,15 +108,14 @@ def _write_deterministic_gzip(out_path: str, payload: bytes) -> None:
 
 
 def _encode_layer_int8(w_row_major_i8: np.ndarray, w_scale_f32: np.ndarray) -> bytes:
-    """Encode Weights::Layer with Encoding::INT8 (5), raw int8 bytes, and packed scales (6)."""
+    """Encode Weights::Layer with Encoding::INT8 (5), raw int8 bytes, and scales (6), one field per value."""
     assert w_row_major_i8.dtype == np.int8
     assert w_scale_f32.ndim == 1 and w_scale_f32.shape[0] == w_row_major_i8.shape[0]
     raw = np.ascontiguousarray(w_row_major_i8).tobytes()
-    scales_raw = np.ascontiguousarray(w_scale_f32, dtype="<f4").tobytes()
     return (
         _field_bytes(3, raw)
         + _field_varint(4, 5)        # params=3, encoding=4 (INT8=5)
-        + _field_bytes(6, scales_raw)  # packed repeated float scales=6
+        + b"".join(_field_float(6, s) for s in w_scale_f32)  # scales=6, unpacked as lc0 reads them
     )
 
 

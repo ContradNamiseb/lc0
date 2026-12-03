@@ -146,7 +146,7 @@ edits the protobuf directly (no `protoc` needed) and leaves every other layer
 byte-for-byte unchanged. The `net.proto` fields are:
 
 - `Weights.Layer.Encoding.INT8 = 5`: raw signed bytes, one per weight.
-- `Weights.Layer.scales` (field 6, packed repeated float): per-output-row
+- `Weights.Layer.scales` (field 6, repeated float, one field per value): per-output-row
   weight scales (`value = int8 * scales[row]`).
 - `Weights.int8_calibration` (field 103): `Int8Calibration` containing one
   `Int8Site` per quantized layer (`block`, `kind` such as `ATTN_IN`/`FFN_IN`/
