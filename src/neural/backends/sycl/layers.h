@@ -571,7 +571,9 @@ class Int8ResidualTower : public BaseLayer<DataType> {
   Int8ResidualTower(BaseLayer<DataType>* ip,
                     const std::vector<MultiHeadWeights::Residual>& residuals,
                     int num_filters, ActivationFunction act,
-                    sycl::queue& sycl_queue);
+                    sycl::queue& sycl_queue,
+                    const BaseWeights::ConvBlock* input_conv = nullptr,
+                    float plane109_scale = 1.0f);
   ~Int8ResidualTower();
 
   void Eval(int N, DataType* output, const DataType* input,

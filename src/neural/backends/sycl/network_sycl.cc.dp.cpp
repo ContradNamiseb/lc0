@@ -415,8 +415,18 @@ class SyclNetwork : public Network {
 
     // Input conv only used if there are residual blocks in the network
     if (numBlocks_ > 0) {
+      bool embed_int8_input_conv = false;
+#ifdef USE_SYCL_DNNL
+      if constexpr (kEnableInt8) {
+        if (use_int8_residual_) {
+          embed_int8_input_conv =
+              options.GetOrDefault<bool>("int8_input_conv", true);
+          int8_input_conv_embedded_ = embed_int8_input_conv;
+        }
+      }
+#endif
       // Input.
-      {
+      if (!embed_int8_input_conv) {
         auto inputConv = std::make_unique<FusedWinogradConvSELayer<BufferType>>(
             nullptr, kNumFilters, 8, 8, kNumInputPlanes, act, true, false,
             false, 0,  *sycl_queue_, use_res_block_winograd_fuse_opt_);
@@ -430,9 +440,19 @@ class SyclNetwork : public Network {
 #ifdef USE_SYCL_DNNL
       if constexpr (kEnableInt8) {
         if (use_int8_residual_) {
+          const bool hectoplies =
+              nf.input() >= pblczero::NetworkFormat::
+                                 INPUT_112_WITH_CANONICALIZATION_HECTOPLIES;
+          const float plane109_scale = hectoplies ? 1.0f : 0.01f;
           auto tower = std::make_unique<Int8ResidualTower<BufferType>>(
-              getLastLayer(), weights.residual, kNumFilters, act, *sycl_queue_);
-          CERR << "Using SYCL W8A8 INT8 residual tower (oneDNN DP4A convs + FP32 SE + FP16 input/heads).";
+              embed_int8_input_conv ? nullptr : getLastLayer(),
+              weights.residual, kNumFilters, act, *sycl_queue_,
+              embed_int8_input_conv ? &weights.input : nullptr,
+              plane109_scale);
+          CERR << "Using SYCL W8A8 INT8 residual tower (oneDNN DP4A convs + "
+                  "FP32 SE + FP16 input/heads)"
+               << (embed_int8_input_conv ? " + SQ109 input conv."
+                                         : ".");
           network_.emplace_back(std::move(tower));
         }
       }
@@ -718,7 +738,9 @@ class SyclNetwork : public Network {
     // in the L2 cache.
     bool enableCacheOpt = false;
     BufferType* skip_connection =
-        use_res_block_winograd_fuse_opt_ ? tensor_mem[1] : tensor_mem[2];
+        (int8_input_conv_embedded_ || !use_res_block_winograd_fuse_opt_)
+            ? tensor_mem[2]
+            : tensor_mem[1];
 
     
 //#if DPCT_COMPAT_RT_VERSION >= 11000
@@ -765,7 +787,7 @@ class SyclNetwork : public Network {
 
       // Residual block(s).
       if constexpr (kEnableInt8) {
-        if (use_int8_residual_) {
+        if (use_int8_residual_ && !int8_input_conv_embedded_) {
           network_[l++]->Eval(batchSize, tensor_mem[2], tensor_mem[2], nullptr,
                               scratch_mem, scratch_size_, io_sycl_queue_, nullptr);
         }
@@ -1011,6 +1033,7 @@ class SyclNetwork : public Network {
                                           // tower
   bool multi_stream_;
   bool use_int8_ = false;
+  bool int8_input_conv_embedded_ = false;
   bool use_int8_residual_ = false;
   bool allow_cache_opt_;  // try to fit residual block activations in L2 cache
 

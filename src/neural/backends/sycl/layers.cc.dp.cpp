@@ -3021,6 +3021,13 @@ struct Int8ResidualTower<DataType>::Impl {
     dnnl::reorder reord_in;
     dnnl::convolution_forward conv1;
     dnnl::convolution_forward conv2;
+    // SQ109 input convolution: u8 NHWC -> blocked u8 -> f16 NHWC.
+    dnnl::convolution_forward in_conv;
+    dnnl::reorder in_reord;
+    dnnl::memory m_in_u8_nhwc;
+    dnnl::memory m_in_u8_blk;
+    size_t in_u8_bytes = 0;
+    size_t in_src_bytes = 0;
     dnnl::memory m_buf_a;
     dnnl::memory m_buf_b;
     dnnl::memory m_u1;
@@ -3028,6 +3035,8 @@ struct Int8ResidualTower<DataType>::Impl {
     std::unordered_map<int, dnnl::memory> args_r;
     std::unordered_map<int, dnnl::memory> args_c1;
     std::unordered_map<int, dnnl::memory> args_c2;
+    std::unordered_map<int, dnnl::memory> args_in;
+    std::unordered_map<int, dnnl::memory> args_ir;
   };
 
   sycl::queue cached_q_;
@@ -3037,6 +3046,18 @@ struct Int8ResidualTower<DataType>::Impl {
   ActivationFunction act_;
   dnnl::algorithm act_alg_;
   bool use_zp_ = false;
+  bool has_input_conv_ = false;
+  int input_channels_ = 0;
+  float plane109_scale_ = 1.0f;
+  dnnl::memory::desc input_w_md_;
+  dnnl::memory input_w_mem_;
+  dnnl::primitive_attr input_attr_;
+  float* input_b_ = nullptr;
+  float* input_ws_ = nullptr;
+  float* input_src_sc_ = nullptr;
+  dnnl::memory m_input_b_;
+  dnnl::memory m_input_ws_;
+  dnnl::memory m_input_src_sc_;
   dnnl::memory::desc w1_md_;
   dnnl::memory::desc w2_md_;
   dnnl::memory::desc bia_md_;
@@ -3049,12 +3070,14 @@ struct Int8ResidualTower<DataType>::Impl {
   size_t extra_scratch_size_ = 0;
 
   Impl(const std::vector<MultiHeadWeights::Residual>& residuals,
-       int num_filters, ActivationFunction act, sycl::queue& q)
+       int num_filters, ActivationFunction act, sycl::queue& q,
+       const BaseWeights::ConvBlock* input_conv, float plane109_scale)
       : cached_q_(q),
         eng_(dnnl::sycl_interop::make_engine(q.get_device(), q.get_context())),
         strm_(dnnl::sycl_interop::make_stream(eng_, q)),
         C_(num_filters),
-        act_(act) {
+        act_(act),
+        plane109_scale_(plane109_scale) {
     switch (act_) {
       case ACTIVATION_RELU:
         act_alg_ = dnnl::algorithm::eltwise_relu;
@@ -3205,6 +3228,88 @@ struct Int8ResidualTower<DataType>::Impl {
     }
     sycl::free(tmp_w_dev, q);
 
+    if (input_conv != nullptr) {
+      has_input_conv_ = true;
+      input_channels_ =
+          static_cast<int>(input_conv->weights.size() / (C_ * 9));
+      if (input_channels_ <= 0 ||
+          input_conv->biases.size() != static_cast<size_t>(C_)) {
+        throw Exception("Invalid INT8 input convolution weights.");
+      }
+
+      input_attr_.set_scales_mask(DNNL_ARG_SRC, 0);
+      input_attr_.set_scales_mask(DNNL_ARG_WEIGHTS, 1 << 0);
+      dnnl::post_ops ops;
+      ops.append_eltwise(act_alg_, 0.0f, 0.0f);
+      input_attr_.set_post_ops(ops);
+
+      // SQ109: plane 109 (rule50) spans 0..100 on classical input, which
+      // crushes the binary planes if a single 1/255 activation scale is used.
+      // Move that range into the weights (x100) and scale the plane by 0.01
+      // at inference, so every binary plane maps exactly 0 -> 0, 1 -> 255.
+      const float inv_p109 = 1.0f / plane109_scale_;
+      std::vector<int8_t> wq(static_cast<size_t>(C_) * input_channels_ * 9);
+      std::vector<float> ws(C_, 0.0f);
+      for (int o = 0; o < C_; ++o) {
+        const float* src =
+            input_conv->weights.data() + static_cast<size_t>(o) * input_channels_ * 9;
+        float max_abs = 0.0f;
+        for (int c = 0; c < input_channels_; ++c) {
+          const float mul = (c == 109) ? inv_p109 : 1.0f;
+          for (int t = 0; t < 9; ++t) {
+            max_abs = std::max(max_abs, std::fabs(src[c * 9 + t] * mul));
+          }
+        }
+        if (max_abs == 0.0f) continue;
+        const float scale = max_abs / 127.0f;
+        const float inv_scale = 127.0f / max_abs;
+        ws[o] = scale;
+        int8_t* dst =
+            wq.data() + static_cast<size_t>(o) * input_channels_ * 9;
+        for (int c = 0; c < input_channels_; ++c) {
+          const float mul = (c == 109) ? inv_p109 : 1.0f;
+          for (int t = 0; t < 9; ++t) {
+            const float qf =
+                std::clamp(src[c * 9 + t] * mul * inv_scale, -127.0f, 127.0f);
+            dst[c * 9 + t] = static_cast<int8_t>(std::lround(qf));
+          }
+        }
+      }
+
+      auto in_wei_any = dnnl::memory::desc(
+          {C_, input_channels_, 3, 3}, dnnl::memory::data_type::s8,
+          dnnl::memory::format_tag::any);
+      auto in_pd_ref = dnnl::convolution_forward::primitive_desc(
+          eng_, dnnl::prop_kind::forward_inference,
+          dnnl::algorithm::convolution_direct,
+          dnnl::memory::desc({32, input_channels_, 8, 8},
+                             dnnl::memory::data_type::u8,
+                             dnnl::memory::format_tag::nhwc),
+          in_wei_any, bia_md_,
+          dnnl::memory::desc({32, C_, 8, 8}, kIoType,
+                             dnnl::memory::format_tag::nhwc),
+          {1, 1}, {1, 1}, {1, 1}, input_attr_);
+      input_w_md_ = in_pd_ref.weights_desc();
+
+      auto* tmp_in = sycl::malloc_device<int8_t>(wq.size(), q);
+      q.memcpy(tmp_in, wq.data(), wq.size()).wait();
+      auto in_src_md = dnnl::memory::desc(
+          {C_, input_channels_, 3, 3}, dnnl::memory::data_type::s8,
+          dnnl::memory::format_tag::oihw);
+      auto in_src_mem = dnnl::sycl_interop::make_memory(
+          in_src_md, eng_, dnnl::sycl_interop::memory_kind::usm, tmp_in);
+      input_w_mem_ = dnnl::memory(input_w_md_, eng_);
+      dnnl::reorder(in_src_mem, input_w_mem_)
+          .execute(strm_, in_src_mem, input_w_mem_);
+      strm_.wait();
+      sycl::free(tmp_in, q);
+
+      input_b_ = alloc_f32(input_conv->biases.data(), C_, &m_input_b_);
+      input_ws_ = alloc_f32(ws.data(), C_, &m_input_ws_);
+      const float src_scale = 1.0f / 255.0f;
+      input_src_sc_ = alloc_f32(&src_scale, 1, &m_input_src_sc_);
+    }
+
     // Pre-build plans through the default SYCL minibatch (2*80 = 160) to prevent MCTS JIT stalls.
     for (int b : {1, 4, 8, 16, 32, 64, 96, 128, 160}) {
       getOrCreatePlan(b);
@@ -3230,6 +3335,9 @@ struct Int8ResidualTower<DataType>::Impl {
       freep(blk.se_w2_t);
       freep(blk.se_b2);
     }
+    if (input_b_) sycl::free(input_b_, cached_q_);
+    if (input_ws_) sycl::free(input_ws_, cached_q_);
+    if (input_src_sc_) sycl::free(input_src_sc_, cached_q_);
     if (extra_scratch_) sycl::free(extra_scratch_, cached_q_);
   }
 
@@ -3240,6 +3348,29 @@ struct Int8ResidualTower<DataType>::Impl {
     BatchPlan plan;
     plan.nhwc_io_md = dnnl::memory::desc({B, C_, 8, 8}, kIoType,
                                          dnnl::memory::format_tag::nhwc);
+    if (has_input_conv_) {
+      auto in_nhwc_md = dnnl::memory::desc(
+          {B, input_channels_, 8, 8}, dnnl::memory::data_type::u8,
+          dnnl::memory::format_tag::nhwc);
+      auto in_pd = dnnl::convolution_forward::primitive_desc(
+          eng_, dnnl::prop_kind::forward_inference,
+          dnnl::algorithm::convolution_direct, in_nhwc_md, input_w_md_,
+          bia_md_, plan.nhwc_io_md, {1, 1}, {1, 1}, {1, 1}, input_attr_);
+      plan.in_conv = dnnl::convolution_forward(in_pd);
+      plan.in_u8_bytes =
+          static_cast<size_t>(B) * 64 * static_cast<size_t>(input_channels_);
+      plan.in_src_bytes = in_pd.src_desc().get_size();
+      plan.m_in_u8_nhwc = dnnl::sycl_interop::make_memory(
+          in_nhwc_md, eng_, dnnl::sycl_interop::memory_kind::usm,
+          DNNL_MEMORY_NONE);
+      plan.m_in_u8_blk = dnnl::sycl_interop::make_memory(
+          in_pd.src_desc(), eng_, dnnl::sycl_interop::memory_kind::usm,
+          DNNL_MEMORY_NONE);
+      plan.in_reord = dnnl::reorder(dnnl::reorder::primitive_desc(
+          eng_, in_nhwc_md, eng_, in_pd.src_desc()));
+      plan.args_ir[DNNL_ARG_FROM] = plan.m_in_u8_nhwc;
+      plan.args_ir[DNNL_ARG_TO] = plan.m_in_u8_blk;
+    }
     auto pd1 = dnnl::convolution_forward::primitive_desc(
         eng_, dnnl::prop_kind::forward_inference,
         dnnl::algorithm::convolution_direct,
@@ -3271,6 +3402,14 @@ struct Int8ResidualTower<DataType>::Impl {
     plan.m_buf_b = dnnl::sycl_interop::make_memory(
         plan.nhwc_io_md, eng_, dnnl::sycl_interop::memory_kind::usm,
         DNNL_MEMORY_NONE);
+    if (has_input_conv_) {
+      plan.args_in[DNNL_ARG_SRC] = plan.m_in_u8_blk;
+      plan.args_in[DNNL_ARG_DST] = plan.m_buf_a;
+      plan.args_in[DNNL_ARG_WEIGHTS] = input_w_mem_;
+      plan.args_in[DNNL_ARG_BIAS] = m_input_b_;
+      plan.args_in[DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC] = m_input_src_sc_;
+      plan.args_in[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS] = m_input_ws_;
+    }
     plan.m_u1 = dnnl::sycl_interop::make_memory(
         plan.u1_md, eng_, dnnl::sycl_interop::memory_kind::usm,
         DNNL_MEMORY_NONE);
@@ -3316,7 +3455,10 @@ struct Int8ResidualTower<DataType>::Impl {
     const size_t io_bytes = Align256(static_cast<size_t>(B_pad) * C_ * 64 * sizeof(DataType));
     const size_t u1_bytes = Align256(plan.u1_bytes);
     const size_t u2_bytes = Align256(plan.u2_bytes);
-    const size_t total_needed = 2 * io_bytes + u1_bytes + u2_bytes;
+    const size_t in_u8_bytes = Align256(plan.in_u8_bytes);
+    const size_t in_src_bytes = Align256(plan.in_src_bytes);
+    const size_t total_needed =
+        2 * io_bytes + u1_bytes + u2_bytes + in_u8_bytes + in_src_bytes;
 
     uint8_t* base_ptr = static_cast<uint8_t*>(scratch);
     if (total_needed > scratch_size) {
@@ -3332,14 +3474,49 @@ struct Int8ResidualTower<DataType>::Impl {
     auto* buf_b = reinterpret_cast<DataType*>(base_ptr + io_bytes);
     uint8_t* u1_ptr = base_ptr + 2 * io_bytes;
     uint8_t* u2_ptr = u1_ptr + u1_bytes;
+    uint8_t* in_u8_ptr = u2_ptr + u2_bytes;
+    uint8_t* in_src_ptr = in_u8_ptr + in_u8_bytes;
 
     plan.m_buf_a.set_data_handle(buf_a);
     plan.m_buf_b.set_data_handle(buf_b);
     plan.m_u1.set_data_handle(u1_ptr);
     plan.m_u2.set_data_handle(u2_ptr);
 
-    // 1. Convert InputConv output NCHW -> NHWC once at tower entry (zero-pad N..B_pad).
-    transposeNCHWtoNHWC_Int8Tower(buf_a, input, N, B_pad, C_, sycl_queue);
+    if (has_input_conv_) {
+      plan.m_in_u8_nhwc.set_data_handle(in_u8_ptr);
+      plan.m_in_u8_blk.set_data_handle(in_src_ptr);
+      const int cin = input_channels_;
+      const float p109 = plane109_scale_;
+      sycl_queue.parallel_for(
+          sycl::range<1>(static_cast<size_t>(B_pad) * 64 * cin),
+          [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const size_t b = i / (64 * cin);
+            const size_t rem = i % (64 * cin);
+            const size_t sq = rem / cin;
+            const size_t c = rem % cin;
+            float v = 0.0f;
+            if (b < static_cast<size_t>(N)) {
+              v = static_cast<float>(input[b * 64 * cin + c * 64 + sq]);
+              if (c == 109) v *= p109;
+              int q = static_cast<int>(sycl::round(v * 255.0f));
+              q = sycl::clamp(q, 0, 255);
+              in_u8_ptr[i] = static_cast<uint8_t>(q);
+            } else {
+              in_u8_ptr[i] = 0;
+            }
+          });
+      plan.args_ir[DNNL_ARG_FROM] = plan.m_in_u8_nhwc;
+      plan.args_ir[DNNL_ARG_TO] = plan.m_in_u8_blk;
+      plan.in_reord.execute(strm_, plan.args_ir);
+      plan.args_in[DNNL_ARG_SRC] = plan.m_in_u8_blk;
+      plan.args_in[DNNL_ARG_DST] = plan.m_buf_a;
+      plan.in_conv.execute(strm_, plan.args_in);
+    } else {
+      // 1. Convert InputConv output NCHW -> NHWC once at tower entry
+      // (zero-pad N..B_pad).
+      transposeNCHWtoNHWC_Int8Tower(buf_a, input, N, B_pad, C_, sycl_queue);
+    }
 
     // 2. Execute all INT8 residual blocks in NHWC.
     for (const auto& blk : blocks_) {
@@ -3387,9 +3564,11 @@ template <typename DataType>
 Int8ResidualTower<DataType>::Int8ResidualTower(
     BaseLayer<DataType>* ip,
     const std::vector<MultiHeadWeights::Residual>& residuals, int num_filters,
-    ActivationFunction act, sycl::queue& sycl_queue)
+    ActivationFunction act, sycl::queue& sycl_queue,
+    const BaseWeights::ConvBlock* input_conv, float plane109_scale)
     : BaseLayer<DataType>(num_filters, 8, 8, ip, false, sycl_queue),
-      impl_(std::make_unique<Impl>(residuals, num_filters, act, sycl_queue)) {}
+      impl_(std::make_unique<Impl>(residuals, num_filters, act, sycl_queue,
+                                   input_conv, plane109_scale)) {}
 
 template <typename DataType>
 Int8ResidualTower<DataType>::~Int8ResidualTower() = default;
