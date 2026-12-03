@@ -2069,7 +2069,10 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
                                   DataType*** offset_pointers,
                                   uint8_t* int8_act_buf,
                                   int32_t* int32_gemm_buf,
-                                  const int32_t* int32_zero_co) {
+                                  const int32_t* int32_zero_co,
+                                  bool qkv_already_quantized,
+                                  uint8_t* ln2_quantized_out,
+                                  float next_qkv_inv_scale, int next_qkv_zp) {
 
   //CERR << "EncoderBlock<DataType>::Eval. ";
 
@@ -2078,6 +2081,8 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
   const bool run_int8 = use_int8_ && int8_act_buf != nullptr &&
                         int32_gemm_buf != nullptr && int32_zero_co != nullptr;
+#else
+  constexpr bool run_int8 = false;
 #endif
 
   // Calculate smolgen weights. Do this first so we can make use of
@@ -2167,8 +2172,10 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
     if (run_int8) {
-      quantizeToU8<DataType>(int8_act_buf, in_out_tensor, batch * num_inputs,
-                             qkv_inv_act_scale_, qkv_act_zp_, sycl_queue);
+      if (!qkv_already_quantized) {
+        quantizeToU8<DataType>(int8_act_buf, in_out_tensor, batch * num_inputs,
+                               qkv_inv_act_scale_, qkv_act_zp_, sycl_queue);
+      }
       oneapi::mkl::blas::column_major::gemm_bias(
           sycl_queue, transpose_type_transpose, transpose_type_notranspose,
           oneapi::mkl::offset::fix, 3 * num_outputs, batch, num_inputs, 1.0f,
@@ -2302,17 +2309,23 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
   // buffer1/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1, mha_dense_b,
-                      in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
-                      alpha_, ACTIVATION_NONE, sycl_queue_);
+  if (run_int8) {
+    // Fuse LN1 with the quantization of the FFN dense1 input.
+    LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1,
+                        mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                        default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_,
+                        int8_act_buf, ffn_dense1_inv_act_scale_,
+                        static_cast<float>(ffn_dense1_act_zp_));
+  } else {
+    LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1,
+                        mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                        default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_);
+  }
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
   if (run_int8) {
-    // Super-fused W8A8 FFN: scratch -> u8 -> FFN1 (s32) -> [dequant+bias1+act+quant u8] -> FFN2 (s32) -> buffer1
+    // Super-fused W8A8 FFN: LN1 already wrote u8 -> FFN1 (s32) -> [dequant+bias1+act+quant u8] -> FFN2 (s32) -> buffer1
     const int batch = N * 64;
-    quantizeToU8<DataType>(int8_act_buf, scratch, batch * embedding_op_size_,
-                           ffn_dense1_inv_act_scale_, ffn_dense1_act_zp_,
-                           sycl_queue);
     oneapi::mkl::blas::column_major::gemm_bias(
         sycl_queue, transpose_type_transpose, transpose_type_notranspose,
         oneapi::mkl::offset::fix, ffn_dense1_size_, batch, embedding_op_size_,
@@ -2361,10 +2374,19 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   }
 
   // LN2: skip connection and layer normilization (also bias add of prev gemm)
-  // buffer1/scratch -> in_out_tensor
-  LayerNorm<DataType>(N * 64, embedding_op_size_, in_out_tensor, buffer1,
-                      ffn_dense2_b, scratch, ln2_gammas, ln2_betas,
-                      default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_);
+  // buffer1/scratch -> in_out_tensor. When a next block exists, also emit its
+  // QKV input in u8 in the same pass.
+  if (run_int8 && ln2_quantized_out != nullptr) {
+    LayerNorm<DataType>(N * 64, embedding_op_size_, in_out_tensor, buffer1,
+                        ffn_dense2_b, scratch, ln2_gammas, ln2_betas,
+                        default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_,
+                        ln2_quantized_out, next_qkv_inv_scale,
+                        static_cast<float>(next_qkv_zp));
+  } else {
+    LayerNorm<DataType>(N * 64, embedding_op_size_, in_out_tensor, buffer1,
+                        ffn_dense2_b, scratch, ln2_gammas, ln2_betas,
+                        default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_);
+  }
 }
 
 template <typename DataType>
@@ -2549,7 +2571,8 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
                                        int max_batch_size,
                                        bool is_pe_dense_embedding,
                                        sycl::queue &sycl_queue,
-                                       bool use_int8)
+                                       bool use_int8,
+                                       bool use_int8_ln_fusion)
     : BaseLayer<DataType>(weights.ip_emb_b.size(), 8, 8, nullptr, sycl_queue),
       embedding_op_size_(weights.ip_emb_b.size()),
       encoder_head_count_(weights.encoder_head_count),
@@ -2559,7 +2582,8 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
       has_gating_(weights.ip_mult_gate.size() > 0 &&
                   weights.ip_add_gate.size() > 0),
       has_smolgen_(weights.has_smolgen),
-      is_pe_dense_embedding_(is_pe_dense_embedding) {
+      is_pe_dense_embedding_(is_pe_dense_embedding),
+      use_int8_ln_fusion_(use_int8_ln_fusion) {
   allocAndUpload<DataType>(&ip_emb_w_, weights.ip_emb_w, scratch, sycl_queue_);
   allocAndUpload<DataType>(&ip_emb_b_, weights.ip_emb_b, scratch, sycl_queue_);
 
@@ -2836,10 +2860,22 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
   if (has_int8_encoders_) {
     ensureInt8Scratch(N, sycl_queue);
   }
-  for (const auto pEnc : encoder_weights_) {
+  bool prev_qkv_quantized = false;
+  for (size_t i = 0; i < encoder_weights_.size(); ++i) {
+    auto* pEnc = encoder_weights_[i];
+    const bool has_next = (i + 1 < encoder_weights_.size());
+    EncoderBlock<DataType>* next = has_next ? encoder_weights_[i + 1] : nullptr;
+    const bool fuse_next =
+        use_int8_ln_fusion_ && has_next && pEnc->uses_int8() &&
+        int8_act_buf_ != nullptr && int32_gemm_buf_ != nullptr &&
+        int32_zero_co_ != nullptr && next->qkv_inv_scale() > 0.0f;
     pEnc->Eval(N, output_tensor, (DataType*)scratch, buffer1, buffer2,
                sycl_queue, offset_pointers, int8_act_buf_, int32_gemm_buf_,
-               int32_zero_co_);
+               int32_zero_co_, prev_qkv_quantized,
+               fuse_next ? int8_act_buf_ : nullptr,
+               fuse_next ? next->qkv_inv_scale() : 0.0f,
+               fuse_next ? next->qkv_zp() : 0);
+    prev_qkv_quantized = fuse_next;
   }  // End of encoder blocks
 }
 

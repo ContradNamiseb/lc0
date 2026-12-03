@@ -1300,7 +1300,8 @@ template <typename T>
 void layer_norm_kernel(int N, int C, T* output, const T* input, const T* bias,
                        const T* skip, const T* gammas, const T* betas, float ep,
                        float alpha, ActivationFunction act,
-                       const sycl::nd_item<3>& item_ct1,
+                       uint8_t* quantized_out, float inv_scale,
+                       float zero_point, const sycl::nd_item<3>& item_ct1,
                        sycl::local_accessor<float, 2> sum) {
   int n = item_ct1.get_group(2) * item_ct1.get_local_range(0) +
           item_ct1.get_local_id(0);
@@ -1446,6 +1447,18 @@ void layer_norm_kernel(int N, int C, T* output, const T* input, const T* bias,
       copyAs<sycl::uint4>(&output[tensorIndex + 8], &val[8]);
       copyAs<sycl::uint4>(&output[tensorIndex + 12], &val[12]);
     }
+    if (quantized_out != nullptr) {
+      for (int i = 0; i < 16; i += 4) {
+        sycl::uchar4 q;
+        for (int j = 0; j < 4; ++j) {
+          const float qf = sycl::clamp(
+              sycl::rint(val[i + j] * inv_scale + zero_point), 0.0f, 255.0f);
+          q[j] = static_cast<uint8_t>(qf);
+        }
+        *reinterpret_cast<sycl::uchar4*>(
+            quantized_out + tensorIndex + i) = q;
+      }
+    }
   }
 }
 
@@ -1455,7 +1468,8 @@ void layer_norm_kernel(int N, int C, T* output, const T* input, const T* bias,
 template <typename T>
 void LayerNorm(int N, int C, T* output, const T* input, const T* bias,
                const T* skip, const T* gammas, const T* betas, float ep,
-               float alpha, ActivationFunction act, sycl::queue &sycl_queue) {
+               float alpha, ActivationFunction act, sycl::queue &sycl_queue,
+               uint8_t* quantized_out, float inv_scale, float zero_point) {
   // process 4 elements per thread to achieve close to peak memory bandwidth
   if (C % 16 != 0) throw Exception("unsupported filter size");
   if (C > 8192) throw Exception("unsupported filter size");
@@ -1483,7 +1497,8 @@ void LayerNorm(int N, int C, T* output, const T* input, const T* bias,
           [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(
               SYCL_SUB_GROUP_SIZE)]] {
             layer_norm_kernel<T>(N, C, output, input, bias, skip, gammas, betas,
-                                 ep, alpha, act, item_ct1, sum_acc_ct1);
+                                 ep, alpha, act, quantized_out, inv_scale,
+                                 zero_point, item_ct1, sum_acc_ct1);
           });
     });
   }
@@ -1991,12 +2006,16 @@ template void Softmax<float>(int N, int C, float* output, const float* input,
 template void LayerNorm<sycl::half>(int N, int C, sycl::half* output, const sycl::half* input,
                               const sycl::half* bias, const sycl::half* skip,
                               const sycl::half* gammas, const sycl::half* betas, float ep,
-                              float alpha, ActivationFunction act, sycl::queue &sycl_queue);
+                              float alpha, ActivationFunction act, sycl::queue &sycl_queue,
+                              uint8_t* quantized_out, float inv_scale,
+                              float zero_point);
 
 template void LayerNorm<float>(int N, int C, float* output, const float* input,
                                const float* bias, const float* skip,
                                const float* gammas, const float* betas,
-                               float ep, float alpha, ActivationFunction act, sycl::queue &sycl_queue);
+                               float ep, float alpha, ActivationFunction act, sycl::queue &sycl_queue,
+                               uint8_t* quantized_out, float inv_scale,
+                               float zero_point);
 
 template void ComputePromotionLogits<sycl::half>(int N, int C, sycl::half* output,
                                            const sycl::half* keys, const sycl::half* ppo,

@@ -300,11 +300,16 @@ class EncoderBlock {
             DataType*** offset_pointers,
             uint8_t* int8_act_buf = nullptr,
             int32_t* int32_gemm_buf = nullptr,
-            const int32_t* int32_zero_co = nullptr);
+            const int32_t* int32_zero_co = nullptr,
+            bool qkv_already_quantized = false,
+            uint8_t* ln2_quantized_out = nullptr,
+            float next_qkv_inv_scale = 0.0f, int next_qkv_zp = 0);
 
   bool uses_int8() const { return use_int8_; }
   int d_model() const { return mha_q_size_; }
   int d_ff() const { return ffn_dense1_size_; }
+  float qkv_inv_scale() const { return qkv_inv_act_scale_; }
+  int qkv_zp() const { return qkv_act_zp_; }
 
   // all GPU side pointers
   DataType *mha_q_w, *mha_q_b;
@@ -467,7 +472,8 @@ class AttentionBody : public BaseLayer<DataType> {
   AttentionBody(const MultiHeadWeights& weights, void* scratch,
                 Activations activations, int num_res_blocks, int input_c,
                 int max_batch_size, bool is_pe_dense_embedding,
-                sycl::queue &sycl_queue, bool use_int8 = false);
+                sycl::queue &sycl_queue, bool use_int8 = false,
+                bool use_int8_ln_fusion = true);
   ~AttentionBody();
   //void Eval(int N, DataType* output, const DataType* input,
   //          const DataType* input2, void* scratch, size_t scratch_size,
@@ -506,6 +512,7 @@ class AttentionBody : public BaseLayer<DataType> {
   // Dedicated W8A8 INT8 staging buffers (allocated only when INT8 encoders are active).
   void ensureInt8Scratch(int N, sycl::queue& sycl_queue);
   bool has_int8_encoders_ = false;
+  const bool use_int8_ln_fusion_ = true;
   int int8_scratch_cap_batch_ = 0;
   size_t int8_act_per_pos_ = 0;
   size_t int32_gemm_per_pos_ = 0;

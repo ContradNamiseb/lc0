@@ -129,7 +129,9 @@ void Softmax(int N, int C, T* output, const T* input, const T* input2, sycl::que
 template <typename T>
 void LayerNorm(int N, int C, T* output, const T* input, const T* bias,
                const T* skip, const T* gammas, const T* betas, float ep,
-               float alpha, ActivationFunction act, sycl::queue &sycl_queue);
+               float alpha, ActivationFunction act, sycl::queue &sycl_queue,
+               uint8_t* quantized_out = nullptr, float inv_scale = 0.0f,
+               float zero_point = 0.0f);
 
 template <typename T>
 void ComputePromotionLogits(int N, int C, T* output, const T* keys,

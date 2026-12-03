@@ -531,7 +531,8 @@ class SyclNetwork : public Network {
           static_cast<InputEmbedding>(
               file.format().network_format().input_embedding()) ==
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
-          *sycl_queue_, use_int8_);
+          *sycl_queue_, use_int8_,
+          options.GetOrDefault<bool>("int8_ln_fusion", true));
       if (use_int8_) {
         CERR << "Using SYCL W8A8 INT8 Transformer trunk (FP16 attention/smolgen/heads).";
       }
