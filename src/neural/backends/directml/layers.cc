@@ -936,122 +936,156 @@ void DmlDeviceContext::InitializeCompiledOperators(
     ++packed_ops;
   }
 
-  // Only operators with a persistent resource take part in initialization.
-  // Binding DML_BINDING_TYPE_NONE as an output for the operators without one
-  // made this driver silently skip the whole initializer dispatch (DirectML
-  // 1.15.6, Iris Xe): no error, every persistent resource left zero. Such
-  // operators have no owned tensors and need no initialization.
-  std::vector<IDMLCompiledOperator*> targets;
-  std::vector<const DmlRegisteredOp*> target_regs;
-  targets.reserve(packed_ops);
-  target_regs.reserve(packed_ops);
+  // DirectML 1.15.6 (Iris Xe) silently skips an operator-initializer
+  // dispatch when BindOutputs mixes DML_BINDING_TYPE_NONE with buffer
+  // entries, leaving meta-commands uninitialized (ExecuteMetaCommand before
+  // InitializeMetaCommand). Plain and packed operators therefore get a pass
+  // each, each with homogeneous output bindings.
+  std::vector<IDMLCompiledOperator*> plain_targets;
+  std::vector<IDMLCompiledOperator*> packed_targets;
+  std::vector<const DmlRegisteredOp*> packed_regs;
+  plain_targets.reserve(all_ops_.size() - packed_ops);
+  packed_targets.reserve(packed_ops);
+  packed_regs.reserve(packed_ops);
   for (const auto& registered : registered_ops_) {
-    if (!registered.persistent_bytes) continue;
-    targets.push_back(registered.op);
-    target_regs.push_back(&registered);
+    if (!registered.persistent_bytes) {
+      for (const auto& binding : registered.bindings) {
+        if (binding.owned_by_dml) {
+          throw Exception(
+              "directml backend: operator owns a weight tensor but has no "
+              "persistent resource");
+        }
+      }
+      plain_targets.push_back(registered.op);
+      continue;
+    }
+    packed_targets.push_back(registered.op);
+    packed_regs.push_back(&registered);
   }
 
-  CERR << "directml: packed weights persistent_arena=" << total_persistent
-       << " bytes across " << packed_ops << "/" << all_ops_.size() << " ops";
-  if (targets.empty()) {
-    // Nothing owns persistent state, so there is no initialization to record.
-    operators_initialized_ = true;
-    return;
-  }
+  // Records one initializer pass. `bind_owned_inputs` selects the packed
+  // format: owned weights in a buffer array on input and a persistent buffer
+  // on output. The plain format needs neither, matching Brief 0B's all-NONE
+  // outputs.
+  auto run_init_pass = [&](const std::vector<IDMLCompiledOperator*>& targets,
+                           const std::vector<const DmlRegisteredOp*>& regs,
+                           bool bind_owned_inputs) {
+    init_passes_.emplace_back();
+    DmlInitPass& pass = init_passes_.back();
+    ReportDmlErrors(dml_device_->CreateOperatorInitializer(
+                        static_cast<UINT>(targets.size()), targets.data(),
+                        IID_PPV_ARGS(&pass.initializer)),
+                    "CreateOperatorInitializer");
+    const DML_BINDING_PROPERTIES props =
+        pass.initializer->GetBindingProperties();
+    if (props.PersistentResourceSize != 0) {
+      throw Exception(
+          "directml backend: operator initializer unexpectedly requires a "
+          "persistent resource");
+    }
+    const uint32_t slots =
+        std::max<uint32_t>(props.RequiredDescriptorCount, 1u);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptors_.TakeCpu(slots);
+    DML_BINDING_TABLE_DESC table_desc = {};
+    table_desc.Dispatchable = pass.initializer.Get();
+    table_desc.CPUDescriptorHandle = cpu;
+    table_desc.GPUDescriptorHandle = descriptors_.CpuToGpu(cpu);
+    table_desc.SizeInDescriptors = slots;
+    ReportDmlErrors(
+        dml_device_->CreateBindingTable(&table_desc, IID_PPV_ARGS(&pass.table)),
+        "CreateBindingTable (operator initializer)");
 
-  ReportDmlErrors(dml_device_->CreateOperatorInitializer(
-                      static_cast<UINT>(targets.size()), targets.data(),
-                      IID_PPV_ARGS(&init_initializer_)),
-                  "CreateOperatorInitializer");
-  const DML_BINDING_PROPERTIES props =
-      init_initializer_->GetBindingProperties();
-  if (props.PersistentResourceSize != 0) {
-    throw Exception(
-        "directml backend: operator initializer unexpectedly requires a "
-        "persistent resource");
-  }
-  const uint32_t slots = std::max<uint32_t>(props.RequiredDescriptorCount, 1u);
-  D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptors_.TakeCpu(slots);
-  DML_BINDING_TABLE_DESC table_desc = {};
-  table_desc.Dispatchable = init_initializer_.Get();
-  table_desc.CPUDescriptorHandle = cpu;
-  table_desc.GPUDescriptorHandle = descriptors_.CpuToGpu(cpu);
-  table_desc.SizeInDescriptors = slots;
-  ReportDmlErrors(
-      dml_device_->CreateBindingTable(&table_desc, IID_PPV_ARGS(&init_table_)),
-      "CreateBindingTable (operator initializer)");
+    if (bind_owned_inputs) {
+      std::vector<std::vector<DML_BUFFER_BINDING>> input_buffers(
+          targets.size());
+      std::vector<DML_BUFFER_ARRAY_BINDING> input_arrays(targets.size());
+      std::vector<DML_BINDING_DESC> input_descs(targets.size());
+      for (size_t i = 0; i < targets.size(); ++i) {
+        const auto& bindings = regs[i]->bindings;
+        input_buffers[i].resize(bindings.size());
+        for (size_t j = 0; j < bindings.size(); ++j) {
+          const auto& binding = bindings[j];
+          if (!binding.owned_by_dml) {
+            input_buffers[i][j] = {nullptr, 0, 0};
+            continue;
+          }
+          if (!binding.weight.res || binding.weight.offset + binding.bytes >
+                                         binding.weight.res->GetDesc().Width) {
+            throw Exception(
+                "directml backend: OWNED_BY_DML weight binding out of range");
+          }
+          input_buffers[i][j] = {binding.weight.res, binding.weight.offset,
+                                 binding.bytes};
+        }
+        input_arrays[i].BindingCount =
+            static_cast<UINT>(input_buffers[i].size());
+        input_arrays[i].Bindings = input_buffers[i].data();
+        input_descs[i].Type = DML_BINDING_TYPE_BUFFER_ARRAY;
+        input_descs[i].Desc = &input_arrays[i];
+      }
+      pass.table->BindInputs(static_cast<UINT>(input_descs.size()),
+                             input_descs.data());
+    }
 
-  std::vector<std::vector<DML_BUFFER_BINDING>> input_buffers(targets.size());
-  std::vector<DML_BUFFER_ARRAY_BINDING> input_arrays(targets.size());
-  std::vector<DML_BINDING_DESC> input_descs(targets.size());
-  for (size_t i = 0; i < targets.size(); ++i) {
-    const auto& bindings = target_regs[i]->bindings;
-    input_buffers[i].resize(bindings.size());
-    for (size_t j = 0; j < bindings.size(); ++j) {
-      const auto& binding = bindings[j];
-      if (!binding.owned_by_dml) {
-        input_buffers[i][j] = {nullptr, 0, 0};
+    std::vector<DML_BUFFER_BINDING> out_buffers(targets.size());
+    std::vector<DML_BINDING_DESC> output_bindings(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+      if (!bind_owned_inputs) {
+        output_bindings[i].Type = DML_BINDING_TYPE_NONE;
+        output_bindings[i].Desc = nullptr;
         continue;
       }
-      if (!binding.weight.res || binding.weight.offset + binding.bytes >
-                                     binding.weight.res->GetDesc().Width) {
-        throw Exception(
-            "directml backend: OWNED_BY_DML weight binding out of range");
+      auto it = persistent_bindings_.find(targets[i]);
+      if (it == persistent_bindings_.end()) {
+        throw Exception("directml backend: missing persistent binding");
       }
-      input_buffers[i][j] = {binding.weight.res, binding.weight.offset,
-                             binding.bytes};
+      out_buffers[i] = {it->second.first.res, it->second.first.offset,
+                        it->second.second};
+      output_bindings[i].Type = DML_BINDING_TYPE_BUFFER;
+      output_bindings[i].Desc = &out_buffers[i];
     }
-    input_arrays[i].BindingCount = static_cast<UINT>(input_buffers[i].size());
-    input_arrays[i].Bindings = input_buffers[i].data();
-    input_descs[i].Type = DML_BINDING_TYPE_BUFFER_ARRAY;
-    input_descs[i].Desc = &input_arrays[i];
-  }
-  init_table_->BindInputs(static_cast<UINT>(input_descs.size()),
-                          input_descs.data());
+    pass.table->BindOutputs(static_cast<UINT>(output_bindings.size()),
+                            output_bindings.data());
 
-  std::vector<DML_BUFFER_BINDING> out_buffers(targets.size());
-  std::vector<DML_BINDING_DESC> output_bindings(targets.size());
-  for (size_t i = 0; i < targets.size(); ++i) {
-    auto it = persistent_bindings_.find(targets[i]);
-    if (it == persistent_bindings_.end()) {
-      throw Exception("directml backend: missing persistent binding");
+    if (props.TemporaryResourceSize != 0) {
+      pass.temp_resource = detail::CreateBuffer(
+          device_.Get(), props.TemporaryResourceSize, D3D12_HEAP_TYPE_DEFAULT,
+          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "dml-init-temp",
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+      note_committed(props.TemporaryResourceSize);
+      DML_BUFFER_BINDING temp_binding{pass.temp_resource.Get(), 0,
+                                      props.TemporaryResourceSize};
+      DML_BINDING_DESC temp_desc{DML_BINDING_TYPE_BUFFER, &temp_binding};
+      pass.table->BindTemporaryResource(&temp_desc);
     }
-    out_buffers[i] = {it->second.first.res, it->second.first.offset,
-                      it->second.second};
-    output_bindings[i].Type = DML_BINDING_TYPE_BUFFER;
-    output_bindings[i].Desc = &out_buffers[i];
+
+    ID3D12DescriptorHeap* heap = descriptors_.heap();
+    list->SetDescriptorHeaps(1, &heap);
+    recorder_->RecordDispatch(list, pass.initializer.Get(), pass.table.Get());
+
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    list->ResourceBarrier(1, &barrier);
+  };
+
+  if (pack_weights_ || total_persistent) {
+    CERR << "directml: packed weights persistent_arena=" << total_persistent
+         << " bytes across " << packed_ops << "/" << all_ops_.size() << " ops";
   }
-  init_table_->BindOutputs(static_cast<UINT>(output_bindings.size()),
-                           output_bindings.data());
-
-  if (props.TemporaryResourceSize != 0) {
-    init_temp_resource_ = detail::CreateBuffer(
-        device_.Get(), props.TemporaryResourceSize, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "dml-init-temp",
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    note_committed(props.TemporaryResourceSize);
-    DML_BUFFER_BINDING temp_binding{init_temp_resource_.Get(), 0,
-                                    props.TemporaryResourceSize};
-    DML_BINDING_DESC temp_desc{DML_BINDING_TYPE_BUFFER, &temp_binding};
-    init_table_->BindTemporaryResource(&temp_desc);
+  if (!plain_targets.empty()) {
+    run_init_pass(plain_targets, {}, false);
   }
-
-  ID3D12DescriptorHeap* heap = descriptors_.heap();
-  list->SetDescriptorHeaps(1, &heap);
-  recorder_->RecordDispatch(list, init_initializer_.Get(), init_table_.Get());
-
-  D3D12_RESOURCE_BARRIER barrier = {};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-  list->ResourceBarrier(1, &barrier);
+  if (!packed_targets.empty()) {
+    run_init_pass(packed_targets, packed_regs, true);
+  }
 
   operators_initialized_ = true;
 }
 
 void DmlDeviceContext::ReleaseInitTemp() {
-  init_temp_resource_.Reset();
-  init_initializer_.Reset();
-  init_table_.Reset();
+  init_passes_.clear();
+  registered_ops_.clear();
 }
 
 // Apply one dispatch's bindings to its op's table. Shared by the record

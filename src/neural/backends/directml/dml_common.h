@@ -468,9 +468,11 @@ class DmlDeviceContext {
   // the default release path stays an unbounded wait, untouched.
   void WaitForFence(ID3D12Fence* fence, uint64_t value);
 
-  // One-time initialization of every compiled operator through a single
-  // IDMLOperatorInitializer. DirectML requires this before the first real
-  // dispatch. Idempotent; records on `list`, and the caller executes/waits.
+  // One-time initialization of every compiled operator. DirectML requires
+  // this before the first real dispatch. Operators are split into plain and
+  // packed passes because the driver rejects a BindOutputs call that mixes
+  // DML_BINDING_TYPE_NONE and DML_BINDING_TYPE_BUFFER entries. Idempotent;
+  // records on `list`, and the caller executes/waits.
   void InitializeCompiledOperators(ID3D12GraphicsCommandList* list);
 
   // Registers a freshly compiled op (and its ordered bindings) for the
@@ -540,9 +542,15 @@ class DmlDeviceContext {
       tables_;
   std::vector<IDMLCompiledOperator*> all_ops_;
   bool operators_initialized_ = false;
-  ComPtr<ID3D12Resource> init_temp_resource_;
-  ComPtr<IDMLOperatorInitializer> init_initializer_;
-  ComPtr<IDMLBindingTable> init_table_;
+  // One initializer dispatch. Plain operators (no persistent resource) and
+  // packed operators each get their own pass so every pass binds a
+  // homogeneous output type.
+  struct DmlInitPass {
+    ComPtr<IDMLOperatorInitializer> initializer;
+    ComPtr<IDMLBindingTable> table;
+    ComPtr<ID3D12Resource> temp_resource;
+  };
+  std::vector<DmlInitPass> init_passes_;
   std::vector<DmlRegisteredOp> registered_ops_;
   DmlArena persistent_arena_;
   std::unordered_map<IDMLCompiledOperator*, std::pair<DmlPtr, uint64_t>>
