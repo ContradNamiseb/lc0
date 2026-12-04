@@ -1806,9 +1806,8 @@ void FillConvValueAndMlh(pblczero::Weights* weights, int C, int val_c,
   FillLayer(weights->mutable_ip2_mov_b(), RandomVec(rng, 1, 0.05f));
 }
 
-pblczero::Net MakeSeResNetConvPolicy() {
+pblczero::Net MakeSeResNetConvPolicy(int blocks = 2) {
   constexpr int C = 32;
-  constexpr int kBlocks = 2;
   constexpr int kSeK = 8;
   constexpr int kPolCh = 80;  // > 73 used, like T74
   constexpr int kValC = 16;
@@ -1829,7 +1828,7 @@ pblczero::Net MakeSeResNetConvPolicy() {
   nf->set_smolgen_activation(NF::ACTIVATION_DEFAULT);
 
   FillConvBlock(weights->mutable_input(), C, kInputPlanes, 3, rng);
-  for (int i = 0; i < kBlocks; ++i) {
+  for (int i = 0; i < blocks; ++i) {
     FillSeResidual(weights, C, kSeK, rng);
   }
   auto* ph = weights->mutable_policy_heads()->mutable_vanilla();
@@ -1839,9 +1838,8 @@ pblczero::Net MakeSeResNetConvPolicy() {
   return file;
 }
 
-pblczero::Net MakeMishSeResNetAttnPolicy() {
+pblczero::Net MakeMishSeResNetAttnPolicy(int blocks = 2) {
   constexpr int C = 32;
-  constexpr int kBlocks = 2;
   constexpr int kSeK = 8;
   constexpr int kPolEmb = 32;
   constexpr int kPolD = 32;
@@ -1863,7 +1861,7 @@ pblczero::Net MakeMishSeResNetAttnPolicy() {
   nf->set_smolgen_activation(NF::ACTIVATION_DEFAULT);
 
   FillConvBlock(weights->mutable_input(), C, kInputPlanes, 3, rng);
-  for (int i = 0; i < kBlocks; ++i) {
+  for (int i = 0; i < blocks; ++i) {
     FillSeResidual(weights, C, kSeK, rng);
   }
 
@@ -1950,6 +1948,21 @@ TEST(DirectMlKdaParity, MatchesBlasWithNhwcConv) {
   CompareBackendsBatch(MakeSeResNetConvPolicy(), 4, &packed);
   CompareBackends(MakeMishSeResNetAttnPolicy(), &packed);
   CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4, &packed);
+}
+
+TEST(DirectMlKdaParity, MatchesBlasWithChainedResBlocks) {
+  // The default fixtures have 2 residual blocks; use 3 so res_chain=2 and
+  // res_chain=0 genuinely group multiple blocks per compiled graph.
+  const int chains[] = {2, 0};
+  for (int chain : chains) {
+    OptionsDict options;
+    options.Set<int>("res_chain", chain);
+    options.Set<bool>("capture", true);
+    CompareBackends(MakeSeResNetConvPolicy(3), &options);
+    CompareBackendsBatch(MakeSeResNetConvPolicy(3), 4, &options);
+    CompareBackends(MakeMishSeResNetAttnPolicy(3), &options);
+    CompareBackendsBatch(MakeMishSeResNetAttnPolicy(3), 4, &options);
+  }
 }
 
 // PE_DENSE input-embedding net (no encoders): the real trained nets use

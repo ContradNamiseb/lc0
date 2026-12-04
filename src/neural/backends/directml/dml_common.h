@@ -433,6 +433,9 @@ class DmlDeviceContext {
   // When true, the conv tower runs in NHWC via
   // TensorPolicy::InterleavedChannel() (opt-in layout experiment).
   bool conv_nhwc() const { return conv_nhwc_; }
+  // Residual blocks per compiled graph: 1 = current behaviour, k>1 = chunk
+  // of up to k, <=0 = chain the whole tower.
+  int res_chain() const { return res_chain_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -536,6 +539,7 @@ class DmlDeviceContext {
   bool fused_mha_ = false;
   bool fuse_act_ = true;
   bool conv_nhwc_ = false;
+  int res_chain_ = 1;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;

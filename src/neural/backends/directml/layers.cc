@@ -2115,23 +2115,139 @@ void ConvLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                        input2, scratch, {output});
 }
 
+// Appends one residual block to a graph. Extracted verbatim from the old
+// single-block body so chaining preserves fuse_act/conv_nhwc behaviour.
+template <typename DataType>
+static dml::Expression AppendResidualBlockExpr(
+    GraphFactory<DataType>& g, dml::Expression x, uint32_t N, uint32_t C,
+    const typename ResidualBlock<DataType>::BlockWeights& blk,
+    ActivationFunction act, bool fuse_act, bool nhwc) {
+  auto w1 = g.Weight(blk.conv1_w, {C, C, 3, 3});
+  auto b1 = g.Weight(blk.conv1_b, {1, C, 1, 1});
+  const dml::FusedActivation fused =
+      fuse_act ? TryFusedActivation(act, true)
+               : (act == ACTIVATION_RELU ? dml::FusedActivation::Relu()
+                                         : dml::FusedActivation::None());
+  dml::Expression h1 = ConvExpr<DataType>(x, w1, b1, 1, fused);
+  if (fuse_act) {
+    h1 = ApplyRemainingActivation<DataType>(act, h1, true);
+  } else if (act != ACTIVATION_RELU && act != ACTIVATION_NONE &&
+             act != ACTIVATION_DEFAULT) {
+    h1 = ActivationExpr<DataType>(act, h1);
+  }
+  auto w2 = g.Weight(blk.conv2_w, {C, C, 3, 3});
+  auto b2 = g.Weight(blk.conv2_b, {1, C, 1, 1});
+  dml::Expression h2 =
+      ConvExpr<DataType>(h1, w2, b2, 1, dml::FusedActivation::None());
+  if (blk.has_se) {
+    // SE's reduce/slices/fc are dense small tensors; drop back to Default
+    // for them, then restore NHWC for the broadcast multiply and the
+    // residual add.
+    if (nhwc) {
+      g.graph().SetTensorPolicy(dml::TensorPolicy::Default());
+    }
+    const uint32_t axes[2] = {2, 3};
+    auto pool = dml::Reduce(h2, DML_REDUCE_FUNCTION_AVERAGE,
+                            dml::Span<const uint32_t>(axes, 2));
+    auto pool2d = GraphFactory<DataType>::ReinterpretView(pool, {1, 1, N, C});
+    auto sw1 = g.Weight(blk.se_w1, {1, 1, (uint32_t)blk.se_k, C});
+    auto sb1 = g.WeightChannel(blk.se_b1, N, (uint32_t)blk.se_k);
+    auto fc1 = dml::Gemm(pool2d, sw1, sb1, DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                         fuse_act ? TryFusedActivation(act, true)
+                                  : dml::FusedActivation::None());
+    if (fuse_act) {
+      fc1 = ApplyRemainingActivation<DataType>(act, fc1, true);
+    } else {
+      fc1 = ActivationExpr<DataType>(act, fc1);
+    }
+    auto sw2 = g.Weight(blk.se_w2, {1, 1, 2 * C, (uint32_t)blk.se_k});
+    auto sb2 = g.WeightChannel(blk.se_b2, N, 2 * C);
+    auto fc2 = dml::Gemm(fc1, sw2, sb2, DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE);
+    auto fc2_4d =
+        GraphFactory<DataType>::ReinterpretView(fc2, {N, 2 * C, 1, 1});
+    const uint32_t scale_off[4] = {0, 0, 0, 0};
+    const uint32_t scale_size[4] = {N, C, 1, 1};
+    const uint32_t shift_off[4] = {0, C, 0, 0};
+    const int32_t slice_stride[4] = {1, 1, 1, 1};
+    auto scale_raw = dml::Slice(fc2_4d, dml::Span<const uint32_t>(scale_off, 4),
+                                dml::Span<const uint32_t>(scale_size, 4),
+                                dml::Span<const int32_t>(slice_stride, 4));
+    auto shift_raw = dml::Slice(fc2_4d, dml::Span<const uint32_t>(shift_off, 4),
+                                dml::Span<const uint32_t>(scale_size, 4),
+                                dml::Span<const int32_t>(slice_stride, 4));
+    const uint32_t broadcast_strides[4] = {C, 1, 0, 0};
+    auto scale = GraphFactory<DataType>::ReinterpretView(
+        dml::ActivationSigmoid(scale_raw), {N, C, 8, 8},
+        {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
+         broadcast_strides[3]});
+    auto shift = GraphFactory<DataType>::ReinterpretView(
+        shift_raw, {N, C, 8, 8},
+        {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
+         broadcast_strides[3]});
+    if (nhwc) {
+      g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
+    }
+    h2 = h2 * scale + shift;
+  }
+  dml::Expression out;
+  if (fuse_act) {
+    const dml::FusedActivation final_fused = TryFusedActivation(act, true);
+    out = final_fused.activation != DML_OPERATOR_INVALID
+              ? dml::Add(h2, x, final_fused)
+              : h2 + x;
+    out = ApplyRemainingActivation<DataType>(act, out, true);
+  } else {
+    out = ActivationExpr<DataType>(act, h2 + x);
+  }
+  return out;
+}
+
 template <typename DataType>
 ResidualBlock<DataType>::ResidualBlock(
     BaseLayer<DataType>* ip, int C, const MultiHeadWeights::Residual& weights,
     int se_k, ActivationFunction activation, DmlWeightUploader& uploader)
-    : BaseLayer<DataType>(C, 8, 8, ip),
-      has_se_(weights.has_se),
-      se_k_(se_k),
-      act_(activation) {
-  conv1_w_ = uploader.Add(weights.conv1.weights);
-  conv1_b_ = uploader.Add(weights.conv1.biases);
-  conv2_w_ = uploader.Add(weights.conv2.weights);
-  conv2_b_ = uploader.Add(weights.conv2.biases);
-  if (has_se_) {
-    se_w1_ = uploader.Add(weights.se.w1);
-    se_b1_ = uploader.Add(weights.se.b1);
-    se_w2_ = uploader.Add(weights.se.w2);
-    se_b2_ = uploader.Add(weights.se.b2);
+    : BaseLayer<DataType>(C, 8, 8, ip), act_(activation) {
+  BlockWeights blk;
+  blk.has_se = weights.has_se;
+  blk.se_k = se_k;
+  blk.conv1_w = uploader.Add(weights.conv1.weights);
+  blk.conv1_b = uploader.Add(weights.conv1.biases);
+  blk.conv2_w = uploader.Add(weights.conv2.weights);
+  blk.conv2_b = uploader.Add(weights.conv2.biases);
+  if (blk.has_se) {
+    blk.se_w1 = uploader.Add(weights.se.w1);
+    blk.se_b1 = uploader.Add(weights.se.b1);
+    blk.se_w2 = uploader.Add(weights.se.w2);
+    blk.se_b2 = uploader.Add(weights.se.b2);
+  }
+  blocks_.push_back(std::move(blk));
+}
+
+template <typename DataType>
+ResidualBlock<DataType>::ResidualBlock(
+    BaseLayer<DataType>* ip, int C,
+    const std::vector<MultiHeadWeights::Residual>& residuals, size_t begin,
+    size_t count, ActivationFunction activation, DmlWeightUploader& uploader)
+    : BaseLayer<DataType>(C, 8, 8, ip), act_(activation) {
+  blocks_.reserve(count);
+  for (size_t i = begin; i < begin + count; ++i) {
+    const auto& weights = residuals[i];
+    BlockWeights blk;
+    blk.has_se = weights.has_se;
+    blk.se_k = weights.has_se ? static_cast<int>(weights.se.w1.size() / C) : 0;
+    blk.conv1_w = uploader.Add(weights.conv1.weights);
+    blk.conv1_b = uploader.Add(weights.conv1.biases);
+    blk.conv2_w = uploader.Add(weights.conv2.weights);
+    blk.conv2_b = uploader.Add(weights.conv2.biases);
+    if (blk.has_se) {
+      blk.se_w1 = uploader.Add(weights.se.w1);
+      blk.se_b1 = uploader.Add(weights.se.b1);
+      blk.se_w2 = uploader.Add(weights.se.w2);
+      blk.se_b2 = uploader.Add(weights.se.b2);
+    }
+    blocks_.push_back(std::move(blk));
   }
 }
 
@@ -2146,90 +2262,15 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   auto x =
       nhwc ? g.Input({static_cast<uint32_t>(N), C, 8, 8}, NhwcStrides(C, 8, 8))
            : g.Input({static_cast<uint32_t>(N), C, 8, 8});
-  auto w1 = g.Weight(conv1_w_, {C, C, 3, 3});
-  auto b1 = g.Weight(conv1_b_, {1, C, 1, 1});
   if (nhwc) {
     g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
   }
-  const dml::FusedActivation fused =
-      fuse_act ? TryFusedActivation(act_, true)
-               : (act_ == ACTIVATION_RELU ? dml::FusedActivation::Relu()
-                                          : dml::FusedActivation::None());
-  dml::Expression h1 = ConvExpr<DataType>(x, w1, b1, 1, fused);
-  if (fuse_act) {
-    h1 = ApplyRemainingActivation<DataType>(act_, h1, true);
-  } else if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
-             act_ != ACTIVATION_DEFAULT) {
-    h1 = ActivationExpr<DataType>(act_, h1);
+  dml::Expression cur = x;
+  for (const auto& blk : blocks_) {
+    cur = AppendResidualBlockExpr<DataType>(g, cur, static_cast<uint32_t>(N), C,
+                                            blk, act_, fuse_act, nhwc);
   }
-  auto w2 = g.Weight(conv2_w_, {C, C, 3, 3});
-  auto b2 = g.Weight(conv2_b_, {1, C, 1, 1});
-  dml::Expression h2 =
-      ConvExpr<DataType>(h1, w2, b2, 1, dml::FusedActivation::None());
-  if (has_se_) {
-    // SE's reduce/slices/fc are dense small tensors; drop back to Default
-    // for them, then restore NHWC for the broadcast multiply and the
-    // residual add.
-    if (nhwc) {
-      g.graph().SetTensorPolicy(dml::TensorPolicy::Default());
-    }
-    const uint32_t axes[2] = {2, 3};
-    auto pool = dml::Reduce(h2, DML_REDUCE_FUNCTION_AVERAGE,
-                            dml::Span<const uint32_t>(axes, 2));
-    auto pool2d = GraphFactory<DataType>::ReinterpretView(
-        pool, {1, 1, static_cast<uint32_t>(N), C});
-    auto sw1 = g.Weight(se_w1_, {1, 1, (uint32_t)se_k_, C});
-    auto sb1 = g.WeightChannel(se_b1_, (uint32_t)N, (uint32_t)se_k_);
-    auto fc1 = dml::Gemm(pool2d, sw1, sb1, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
-                         fuse_act ? TryFusedActivation(act_, true)
-                                  : dml::FusedActivation::None());
-    if (fuse_act) {
-      fc1 = ApplyRemainingActivation<DataType>(act_, fc1, true);
-    } else {
-      fc1 = ActivationExpr<DataType>(act_, fc1);
-    }
-    auto sw2 = g.Weight(se_w2_, {1, 1, 2 * C, (uint32_t)se_k_});
-    auto sb2 = g.WeightChannel(se_b2_, (uint32_t)N, 2 * C);
-    auto fc2 = dml::Gemm(fc1, sw2, sb2, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE);
-    auto fc2_4d = GraphFactory<DataType>::ReinterpretView(
-        fc2, {static_cast<uint32_t>(N), 2 * C, 1, 1});
-    const uint32_t scale_off[4] = {0, 0, 0, 0};
-    const uint32_t scale_size[4] = {static_cast<uint32_t>(N), C, 1, 1};
-    const uint32_t shift_off[4] = {0, C, 0, 0};
-    const int32_t slice_stride[4] = {1, 1, 1, 1};
-    auto scale_raw = dml::Slice(fc2_4d, dml::Span<const uint32_t>(scale_off, 4),
-                                dml::Span<const uint32_t>(scale_size, 4),
-                                dml::Span<const int32_t>(slice_stride, 4));
-    auto shift_raw = dml::Slice(fc2_4d, dml::Span<const uint32_t>(shift_off, 4),
-                                dml::Span<const uint32_t>(scale_size, 4),
-                                dml::Span<const int32_t>(slice_stride, 4));
-    const uint32_t broadcast_strides[4] = {C, 1, 0, 0};
-    auto scale = GraphFactory<DataType>::ReinterpretView(
-        dml::ActivationSigmoid(scale_raw), {static_cast<uint32_t>(N), C, 8, 8},
-        {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
-         broadcast_strides[3]});
-    auto shift = GraphFactory<DataType>::ReinterpretView(
-        shift_raw, {static_cast<uint32_t>(N), C, 8, 8},
-        {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
-         broadcast_strides[3]});
-    if (nhwc) {
-      g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
-    }
-    h2 = h2 * scale + shift;
-  }
-  dml::Expression out;
-  if (fuse_act) {
-    const dml::FusedActivation final_fused = TryFusedActivation(act_, true);
-    out = final_fused.activation != DML_OPERATOR_INVALID
-              ? dml::Add(h2, x, final_fused)
-              : h2 + x;
-    out = ApplyRemainingActivation<DataType>(act_, out, true);
-  } else {
-    out = ActivationExpr<DataType>(act_, h2 + x);
-  }
-  compiled_.emplace(N, g.Compile({out}, {(uint64_t)N * C * 64 * elem}));
+  compiled_.emplace(N, g.Compile({cur}, {(uint64_t)N * C * 64 * elem}));
 }
 
 template <typename DataType>

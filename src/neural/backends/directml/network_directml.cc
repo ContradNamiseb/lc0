@@ -167,6 +167,7 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   conv_nhwc_ = conv_nhwc_int >= 0
                    ? (conv_nhwc_int != 0)
                    : options.GetOrDefault<bool>("conv_nhwc", false);
+  res_chain_ = options.GetOrDefault<int>("res_chain", 1);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -545,6 +546,9 @@ class DirectMlNetwork : public Network {
   bool conv_policy_ = false;
   bool attn_policy_ = false;
   int num_blocks_ = 0;
+  // Number of ResidualBlock layers actually pushed into network_; differs
+  // from num_blocks_ when res_chain groups multiple blocks per graph.
+  int num_res_layers_ = 0;
   int num_filters_ = 0;
   int max_batch_size_ = 256;
   int min_batch_size_ = 4;
@@ -910,12 +914,17 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
         weights_.input.biases, uploader, /*input_nhwc=*/false,
         /*output_nhwc=*/ctx_.conv_nhwc());
     network_.emplace_back(std::move(input_conv));
-    for (const auto& res : weights_.residual) {
-      const int se_k =
-          res.has_se ? static_cast<int>(res.se.w1.size() / num_filters_) : 0;
+    const size_t total_res = weights_.residual.size();
+    const size_t chunk = ctx_.res_chain() <= 0
+                             ? total_res
+                             : static_cast<size_t>(ctx_.res_chain());
+    for (size_t i = 0; i < total_res; i += chunk) {
+      const size_t count = std::min(chunk, total_res - i);
       auto block = std::make_unique<ResidualBlock<DataType>>(
-          getLastLayer(), num_filters_, res, se_k, act, uploader);
+          getLastLayer(), num_filters_, weights_.residual, i, count, act,
+          uploader);
       network_.emplace_back(std::move(block));
+      ++num_res_layers_;
     }
     encoder_last_ = getLastLayer();
   } else {
@@ -1475,7 +1484,7 @@ void DirectMlNetwork<DataType>::recordEvalInto(
     flow = tensor_mem[1];
     spare1 = tensor_mem[2];
     spare2 = tensor_mem[0];
-    for (int b = 0; b < num_blocks_; ++b) {
+    for (int b = 0; b < num_res_layers_; ++b) {
       evalLayer(network_[l++].get(), spare1, flow, spare2);
       std::swap(flow, spare1);
       ProfileStage("res_block", scope);

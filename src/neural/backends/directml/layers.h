@@ -384,9 +384,22 @@ class ConvLayer : public BaseLayer<DataType> {
 template <typename DataType>
 class ResidualBlock : public BaseLayer<DataType> {
  public:
+  // One residual block's weights. A ResidualBlock layer may own a chain of
+  // these when res_chain > 1 or 0 (whole tower).
+  struct BlockWeights {
+    bool has_se = false;
+    int se_k = 0;
+    DmlPtr conv1_w, conv1_b, conv2_w, conv2_b;
+    DmlPtr se_w1, se_b1, se_w2, se_b2;
+  };
+
   ResidualBlock(BaseLayer<DataType>* ip, int C,
                 const MultiHeadWeights::Residual& weights, int se_k,
                 ActivationFunction activation, DmlWeightUploader& uploader);
+  ResidualBlock(BaseLayer<DataType>* ip, int C,
+                const std::vector<MultiHeadWeights::Residual>& residuals,
+                size_t begin, size_t count, ActivationFunction activation,
+                DmlWeightUploader& uploader);
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
@@ -396,11 +409,8 @@ class ResidualBlock : public BaseLayer<DataType> {
   }
 
  private:
-  const bool has_se_;
-  const int se_k_;
   const ActivationFunction act_;
-  DmlPtr conv1_w_, conv1_b_, conv2_w_, conv2_b_;
-  DmlPtr se_w1_, se_b1_, se_w2_, se_b2_;
+  std::vector<BlockWeights> blocks_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
 
