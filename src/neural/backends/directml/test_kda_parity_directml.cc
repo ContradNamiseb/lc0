@@ -1742,7 +1742,9 @@ TEST(DirectMlKdaParity, MatchesBlasOnSmolgenMhaNet) {
   CompareBackends(MakeSmolgenMhaNet());
 }
 
-
+TEST(DirectMlKdaParity, MatchesBlasOnSmolgenMhaNetBatched) {
+  CompareBackendsBatch(MakeSmolgenMhaNet(), 4);
+}
 
 // PE_DENSE input-embedding net (no encoders): the real trained nets use
 // INPUT_EMBEDDING_PE_DENSE, a body branch the earlier synthetic nets never

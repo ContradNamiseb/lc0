@@ -2470,20 +2470,8 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       // while every smolgen parity net used ACTIVATION_DEFAULT (identity).
       auto dense1 =
           ActivationExpr<DataType>(smolgen_activation_, d1);
-      const uint32_t ln_axes1[] = {3};
-      const dml::Span<const uint32_t> ln_axis1(ln_axes1, 1);
-      const auto sz1 = dense1.Impl()->GetOutputDesc().sizes;
-      auto mean1 = GraphFactory<DataType>::ReinterpretView(
-          dml::Reduce(dense1, DML_REDUCE_FUNCTION_AVERAGE, ln_axis1), sz1,
-          {0, 0, 1, 0});
-      auto centered1 = dense1 - mean1;
-      auto var1 = GraphFactory<DataType>::ReinterpretView(
-          dml::Reduce(centered1 * centered1, DML_REDUCE_FUNCTION_AVERAGE,
-                      ln_axis1),
-          sz1, {0, 0, 1, 0});
-      auto inv1 = GraphFactory<DataType>::ReinterpretView(
-          dml::Recip(dml::Sqrt(var1 + 1e-3f)), sz1, {0, 0, 1, 0});
-      auto out1 = centered1 * inv1 * sln1g + sln1b;
+      auto out1 = LayerNormExpr<DataType>(dense1, nullptr, nullptr, sln1g,
+                                          sln1b, 1.0f, 1e-3f, ACTIVATION_NONE);
       mha_mlp2_compiled_.emplace(
           N, g2.Compile({out1},
                         {(uint64_t)N * smol_dense_1_size_ * sizeof(DataType)}));
@@ -2507,20 +2495,8 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       // entirely, which the identity-activation parity nets could not see.
       auto dense2 =
           ActivationExpr<DataType>(smolgen_activation_, d2);
-      const uint32_t ln_axes2[] = {3};
-      const dml::Span<const uint32_t> ln_axis2(ln_axes2, 1);
-      const auto sz2 = dense2.Impl()->GetOutputDesc().sizes;
-      auto mean2 = GraphFactory<DataType>::ReinterpretView(
-          dml::Reduce(dense2, DML_REDUCE_FUNCTION_AVERAGE, ln_axis2), sz2,
-          {0, 0, 1, 0});
-      auto centered2 = dense2 - mean2;
-      auto var2 = GraphFactory<DataType>::ReinterpretView(
-          dml::Reduce(centered2 * centered2, DML_REDUCE_FUNCTION_AVERAGE,
-                      ln_axis2),
-          sz2, {0, 0, 1, 0});
-      auto inv2 = GraphFactory<DataType>::ReinterpretView(
-          dml::Recip(dml::Sqrt(var2 + 1e-3f)), sz2, {0, 0, 1, 0});
-      auto out2 = centered2 * inv2 * sln2g + sln2b;
+      auto out2 = LayerNormExpr<DataType>(dense2, nullptr, nullptr, sln2g,
+                                          sln2b, 1.0f, 1e-3f, ACTIVATION_NONE);
       mha_mlp3_compiled_.emplace(
           N, g3.Compile({out2},
                         {(uint64_t)N * smol_dense_2_size_ * sizeof(DataType)}));

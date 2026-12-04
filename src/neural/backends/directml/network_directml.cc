@@ -573,6 +573,11 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   capture_enabled_ =
       capture_int >= 0 ? (capture_int != 0)
                        : options.GetOrDefault<bool>("capture", true);
+  if (std::getenv("LC0_DUMP_BODY") != nullptr && capture_enabled_) {
+    capture_enabled_ = false;
+    CERR << "directml: LC0_DUMP_BODY set; disabling capture/replay so "
+            "per-eval dump readbacks remain valid.";
+  }
   if (max_batch_size_ < min_batch_size_) {
     throw Exception("Max batch must not be less than min_batch setting.");
   }
