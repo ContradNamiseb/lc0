@@ -160,6 +160,9 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   fused_mha_ = fused_mha_int >= 0
                    ? (fused_mha_int != 0)
                    : options.GetOrDefault<bool>("fused_mha", false);
+  const int fuse_act_int = options.GetOrDefault<int>("fuse_act", -1);
+  fuse_act_ = fuse_act_int >= 0 ? (fuse_act_int != 0)
+                                : options.GetOrDefault<bool>("fuse_act", true);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");

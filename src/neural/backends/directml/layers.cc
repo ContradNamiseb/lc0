@@ -475,13 +475,57 @@ dml::Expression ActivationExpr(ActivationFunction act, dml::Expression x) {
       return dml::ActivationSigmoid(x);
     case ACTIVATION_SWISH:
       return x * dml::ActivationSigmoid(x);
-    case ACTIVATION_RELU_2:
-      return dml::ActivationRelu(x) * dml::ActivationRelu(x);
+    case ACTIVATION_RELU_2: {
+      // One Relu node, squared: relu(x)^2, not two independent relu nodes.
+      dml::Expression r = dml::ActivationRelu(x);
+      return r * r;
+    }
     case ACTIVATION_SELU:
       return dml::ActivationScaledElu(x, 1.67326324f, 1.05070098f);
     default:
-      throw Exception(
-          "directml backend: activation not supported in graphs");
+      throw Exception("directml backend: activation not supported in graphs");
+  }
+}
+
+// Fused activation for a producer node (Gemm/Conv/Add). Mish and Swish cannot
+// be expressed as one DirectML fused activation (they need the pre-activation
+// value), so they stay as separate graph nodes.
+inline dml::FusedActivation TryFusedActivation(ActivationFunction act,
+                                               bool enable) {
+  if (!enable) return dml::FusedActivation::None();
+  switch (act) {
+    case ACTIVATION_RELU:
+    case ACTIVATION_RELU_2:
+      return dml::FusedActivation::Relu();
+    case ACTIVATION_TANH:
+      return dml::FusedActivation::Tanh();
+    case ACTIVATION_SIGMOID:
+      return dml::FusedActivation::Sigmoid();
+    case ACTIVATION_SELU:
+      return dml::FusedActivation::ScaledElu(1.67326324f, 1.05070098f);
+    default:
+      return dml::FusedActivation::None();
+  }
+}
+
+// Applies whatever is left after a producer fused TryFusedActivation():
+// RELU_2 still needs its square; the rest are already complete.
+template <typename DataType>
+dml::Expression ApplyRemainingActivation(ActivationFunction act,
+                                         dml::Expression y, bool enable) {
+  if (!enable) return ActivationExpr<DataType>(act, y);
+  switch (act) {
+    case ACTIVATION_NONE:
+    case ACTIVATION_DEFAULT:
+    case ACTIVATION_RELU:
+    case ACTIVATION_TANH:
+    case ACTIVATION_SIGMOID:
+    case ACTIVATION_SELU:
+      return y;  // already fused into the producer
+    case ACTIVATION_RELU_2:
+      return y * y;  // producer applied FusedActivation::Relu()
+    default:
+      return ActivationExpr<DataType>(act, y);  // Mish/Swish composition
   }
 }
 
@@ -1823,13 +1867,21 @@ static DmlCompiledOp BuildGemmLayerOp(
   GraphFactory<DataType> g(ctx);
   auto x = g.Input({1, 1, tokens, num_inputs});
   auto w = g.Weight(weights, {1, 1, num_outputs, num_inputs});
-  dml::Expression y = dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                                DML_MATRIX_TRANSFORM_TRANSPOSE);
-  if (use_bias) {
-    auto b = g.WeightChannel(biases, tokens, num_outputs);
-    y = y + b;
+  const bool fuse_act = ctx.fuse_act();
+  dml::Optional<dml::Expression> b = dml::NullOpt;
+  if (use_bias) b = g.WeightChannel(biases, tokens, num_outputs);
+  dml::Expression y;
+  if (fuse_act) {
+    y = dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                  TryFusedActivation(act, true));
+    y = ApplyRemainingActivation<DataType>(act, y, true);
+  } else {
+    y = dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
+    if (use_bias) y = y + *b;
+    y = ActivationExpr<DataType>(act, y);
   }
-  y = ActivationExpr<DataType>(act, y);
   // (output dtype = DataType: FC/Embedding results live in DataType-sized
   // arena slots. The io-boundary float cast for #852 finding 1 belongs in
   // the layers that write io buffers -- value/MLH/policy-map below.)
@@ -2025,13 +2077,17 @@ void ConvLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (use_bias_) {
     b = g.Weight(biases_, {1, (uint32_t)this->C, 1, 1});
   }
-  const dml::FusedActivation fused = act_ == ACTIVATION_RELU
-                                         ? dml::FusedActivation::Relu()
-                                         : dml::FusedActivation::None();
+  const bool fuse_act = scope.ctx().fuse_act();
+  const dml::FusedActivation fused =
+      fuse_act ? TryFusedActivation(act_, true)
+               : (act_ == ACTIVATION_RELU ? dml::FusedActivation::Relu()
+                                          : dml::FusedActivation::None());
   dml::Expression y =
       ConvExpr<DataType>(x, w, b, kernel_size_ == 3 ? 1 : 0, fused);
-  if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
-      act_ != ACTIVATION_DEFAULT) {
+  if (fuse_act) {
+    y = ApplyRemainingActivation<DataType>(act_, y, true);
+  } else if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
+             act_ != ACTIVATION_DEFAULT) {
     y = ActivationExpr<DataType>(act_, y);
   }
   compiled_.emplace(N, g.Compile({y}, {(uint64_t)N * this->C * 64 * elem}));
@@ -2070,16 +2126,20 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (compiled_.count(N)) return;
   const uint32_t C = static_cast<uint32_t>(this->C);
   const size_t elem = sizeof(DataType);
+  const bool fuse_act = scope.ctx().fuse_act();
   GraphFactory<DataType> g(scope.ctx());
   auto x = g.Input({static_cast<uint32_t>(N), C, 8, 8});
   auto w1 = g.Weight(conv1_w_, {C, C, 3, 3});
   auto b1 = g.Weight(conv1_b_, {1, C, 1, 1});
-  const dml::FusedActivation fused = act_ == ACTIVATION_RELU
-                                         ? dml::FusedActivation::Relu()
-                                         : dml::FusedActivation::None();
+  const dml::FusedActivation fused =
+      fuse_act ? TryFusedActivation(act_, true)
+               : (act_ == ACTIVATION_RELU ? dml::FusedActivation::Relu()
+                                          : dml::FusedActivation::None());
   dml::Expression h1 = ConvExpr<DataType>(x, w1, b1, 1, fused);
-  if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
-      act_ != ACTIVATION_DEFAULT) {
+  if (fuse_act) {
+    h1 = ApplyRemainingActivation<DataType>(act_, h1, true);
+  } else if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
+             act_ != ACTIVATION_DEFAULT) {
     h1 = ActivationExpr<DataType>(act_, h1);
   }
   auto w2 = g.Weight(conv2_w_, {C, C, 3, 3});
@@ -2095,8 +2155,14 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     auto sw1 = g.Weight(se_w1_, {1, 1, (uint32_t)se_k_, C});
     auto sb1 = g.WeightChannel(se_b1_, (uint32_t)N, (uint32_t)se_k_);
     auto fc1 = dml::Gemm(pool2d, sw1, sb1, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE);
-    fc1 = ActivationExpr<DataType>(act_, fc1);
+                         DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                         fuse_act ? TryFusedActivation(act_, true)
+                                  : dml::FusedActivation::None());
+    if (fuse_act) {
+      fc1 = ApplyRemainingActivation<DataType>(act_, fc1, true);
+    } else {
+      fc1 = ActivationExpr<DataType>(act_, fc1);
+    }
     auto sw2 = g.Weight(se_w2_, {1, 1, 2 * C, (uint32_t)se_k_});
     auto sb2 = g.WeightChannel(se_b2_, (uint32_t)N, 2 * C);
     auto fc2 = dml::Gemm(fc1, sw2, sb2, DML_MATRIX_TRANSFORM_NONE,
@@ -2124,7 +2190,16 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
          broadcast_strides[3]});
     h2 = h2 * scale + shift;
   }
-  auto out = ActivationExpr<DataType>(act_, h2 + x);
+  dml::Expression out;
+  if (fuse_act) {
+    const dml::FusedActivation final_fused = TryFusedActivation(act_, true);
+    out = final_fused.activation != DML_OPERATOR_INVALID
+              ? dml::Add(h2, x, final_fused)
+              : h2 + x;
+    out = ApplyRemainingActivation<DataType>(act_, out, true);
+  } else {
+    out = ActivationExpr<DataType>(act_, h2 + x);
+  }
   compiled_.emplace(N, g.Compile({out}, {(uint64_t)N * C * 64 * elem}));
 }
 
@@ -2229,6 +2304,7 @@ AttentionBody<DataType>::AttentionBody(
 template <typename DataType>
 void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const uint32_t tokens = N * 64;
+  const bool fuse_act = scope.ctx().fuse_act();
   const int input_size = kNumInputPlanes;
   const int body_input_c = is_pe_dense_embedding_
                                ? input_size + embedding_dense_size_
@@ -2300,10 +2376,17 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       auto ffn2_b = g.WeightChannel(ip_emb_ffn_d2_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
       auto ffn_ln_g = g.WeightChannel(ip_emb_ffn_ln_g_, tokens, static_cast<uint32_t>(embedding_op_size_));
       auto ffn_ln_b = g.WeightChannel(ip_emb_ffn_ln_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-      dml::Expression ffn1 =
-          dml::Gemm(pre_ln, ffn1_w, ffn1_b, DML_MATRIX_TRANSFORM_NONE,
-                    DML_MATRIX_TRANSFORM_TRANSPOSE);
-      ffn1 = ActivationExpr<DataType>(activations_.ffn_activation, ffn1);
+      dml::Expression ffn1 = dml::Gemm(
+          pre_ln, ffn1_w, ffn1_b, DML_MATRIX_TRANSFORM_NONE,
+          DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+          fuse_act ? TryFusedActivation(activations_.ffn_activation, true)
+                   : dml::FusedActivation::None());
+      if (fuse_act) {
+        ffn1 = ApplyRemainingActivation<DataType>(activations_.ffn_activation,
+                                                  ffn1, true);
+      } else {
+        ffn1 = ActivationExpr<DataType>(activations_.ffn_activation, ffn1);
+      }
       dml::Expression ffn2 =
           dml::Gemm(ffn1, f2w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
                     DML_MATRIX_TRANSFORM_TRANSPOSE);
@@ -2322,11 +2405,16 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       auto w = g.Weight(ip_emb_w_, {1, 1, static_cast<uint32_t>(embedding_op_size_),
                                     static_cast<uint32_t>(body_input_c)});
       auto b = g.WeightChannel(ip_emb_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-      dml::Expression g0 =
-          dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
-                    DML_MATRIX_TRANSFORM_TRANSPOSE);
+      dml::Expression g0 = dml::Gemm(
+          x, w, b, DML_MATRIX_TRANSFORM_NONE, DML_MATRIX_TRANSFORM_TRANSPOSE,
+          1.0f, 1.0f,
+          fuse_act ? TryFusedActivation(activations_.default_activation, true)
+                   : dml::FusedActivation::None());
       dml::Expression y =
-          ActivationExpr<DataType>(activations_.default_activation, g0);
+          fuse_act
+              ? ApplyRemainingActivation<DataType>(
+                    activations_.default_activation, g0, true)
+              : ActivationExpr<DataType>(activations_.default_activation, g0);
       if (has_gating_) {
         // ip_mult_gate/ip_add_gate are a [channels][64] matrix, not a
         // per-channel vector: BLAS reads ip_mult_gate[channel * 64 + square].
@@ -2964,6 +3052,7 @@ void EncoderBlock<DataType>::BuildKdaTails(int N, DmlExecScope& scope) {
   const uint32_t VD = encoder_heads_ * kda_value_dim_;
   const uint32_t emb = embedding_op_size_;
   const size_t elem = sizeof(DataType);
+  const bool fuse_act = scope.ctx().fuse_act();
 
   // 1: Dense projection -> pure GEMM. RMSNorm and Sigmoid gate are fused into
   // the preceding HLSL KdaRmsGateLayer dispatch, so this graph compiles to a
@@ -2989,8 +3078,14 @@ void EncoderBlock<DataType>::BuildKdaTails(int N, DmlExecScope& scope) {
         g.WeightChannel(ffn_dense1_b_, tokens, (uint32_t)ffn_dense1_size_);
     dml::Expression ffn1 =
         dml::Gemm(ln1, f1w, f1b, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE);
-    ffn1 = ActivationExpr<DataType>(ffn_activation_, ffn1);
+                  DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                  fuse_act ? TryFusedActivation(ffn_activation_, true)
+                           : dml::FusedActivation::None());
+    if (fuse_act) {
+      ffn1 = ApplyRemainingActivation<DataType>(ffn_activation_, ffn1, true);
+    } else {
+      ffn1 = ActivationExpr<DataType>(ffn_activation_, ffn1);
+    }
     auto f2w = g.Weight(ffn_dense2_w_, {1, 1, emb, (uint32_t)ffn_dense1_size_});
     dml::Expression ffn2 =
         dml::Gemm(ffn1, f2w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
@@ -3203,6 +3298,7 @@ void EncoderBlock<DataType>::BuildMhaTails(int N, DmlExecScope& scope) {
   const uint32_t d_model = mha_q_size_;
   const uint32_t emb = embedding_op_size_;
   const size_t elem = sizeof(DataType);
+  const bool fuse_act = scope.ctx().fuse_act();
 
   // 1: the merged-heads dense projection -> raw gemm.
   if (!mha_tail1_compiled_.count(N)) {
@@ -3240,8 +3336,14 @@ void EncoderBlock<DataType>::BuildMhaTails(int N, DmlExecScope& scope) {
         g.WeightChannel(ffn_dense1_b_, tokens, (uint32_t)ffn_dense1_size_);
     dml::Expression ffn1 =
         dml::Gemm(ln1, f1w, f1b, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE);
-    ffn1 = ActivationExpr<DataType>(ffn_activation_, ffn1);
+                  DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                  fuse_act ? TryFusedActivation(ffn_activation_, true)
+                           : dml::FusedActivation::None());
+    if (fuse_act) {
+      ffn1 = ApplyRemainingActivation<DataType>(ffn_activation_, ffn1, true);
+    } else {
+      ffn1 = ActivationExpr<DataType>(ffn_activation_, ffn1);
+    }
     auto f2w = g.Weight(ffn_dense2_w_, {1, 1, emb, (uint32_t)ffn_dense1_size_});
     dml::Expression ffn2 =
         dml::Gemm(ffn1, f2w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
@@ -3596,6 +3698,7 @@ template <typename DataType>
 void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const uint32_t tokens = N * 64;
   const size_t elem = sizeof(DataType);
+  const bool fuse_act = scope.ctx().fuse_act();
   if (!compiled_.count(N)) {
     GraphFactory<DataType> g(scope.ctx());
     const int input_c = this->input_->GetC();
@@ -3618,8 +3721,14 @@ void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                       {1, 1, (uint32_t)embedding_op_size_, (uint32_t)input_c});
     auto b = g.WeightChannel(ip_pol_b_, tokens, (uint32_t)embedding_op_size_);
     dml::Expression y = dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
-                                  DML_MATRIX_TRANSFORM_TRANSPOSE);
-    y = ActivationExpr<DataType>(act_, y);
+                                  DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                                  fuse_act ? TryFusedActivation(act_, true)
+                                           : dml::FusedActivation::None());
+    if (fuse_act) {
+      y = ApplyRemainingActivation<DataType>(act_, y, true);
+    } else {
+      y = ActivationExpr<DataType>(act_, y);
+    }
     compiled_.emplace(
         N, g.Compile({y}, {(uint64_t)tokens * embedding_op_size_ * elem}));
   }
@@ -3763,6 +3872,7 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (compiled_.count(N)) return;
   const uint32_t tokens = N * 64;
   const size_t elem = sizeof(DataType);
+  const bool fuse_act = scope.ctx().fuse_act();
   const uint32_t input_c = (uint32_t)this->input_->GetC();
   GraphFactory<DataType> g(scope.ctx());
   dml::Expression flat;
@@ -3770,6 +3880,10 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     auto x = g.Input({1, 1, tokens, input_c});
     auto w0 = g.Weight(ip_val_w_, {1, 1, (uint32_t)embedding_size_, input_c});
     auto b0 = g.WeightChannel(ip_val_b_, tokens, (uint32_t)embedding_size_);
+    // Do NOT fuse the activation into this producer: its output feeds
+    // ReinterpretView -> Gemm. DirectML 1.15.6 / Iris Xe silently leaves the
+    // fused output unwritten there (MatchesBlasOnPeDenseNet: NaN in Release,
+    // wrong value under the Debug Layer, with 0 D3D12 errors).
     dml::Expression emb = dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
                                     DML_MATRIX_TRANSFORM_TRANSPOSE);
     emb = ActivationExpr<DataType>(act_, emb);
@@ -3781,6 +3895,8 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     auto x = g.Input({(uint32_t)N, input_c, 8, 8});
     auto w0 = g.Weight(conv_w_, {(uint32_t)embedding_size_, input_c, 1, 1});
     auto b0 = g.Weight(conv_b_, {1, (uint32_t)embedding_size_, 1, 1});
+    // Unfused for the same ReinterpretView -> Gemm driver hazard as the
+    // attention branch above.
     dml::Expression emb =
         ConvExpr<DataType>(x, w0, b0, 0, dml::FusedActivation::None());
     emb = ActivationExpr<DataType>(act_, emb);
@@ -3791,15 +3907,24 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                                   (uint32_t)(64 * embedding_size_)});
   auto b1 =
       g.WeightChannel(ip1_val_b_, (uint32_t)N, (uint32_t)value_hidden_size_);
-  dml::Expression hidden = dml::Gemm(flat, w1, b1, DML_MATRIX_TRANSFORM_NONE,
-                                     DML_MATRIX_TRANSFORM_TRANSPOSE);
-  hidden = ActivationExpr<DataType>(act_, hidden);
+  dml::Expression hidden = dml::Gemm(
+      flat, w1, b1, DML_MATRIX_TRANSFORM_NONE, DML_MATRIX_TRANSFORM_TRANSPOSE,
+      1.0f, 1.0f,
+      fuse_act ? TryFusedActivation(act_, true) : dml::FusedActivation::None());
+  if (fuse_act) {
+    hidden = ApplyRemainingActivation<DataType>(act_, hidden, true);
+  } else {
+    hidden = ActivationExpr<DataType>(act_, hidden);
+  }
   auto w2 = g.Weight(ip2_val_w_,
                      {1, 1, wdl_ ? 3u : 1u, (uint32_t)value_hidden_size_});
   auto b2 = g.WeightChannel(ip2_val_b_, (uint32_t)N, wdl_ ? 3u : 1u);
-  dml::Expression y = dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
-                                DML_MATRIX_TRANSFORM_TRANSPOSE);
-  if (!wdl_) y = dml::ActivationTanh(y);
+  dml::Expression y =
+      dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+                !wdl_ ? TryFusedActivation(ACTIVATION_TANH, fuse_act)
+                      : dml::FusedActivation::None());
+  if (!wdl_ && !fuse_act) y = dml::ActivationTanh(y);
   if constexpr (std::is_same<DataType, DmlHalf>::value) {
     // #852 finding 1: value_readback_ is float-sized and read as float;
     // the fp16 GEMM output must be cast at this boundary or every Q/W/D
@@ -3860,6 +3985,7 @@ void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const uint32_t tokens = N * 64;
   const uint32_t d_model = this->input_->GetC();
   const uint32_t flat = static_cast<uint32_t>(embedding_size_) * 64;
+  const bool fuse_act = scope.ctx().fuse_act();
   GraphFactory<DataType> g(scope.ctx());
   dml::Expression flat_emb;
   if (attention_body_) {
@@ -3868,6 +3994,10 @@ void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
         g.Weight(w0_, {1, 1, static_cast<uint32_t>(embedding_size_), d_model});
     auto b0 =
         g.WeightChannel(b0_, tokens, static_cast<uint32_t>(embedding_size_));
+    // Do NOT fuse the activation into this producer: its output feeds
+    // ReinterpretView -> Gemm. DirectML 1.15.6 / Iris Xe silently leaves the
+    // fused output unwritten there (MatchesBlasOnPeDenseNet: NaN in Release,
+    // wrong value under the Debug Layer, with 0 D3D12 errors).
     dml::Expression emb = dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
                                     DML_MATRIX_TRANSFORM_TRANSPOSE);
     emb = ActivationExpr<DataType>(act_, emb);
@@ -3881,6 +4011,8 @@ void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                        {static_cast<uint32_t>(embedding_size_), d_model, 1, 1});
     auto b0 =
         g.Weight(conv_b_, {1, static_cast<uint32_t>(embedding_size_), 1, 1});
+    // Unfused for the same ReinterpretView -> Gemm driver hazard as the
+    // attention branch above.
     dml::Expression emb =
         ConvExpr<DataType>(x, w0, b0, 0, dml::FusedActivation::None());
     emb = ActivationExpr<DataType>(act_, emb);
@@ -3889,21 +4021,26 @@ void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   auto w1 = g.Weight(w1_, {1, 1, static_cast<uint32_t>(hidden_size_), flat});
   auto b1 = g.WeightChannel(b1_, static_cast<uint32_t>(N),
                             static_cast<uint32_t>(hidden_size_));
-  dml::Expression hidden =
-      dml::Gemm(flat_emb, w1, b1, DML_MATRIX_TRANSFORM_NONE,
-                DML_MATRIX_TRANSFORM_TRANSPOSE);
-  hidden = ActivationExpr<DataType>(act_, hidden);
+  dml::Expression hidden = dml::Gemm(
+      flat_emb, w1, b1, DML_MATRIX_TRANSFORM_NONE,
+      DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+      fuse_act ? TryFusedActivation(act_, true) : dml::FusedActivation::None());
+  if (fuse_act) {
+    hidden = ApplyRemainingActivation<DataType>(act_, hidden, true);
+  } else {
+    hidden = ActivationExpr<DataType>(act_, hidden);
+  }
   auto w2 = g.Weight(w2_, {1, 1, 1, static_cast<uint32_t>(hidden_size_)});
   auto b2 = g.WeightChannel(b2_, static_cast<uint32_t>(N), 1);
-  dml::Expression y =
-      dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
-                DML_MATRIX_TRANSFORM_TRANSPOSE);
-  y = ActivationExpr<DataType>(ACTIVATION_RELU, y);
+  dml::Expression y = dml::Gemm(
+      hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE, DML_MATRIX_TRANSFORM_TRANSPOSE,
+      1.0f, 1.0f,
+      fuse_act ? dml::FusedActivation::Relu() : dml::FusedActivation::None());
+  if (!fuse_act) y = ActivationExpr<DataType>(ACTIVATION_RELU, y);
   if constexpr (std::is_same<DataType, DmlHalf>::value) {
     y = dml::Cast(y, DML_TENSOR_DATA_TYPE_FLOAT32);  // #852 finding 1
   }
-  compiled_.emplace(N,
-                    g.Compile({y}, {(uint64_t)N * sizeof(float)}));
+  compiled_.emplace(N, g.Compile({y}, {(uint64_t)N * sizeof(float)}));
 }
 
 template <typename DataType>

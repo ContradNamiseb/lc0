@@ -1740,6 +1740,15 @@ pblczero::Net MakeSmolgenMhaNet() {
   return file;
 }
 
+// T1-like Smolgen MHA net: RELU_2 FFN activation (relu(x)^2), which the
+// fused-activation path must express as one Relu + a square.
+pblczero::Net MakeSmolgenMhaRelu2Net() {
+  pblczero::Net file = MakeSmolgenMhaNet();
+  file.mutable_format()->mutable_network_format()->set_ffn_activation(
+      pblczero::NetworkFormat::ACTIVATION_RELU_2);
+  return file;
+}
+
 // Exercises smolgen end to end: the compress GEMM, both MLP stages with
 // their LayerNorms and activations, the shared-table bias GEMM, and the bias
 // reaching the attention logits. Nothing covered any of that before, which
@@ -1910,6 +1919,18 @@ TEST(DirectMlKdaParity, MatchesBlasWithFusedMha) {
   packed.Set<bool>("pack_weights", true);
   packed.Set<bool>("capture", true);
   CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &packed);
+}
+
+TEST(DirectMlKdaParity, MatchesBlasWithFusedActivations) {
+  OptionsDict options;
+  options.Set<bool>("fuse_act", true);
+  options.Set<bool>("capture", true);
+  CompareBackends(MakeSmolgenMhaRelu2Net(), &options);
+  CompareBackendsBatch(MakeSmolgenMhaRelu2Net(), 4, &options);
+  CompareBackends(MakeSeResNetConvPolicy(), &options);
+  CompareBackendsBatch(MakeSeResNetConvPolicy(), 4, &options);
+  CompareBackends(MakeMishSeResNetAttnPolicy(), &options);
+  CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4, &options);
 }
 
 // PE_DENSE input-embedding net (no encoders): the real trained nets use
