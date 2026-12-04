@@ -75,6 +75,7 @@ inline void SetDebugName(IUnknown* obj, const char* name) {
 
 constexpr int kNumInputPlanes = 112;
 constexpr int kNumOutputPolicy = 1858;
+constexpr UINT kProfileQuerySlots = 512;
 
 inline uint32_t DivUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
@@ -459,6 +460,10 @@ class DmlDeviceContext {
   // dispatch. Idempotent; records on `list`, and the caller executes/waits.
   void InitializeCompiledOperators(ID3D12GraphicsCommandList* list);
 
+  // Non-null only when LC0_DML_PROFILE was set at Init.
+  ID3D12QueryHeap* profile_heap() const { return profile_heap_.Get(); }
+  UINT64 profile_frequency() const { return profile_frequency_; }
+
   // #835 stage 8 diagnostics.
   static DmlDeviceContext* active() { return active_.load(); }
   static std::vector<DmlDeviceContext*>& ContextRegistry() {
@@ -514,6 +519,8 @@ class DmlDeviceContext {
   ComPtr<ID3D12Resource> init_temp_resource_;
   ComPtr<IDMLOperatorInitializer> init_initializer_;
   ComPtr<IDMLBindingTable> init_table_;
+  ComPtr<ID3D12QueryHeap> profile_heap_;
+  UINT64 profile_frequency_ = 0;
   friend class DmlUploadScope;
 };
 
@@ -546,6 +553,10 @@ class DmlExecScope {
   // vector, not a process-global -- two live networks can no longer mix
   // their dumps (the old BodyDumps() static was the item's isolation ask).
   std::vector<BodyDump>* body_dumps = nullptr;
+  // LC0_DML_PROFILE: stage labels, one per timestamp query recorded on this
+  // list. Points at the io's persistent capture/record vector, so replay
+  // keeps the labels without re-recording.
+  std::vector<std::string>* profile_marks = nullptr;
 
   // Transient (DirectML-internal scratch) for one dispatch. Every dispatch
   // gets the SAME base region: consecutive dispatches are separated by a
@@ -581,6 +592,16 @@ class DmlExecScope {
   DmlArena* transient_arena_;
   DmlArena* smolgen_arena_;
 };
+
+inline void ProfileStage(std::string_view stage, DmlExecScope& scope) {
+  if (!scope.profile_marks || !scope.list()) return;
+  ID3D12QueryHeap* heap = scope.ctx().profile_heap();
+  if (!heap) return;
+  const UINT index = static_cast<UINT>(scope.profile_marks->size());
+  if (index >= kProfileQuerySlots) return;
+  scope.list()->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, index);
+  scope.profile_marks->emplace_back(stage);
+}
 
 }  // namespace directml_backend
 }  // namespace lczero

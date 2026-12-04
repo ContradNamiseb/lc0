@@ -111,7 +111,7 @@ struct InputsOutputs {
   // partially-constructed object; the member invariants above are what make
   // that safe.
   InputsOutputs(ID3D12Device* device, int max_batch_size, bool wdl,
-                bool moves_left, int io_id)
+                bool moves_left, int io_id, bool profile_enabled = false)
       : has_wdl_(wdl), has_mlh_(moves_left), io_id_(io_id) {
     // Function-try-block: a throw mid-construction runs the destructor of
     // NOTHING (no destructor on a partially-constructed object), but this
@@ -200,6 +200,19 @@ struct InputsOutputs {
           "io Map moves_left_readback");
       committed_bytes_ += mlh_bytes * 2;
     }
+    if (profile_enabled) {
+      const uint64_t profile_bytes =
+          static_cast<uint64_t>(kProfileQuerySlots) * sizeof(UINT64);
+      profile_readback_ = detail::CreateBuffer(
+          device, profile_bytes, D3D12_HEAP_TYPE_READBACK,
+          D3D12_RESOURCE_STATE_COPY_DEST, Lbl("profile-readback").c_str());
+      ReportD3DErrors(profile_readback_->Map(
+                          0, nullptr,
+                          const_cast<void**>(reinterpret_cast<const void**>(
+                              &profile_mapped_))),
+                      "io Map profile_readback");
+      committed_bytes_ += profile_bytes;
+    }
     // #835 stage 8: this slot's committed-bytes figure for the memory
     // snapshot. Upload+default+readback, everything the ctor allocated.
     committed_bytes_ =
@@ -214,10 +227,12 @@ struct InputsOutputs {
       if (policy_mapped_) policy_readback_->Unmap(0, nullptr);
       if (value_mapped_) value_readback_->Unmap(0, nullptr);
       if (moves_left_mapped_) moves_left_readback_->Unmap(0, nullptr);
+      if (profile_mapped_) profile_readback_->Unmap(0, nullptr);
       input_mapped_ = nullptr;
       policy_mapped_ = nullptr;
       value_mapped_ = nullptr;
       moves_left_mapped_ = nullptr;
+      profile_mapped_ = nullptr;
       throw;
     }
   }
@@ -230,6 +245,7 @@ struct InputsOutputs {
     if (policy_mapped_) policy_readback_->Unmap(0, nullptr);
     if (value_mapped_) value_readback_->Unmap(0, nullptr);
     if (moves_left_mapped_) moves_left_readback_->Unmap(0, nullptr);
+    if (profile_mapped_) profile_readback_->Unmap(0, nullptr);
   }
 
   // Per-position command recording: one allocator/list pair per
@@ -255,6 +271,7 @@ struct InputsOutputs {
     // re-applies these bindings (this io's pointers) before Execute under
     // DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE (see dml_common.h DmlRebindEntry).
     std::vector<DmlRebindEntry> rebinds;
+    std::vector<std::string> profile_marks;
   };
   std::unordered_map<int, CapturedEval> captured_;
 
@@ -277,6 +294,11 @@ struct InputsOutputs {
   ComPtr<ID3D12Resource> moves_left_gpu_;
   ComPtr<ID3D12Resource> moves_left_readback_;
   const float* moves_left_mapped_ = nullptr;
+
+  ComPtr<ID3D12Resource> profile_readback_;
+  const UINT64* profile_mapped_ = nullptr;
+  std::vector<std::string> record_profile_marks_;
+  const std::vector<std::string>* active_profile_marks_ = nullptr;
 
   const bool has_wdl_;
   const bool has_mlh_;

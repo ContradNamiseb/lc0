@@ -53,6 +53,7 @@
 #include <sstream>
 #include <chrono>
 #include <cwctype>
+#include <utility>
 
 #include <span>
 #include <version>
@@ -287,6 +288,18 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                   "CreateCommandQueue");
   detail::SetDebugName(queue_.Get(), "lczero-dml-queue");
 
+  if (std::getenv("LC0_DML_PROFILE")) {
+    D3D12_QUERY_HEAP_DESC query_desc = {};
+    query_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    query_desc.Count = kProfileQuerySlots;
+    ReportD3DErrors(
+        device_->CreateQueryHeap(&query_desc, IID_PPV_ARGS(&profile_heap_)),
+        "CreateQueryHeap (profile)");
+    detail::SetDebugName(profile_heap_.Get(), "lczero-dml-profile-heap");
+    ReportD3DErrors(queue_->GetTimestampFrequency(&profile_frequency_),
+                    "GetTimestampFrequency");
+  }
+
   HRESULT dml_hr = E_FAIL;
   if (debug_layer_enabled_) {
     dml_hr = DMLCreateDevice(device_.Get(), DML_CREATE_DEVICE_FLAG_DEBUG,
@@ -456,7 +469,8 @@ class DirectMlNetwork : public Network {
   // is address-stable), under eval_lock_.
   void recordEvalInto(InputsOutputs* io, int batch,
                       ID3D12GraphicsCommandList* list,
-                      std::vector<DmlRebindEntry>* rebind_sink = nullptr);
+                      std::vector<DmlRebindEntry>* rebind_sink = nullptr,
+                      std::vector<std::string>* profile_marks = nullptr);
   InputsOutputs::CapturedEval& EnsureCaptured(InputsOutputs* io, int batch);
   // The batch sizes that get compiled graphs. The pre-compile at load and
   // the round-up in forwardEval MUST walk the same list: this driver fails
@@ -503,6 +517,8 @@ class DirectMlNetwork : public Network {
   static inline std::atomic<int> s_network_count{0};
   const int network_id_ = ++s_network_count;
   bool trace_enabled_ = std::getenv("LC0_DML_TRACE") != nullptr;
+  bool cpu_profile_enabled_ =
+      std::getenv("LC0_DML_CPU_PROFILE") != nullptr;
   // Correlation log line: "[dml-trace net<N> io<M> tid<T> b<B>] phase".
   // Emitted only when LC0_DML_TRACE is set in the environment (#835 stage 7);
   // silent in normal runs. Thread id + io id + fence value tie a CPU phase
@@ -1019,8 +1035,8 @@ std::unique_ptr<InputsOutputs> DirectMlNetwork<DataType>::GetInputsOutputs() {
   std::lock_guard<std::mutex> lock(io_lock_);
   if (free_inputs_outputs_.empty()) {
     auto io = std::make_unique<InputsOutputs>(ctx_.device(), max_batch_size_,
-                                              wdl_, moves_left_,
-                                              io_counter_++);
+                                              wdl_, moves_left_, io_counter_++,
+                                              ctx_.profile_heap() != nullptr);
     ctx_.note_committed(io->committed_bytes_);  // stage 8 accounting
     return io;
   }
@@ -1097,9 +1113,24 @@ void DirectMlNetwork<DataType>::forwardEval(InputsOutputs* io, int batch) {
   batch = resolveLadderBatch(io, batch);
   std::lock_guard<std::mutex> guard(eval_lock_);
   DmlTrace(io, batch, "locked");
+  std::chrono::steady_clock::time_point t0, t1, t2, t3;
+  if (cpu_profile_enabled_) t0 = std::chrono::steady_clock::now();
   ID3D12GraphicsCommandList* list = recordOrReplay(io, batch);
+  if (cpu_profile_enabled_) t1 = std::chrono::steady_clock::now();
   submitAndWait(io, list, batch);
+  if (cpu_profile_enabled_) t2 = std::chrono::steady_clock::now();
   finishEval(io, batch);
+  if (cpu_profile_enabled_) {
+    t3 = std::chrono::steady_clock::now();
+    const auto us = [](auto start, auto end) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+          .count();
+    };
+    CERR << "LC0_DML_CPU_PROFILE batch=" << batch
+         << " record_or_replay_us=" << us(t0, t1)
+         << " submit_and_wait_us=" << us(t1, t2)
+         << " finish_eval_us=" << us(t2, t3) << " total_us=" << us(t0, t3);
+  }
   DmlTrace(io, batch, "done");
 }
 
@@ -1126,6 +1157,7 @@ ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
     // network-wide and fall back to the proven per-eval recording path.
     try {
       InputsOutputs::CapturedEval& cap = EnsureCaptured(io, batch);
+      io->active_profile_marks_ = &cap.profile_marks;
       // VOLATILE descriptors make the table contents AT EXECUTION
       // authoritative, so replay must re-apply this io's own bindings -- the
       // shared per-op tables may have been re-bound by another io's capture
@@ -1151,7 +1183,9 @@ ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
         "Reset command list");
     list = io->command_list_.Get();
     DmlTrace(io, batch, "record");
-    recordEvalInto(io, batch, list);
+    io->record_profile_marks_.clear();
+    recordEvalInto(io, batch, list, nullptr, &io->record_profile_marks_);
+    io->active_profile_marks_ = &io->record_profile_marks_;
   }
   return list;
 }
@@ -1210,6 +1244,41 @@ void DirectMlNetwork<DataType>::finishEval(InputsOutputs* io, int batch) {
       v[3 * i + 2] = l / sum;
     }
   }
+  if (ctx_.profile_heap() && io->profile_mapped_ && io->active_profile_marks_ &&
+      !io->active_profile_marks_->empty()) {
+    if (ctx_.profile_frequency() > 0) {
+      const UINT64* stamps = io->profile_mapped_;
+      const auto& marks = *io->active_profile_marks_;
+      const double freq = static_cast<double>(ctx_.profile_frequency());
+      CERR << "LC0_DML_PROFILE batch=" << batch << " (" << marks.size()
+           << " stage marks, us since previous mark):";
+      std::vector<std::pair<std::string, double>> totals;
+      double total_us = 0.0;
+      for (size_t i = 0; i < marks.size(); ++i) {
+        const double us =
+            i == 0
+                ? 0.0
+                : (static_cast<double>(stamps[i] - stamps[i - 1]) / freq) * 1e6;
+        CERR << "  " << marks[i] << ": " << us << " us";
+        total_us += us;
+        auto it = std::find_if(
+            totals.begin(), totals.end(),
+            [&](const auto& entry) { return entry.first == marks[i]; });
+        if (it == totals.end()) {
+          totals.emplace_back(marks[i], us);
+        } else {
+          it->second += us;
+        }
+      }
+      CERR << "LC0_DML_PROFILE total_gpu_us=" << total_us;
+      CERR << "LC0_DML_PROFILE_SUMMARY batch=" << batch;
+      for (const auto& [stage, us] : totals) {
+        CERR << "  " << stage << ": " << us << " us ("
+             << (total_us > 0.0 ? 100.0 * us / total_us : 0.0) << "%)";
+      }
+    }
+    io->active_profile_marks_ = nullptr;
+  }
 }
 
 // Everything GPU-side for one eval: transient cursor reset through Close.
@@ -1218,7 +1287,8 @@ void DirectMlNetwork<DataType>::finishEval(InputsOutputs* io, int batch) {
 template <typename DataType>
 void DirectMlNetwork<DataType>::recordEvalInto(
     InputsOutputs* io, int batch, ID3D12GraphicsCommandList* list,
-    std::vector<DmlRebindEntry>* rebind_sink) {
+    std::vector<DmlRebindEntry>* rebind_sink,
+    std::vector<std::string>* profile_marks) {
   transient_arena_.ResetCursor();
 
   DmlPtr tensor_mem[3];
@@ -1231,6 +1301,7 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   DmlExecScope scope(ctx_, list, &transient_arena_, &smolgen_arena_);
   scope.rebind_sink = rebind_sink;
   scope.body_dumps = &body_dumps_;
+  scope.profile_marks = ctx_.profile_heap() ? profile_marks : nullptr;
 
   // Stage-5 invariant (#835): graph compilation is a LOAD-TIME act only.
   // The constructor precompiles every ladder rung, and creating dml::Graph
@@ -1277,6 +1348,7 @@ void DirectMlNetwork<DataType>::recordEvalInto(
 
   // Attention body: input = tensor_mem[0] (float NCHW planes), output =
   // tensor_mem[1], input2 = tensor_mem[2] (its two halves are buffer1/2).
+  ProfileStage("start", scope);
   markBegin("upload");
   // Upload the expanded host planes into tensor slot 0 (the body's NCHW
   // input) before any layer reads it. tensor_arena_ lives in UAV state;
@@ -1299,6 +1371,7 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   }
 
   markEnd();
+  ProfileStage("upload", scope);
   evalLayer(network_[0].get(), tensor_mem[1], tensor_mem[0], tensor_mem[2]);
 
 
@@ -1310,8 +1383,10 @@ void DirectMlNetwork<DataType>::recordEvalInto(
 
   // Policy head (writes [N, 4288] rows into spare1) + policy map.
   evalLayer(network_[l++].get(), spare1, flow, spare2);
+  ProfileStage("policy_head", scope);
   DmlPtr op_pol(io->policy_gpu_.Get(), 0);
   evalLayer(network_[l++].get(), op_pol, spare1, spare2);
+  ProfileStage("policy_map", scope);
 
   // Value head via scratch + direct readback copy. The value graph's output
   // silently never lands when bound straight to an io buffer on this driver
@@ -1320,12 +1395,14 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   // the redundant intermediate value_gpu buffer and its 4 barrier transitions.
   DmlPtr op_val_scratch(scratch_arena_.resource(), 0);
   evalLayer(network_[l++].get(), op_val_scratch, flow, spare2);
+  ProfileStage("value_head", scope);
 
   // Moves left head: one fused graph (embed -> hidden -> output) writing
   // directly into its output buffer via DML (UAV).
   if (moves_left_) {
     DmlPtr op_mov(io->moves_left_gpu_.Get(), 0);
     evalLayer(network_[l++].get(), op_mov, flow, spare2);
+    ProfileStage("movesleft_head", scope);
   }
 
   markBegin("readback");
@@ -1370,8 +1447,15 @@ void DirectMlNetwork<DataType>::recordEvalInto(
     }
     list->ResourceBarrier(static_cast<UINT>(post.size()), post.data());
   }
+  ProfileStage("readback", scope);
 
   markEnd();
+  if (scope.profile_marks && !scope.profile_marks->empty() &&
+      ctx_.profile_heap() && io->profile_readback_) {
+    list->ResolveQueryData(ctx_.profile_heap(), D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                           static_cast<UINT>(scope.profile_marks->size()),
+                           io->profile_readback_.Get(), 0);
+  }
   ReportD3DErrors(list->Close(), "Close");
 }
 
@@ -1406,7 +1490,8 @@ InputsOutputs::CapturedEval& DirectMlNetwork<DataType>::EnsureCaptured(
     detail::SetDebugName(cap.list.Get(), cap_tag);
     ctx_.note_capture();  // stage 8 telemetry
     try {
-      recordEvalInto(io, batch, cap.list.Get(), &cap.rebinds);
+      recordEvalInto(io, batch, cap.list.Get(), &cap.rebinds,
+                     &cap.profile_marks);
     } catch (...) {
       // #852 finding 6: a recording that threw leaves a half-recorded, never
       // Closed list behind. The caller's fallback (legacy per-eval recording)

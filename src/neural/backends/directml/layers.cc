@@ -2113,6 +2113,7 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                          RequireCompiled(compiled_, N, "PE_DENSE embedding"),
                          nhwc, buffer2, buffer2, {output});
   }
+  ProfileStage("embedding", scope);
 
   auto stage_dump = [&](const std::string& stage, DmlPtr src) {
     if (!getenv("LC0_DUMP_BODY")) return;
@@ -2890,6 +2891,7 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
                          RequireCompiled(mha_qkv_compiled_, N, "MHA qkv"),
                          in_out_tensor, buffer1, buffer2, {scratch});
   }
+  ProfileStage("mha_qkv", scope);
 
   // 2. 3-in-1 Head-split transpose (HLSL): [T, 3*H*D] -> [B, 64, D] each into qt, kt, vt.
   {
@@ -2899,6 +2901,7 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     params.head_dim = D;
     mha_transpose_->RecordSplit(scope.list(), params, scratch, qt, kt, vt);
   }
+  ProfileStage("mha_split", scope);
 
   // 3. Attention over dense [B,1,64,D]: scores, softmax, context.
   {
@@ -2936,13 +2939,18 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
       bias = d2 + AlignUp(max_batch * smol_dense_2_size_ * elem);
       DispatchOp<DataType>(scope, m1->second, in_out_tensor, DmlPtr(),
                            DmlPtr(), {compressed});
+      ProfileStage("mha_smol_compress", scope);
       DispatchOp<DataType>(scope, m2->second, compressed, DmlPtr(), DmlPtr(),
                            {d1});
+      ProfileStage("mha_smol_d1", scope);
       DispatchOp<DataType>(scope, m3->second, d1, DmlPtr(), DmlPtr(), {d2});
+      ProfileStage("mha_smol_d2", scope);
       DispatchOp<DataType>(scope, m4->second, d2, DmlPtr(), DmlPtr(), {bias});
+      ProfileStage("mha_smol_bias", scope);
     }
     DispatchOp<DataType>(scope, it->second, qt, kt, vt, {ctxb}, bias);
   }
+  ProfileStage("mha_attn", scope);
 
   // 4. Merge back to token-major [T, H*D].
   {
@@ -2952,6 +2960,7 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     params.head_dim = D;
     mha_transpose_->RecordMerge(scope.list(), params, ctxb, merged);
   }
+  ProfileStage("mha_merge", scope);
 
   // 5. Dense projection, LN1, FFN, LN2: two GEMM graphs with a fused
   // LayerNorm dispatch after each. `dense` is dead once LN1 has consumed it,
@@ -2967,6 +2976,7 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
                          RequireCompiled(mha_tail1_compiled_, N, "MHA tail1"),
                          merged, buffer2,
                          buffer2, {dense});
+    ProfileStage("mha_tail1", scope);
 
     LayerNormLayer::Params ln{};
     ln.rows = tokens;
@@ -2979,14 +2989,17 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     // LN1's skip is the block input, which in_out_tensor still holds.
     layer_norm_->Record(scope.list(), ln, dense, mha_dense_b_, in_out_tensor,
                         ln1_gammas_, ln1_betas_, ln1);
+    ProfileStage("mha_ln1", scope);
 
     DispatchOp<DataType>(scope,
                          RequireCompiled(mha_tail2_compiled_, N, "MHA tail2"),
                          ln1, buffer2,
                          buffer2, {ffn2});
+    ProfileStage("mha_tail2", scope);
 
     layer_norm_->Record(scope.list(), ln, ffn2, ffn_dense2_b_, ln1,
                         ln2_gammas_, ln2_betas_, in_out_tensor);
+    ProfileStage("mha_ln2", scope);
   }
 }
 
@@ -3057,6 +3070,7 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
                          proj_in, buffer1,
                          buffer2, outs);
   }
+  ProfileStage("kda_proj", scope);
 
   {
     KdaRecurrenceLayer::Params params{};
@@ -3074,6 +3088,7 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
                             q, k, v, raw_decay, kda_dt_bias_, kda_a_log_, beta,
                             kda_direction_order_, mixed);
   }
+  ProfileStage("kda_recurrence", scope);
 
   // Output norm + gate + dense projection, LN1, FFN, LN2: two GEMM graphs
   // with a fused LayerNorm dispatch after each (see BuildKdaTails). `dense`
@@ -3122,6 +3137,7 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
     layer_norm_->Record(scope.list(), ln, ffn2, ffn_dense2_b_, ln1,
                         ln2_gammas_, ln2_betas_, in_out_tensor);
   }
+  ProfileStage("kda_tail", scope);
 }
 
 // ===========================================================================
