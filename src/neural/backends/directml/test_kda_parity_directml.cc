@@ -560,8 +560,11 @@ struct Outputs {
 };
 
 Outputs RunNetwork(const std::string& backend, const WeightsFile& weights,
-                   const InputPlanes& planes) {
-  OptionsDict options;
+                   const InputPlanes& planes,
+                   const OptionsDict* backend_options = nullptr) {
+  OptionsDict local_options;
+  const OptionsDict& options =
+      backend_options ? *backend_options : local_options;
   auto network = NetworkFactory::Get()->Create(backend, weights, options);
   auto computation = network->NewComputation();
   computation->AddInput(InputPlanes(planes));
@@ -578,10 +581,13 @@ Outputs RunNetwork(const std::string& backend, const WeightsFile& weights,
 }
 
 // Runs a whole batch and returns EVERY sample, not just the first.
-std::vector<Outputs> RunNetworkBatch(const std::string& backend,
-                                     const WeightsFile& weights,
-                                     const std::vector<InputPlanes>& planes) {
-  OptionsDict options;
+std::vector<Outputs> RunNetworkBatch(
+    const std::string& backend, const WeightsFile& weights,
+    const std::vector<InputPlanes>& planes,
+    const OptionsDict* backend_options = nullptr) {
+  OptionsDict local_options;
+  const OptionsDict& options =
+      backend_options ? *backend_options : local_options;
   auto network = NetworkFactory::Get()->Create(backend, weights, options);
   auto computation = network->NewComputation();
   for (const auto& p : planes) computation->AddInput(InputPlanes(p));
@@ -711,7 +717,8 @@ inline float ScaledOutputBound(float reference_scale) {
 // is used -- which is exactly how policy_finalize shipped ROW_STRIDE 4168
 // against a 4288-wide reader, scrambling the policy of every sample after the
 // first in every real search.
-void CompareBackendsBatch(const pblczero::Net& net, int batch) {
+void CompareBackendsBatch(const pblczero::Net& net, int batch,
+                          const OptionsDict* test_options = nullptr) {
   const std::vector<InputPlanes> planes = EncodeDistinctPositions(batch);
 
   ASSERT_TRUE(HasBackend("blas"))
@@ -733,7 +740,7 @@ void CompareBackendsBatch(const pblczero::Net& net, int batch) {
                  << DirectMlAvailability().reason;
   }
   const std::vector<Outputs> dml =
-      RunNetworkBatch(test_backend, net, planes);
+      RunNetworkBatch(test_backend, net, planes, test_options);
 
   for (int n = 0; n < batch; ++n) {
     EXPECT_NEAR(dml[n].q, reference[n].q, BoundedOutputBound())
@@ -774,7 +781,8 @@ void CompareBackendsBatch(const pblczero::Net& net, int batch) {
   }
 }
 
-void CompareBackends(const pblczero::Net& net) {
+void CompareBackends(const pblczero::Net& net,
+                     const OptionsDict* test_options = nullptr) {
   const InputPlanes planes = EncodeStartPos();
 
   ASSERT_TRUE(HasBackend("blas"))
@@ -800,7 +808,7 @@ void CompareBackends(const pblczero::Net& net) {
     GTEST_SKIP() << "no usable directml device: "
                  << DirectMlAvailability().reason;
   }
-  const Outputs dml = RunNetwork(test_backend, net, planes);
+  const Outputs dml = RunNetwork(test_backend, net, planes, test_options);
 
   // Bounds and their calibration live with the constants above.
   EXPECT_NEAR(dml.q, reference.q, BoundedOutputBound())
@@ -1874,6 +1882,18 @@ TEST(DirectMlKdaParity, MatchesBlasOnSeResNetConvPolicy) {
 TEST(DirectMlKdaParity, MatchesBlasOnMishSeResNetAttnPolicy) {
   CompareBackends(MakeMishSeResNetAttnPolicy());
   CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4);
+}
+
+TEST(DirectMlKdaParity, MatchesBlasWithPackedWeights) {
+  OptionsDict options;
+  options.Set<bool>("pack_weights", true);
+  options.Set<bool>("capture", true);
+  CompareBackends(MakeSeResNetConvPolicy(), &options);
+  CompareBackendsBatch(MakeSeResNetConvPolicy(), 4, &options);
+  CompareBackends(MakeMishSeResNetAttnPolicy(), &options);
+  CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4, &options);
+  CompareBackends(MakeSmolgenMhaNet(), &options);
+  CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &options);
 }
 
 // PE_DENSE input-embedding net (no encoders): the real trained nets use

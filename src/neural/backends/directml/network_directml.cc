@@ -152,6 +152,10 @@ DmlDeviceContext::~DmlDeviceContext() {
 void DmlDeviceContext::Init(const OptionsDict& options) {
   const int gpu_id = options.GetOrDefault<int>("gpu", 0);
   meta_commands_ = options.GetOrDefault<bool>("meta_commands", true);
+  const int pack_int = options.GetOrDefault<int>("pack_weights", -1);
+  pack_weights_ = pack_int >= 0
+                      ? (pack_int != 0)
+                      : options.GetOrDefault<bool>("pack_weights", false);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -1007,6 +1011,7 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
     ReportD3DErrors(ctx_.queue()->Signal(ctx_.fence(), fence_value),
                     "Signal (init ops)");
     ctx_.WaitForFence(ctx_.fence(), fence_value);
+    ctx_.ReleaseInitTemp();
   }
 
   // Pre-allocate the primary InputsOutputs and pre-record command lists across

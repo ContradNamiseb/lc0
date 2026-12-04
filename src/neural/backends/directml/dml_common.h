@@ -337,6 +337,7 @@ struct DmlBindingRef {
   enum class Kind { kWeight, kInput, kInput2, kScratch, kExtra } kind;
   DmlPtr weight;  // only meaningful for kWeight
   uint64_t bytes = 0;
+  bool owned_by_dml = false;
 };
 
 struct DmlCompiledOp {
@@ -346,6 +347,15 @@ struct DmlCompiledOp {
   // and with the actual buffers at Eval time.
   std::vector<uint64_t> output_bytes;
   uint64_t transient_bytes = 0;
+  uint64_t persistent_bytes = 0;
+};
+
+// One compiled operator's metadata for the batched IDMLOperatorInitializer:
+// the ordered bindings are also used to bind OWNED_BY_DML inputs at init.
+struct DmlRegisteredOp {
+  IDMLCompiledOperator* op = nullptr;
+  std::vector<DmlBindingRef> bindings;
+  uint64_t persistent_bytes = 0;
 };
 
 // The binding payload of one recorded DML dispatch -- everything
@@ -411,6 +421,9 @@ class DmlDeviceContext {
   // compiles every graph with DML_EXECUTION_FLAG_DISABLE_META_COMMANDS to
   // measure the difference.
   bool meta_commands() const { return meta_commands_; }
+  // When true, dense g.Weight tensors are compiled with
+  // DML_TENSOR_FLAG_OWNED_BY_DML and pre-packed into persistent_arena_.
+  bool pack_weights() const { return pack_weights_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -460,6 +473,16 @@ class DmlDeviceContext {
   // dispatch. Idempotent; records on `list`, and the caller executes/waits.
   void InitializeCompiledOperators(ID3D12GraphicsCommandList* list);
 
+  // Registers a freshly compiled op (and its ordered bindings) for the
+  // batched initializer; also creates/caches its execution binding table.
+  void RegisterCompiledOp(IDMLCompiledOperator* op,
+                          const std::vector<DmlBindingRef>& bindings,
+                          uint64_t persistent_bytes);
+
+  // Drops the one-time initializer's temporary resources after the caller's
+  // init fence wait. Keeps operators_initialized_ true.
+  void ReleaseInitTemp();
+
   // Non-null only when LC0_DML_PROFILE was set at Init.
   ID3D12QueryHeap* profile_heap() const { return profile_heap_.Get(); }
   UINT64 profile_frequency() const { return profile_frequency_; }
@@ -498,6 +521,7 @@ class DmlDeviceContext {
   uint32_t capture_count_ = 0;  // (io,rung) captures created (stage 8)
   ComPtr<ID3D12DeviceRemovedExtendedData2> dred_;  // when LC0_DML_DRED is set
   bool meta_commands_ = true;
+  bool pack_weights_ = false;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;
@@ -519,6 +543,10 @@ class DmlDeviceContext {
   ComPtr<ID3D12Resource> init_temp_resource_;
   ComPtr<IDMLOperatorInitializer> init_initializer_;
   ComPtr<IDMLBindingTable> init_table_;
+  std::vector<DmlRegisteredOp> registered_ops_;
+  DmlArena persistent_arena_;
+  std::unordered_map<IDMLCompiledOperator*, std::pair<DmlPtr, uint64_t>>
+      persistent_bindings_;
   ComPtr<ID3D12QueryHeap> profile_heap_;
   UINT64 profile_frequency_ = 0;
   friend class DmlUploadScope;
