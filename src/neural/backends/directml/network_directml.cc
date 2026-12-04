@@ -156,6 +156,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   pack_weights_ = pack_int >= 0
                       ? (pack_int != 0)
                       : options.GetOrDefault<bool>("pack_weights", false);
+  const int fused_mha_int = options.GetOrDefault<int>("fused_mha", -1);
+  fused_mha_ = fused_mha_int >= 0
+                   ? (fused_mha_int != 0)
+                   : options.GetOrDefault<bool>("fused_mha", false);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -321,6 +325,32 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                              IID_PPV_ARGS(&dml_device_));
   }
   ReportDmlErrors(dml_hr, "DMLCreateDevice");
+  if (fused_mha_) {
+#if DML_TARGET_VERSION >= 0x6300
+    DML_FEATURE_QUERY_FEATURE_LEVELS query = {};
+    const DML_FEATURE_LEVEL requested = DML_FEATURE_LEVEL_6_3;
+    query.RequestedFeatureLevelCount = 1;
+    query.RequestedFeatureLevels = &requested;
+    DML_FEATURE_DATA_FEATURE_LEVELS support = {};
+    const HRESULT hr = dml_device_->CheckFeatureSupport(
+        DML_FEATURE_FEATURE_LEVELS, sizeof(query), &query, sizeof(support),
+        &support);
+    if (FAILED(hr) ||
+        support.MaxSupportedFeatureLevel < DML_FEATURE_LEVEL_6_3) {
+      throw Exception(
+          "directml backend: fused_mha=true requires "
+          "DML_FEATURE_LEVEL_6_3 (DirectML 1.15.6); CheckFeatureSupport "
+          "returned hr=" +
+          std::to_string(static_cast<long>(hr)) + " max_level=" +
+          std::to_string(
+              static_cast<unsigned>(support.MaxSupportedFeatureLevel)));
+    }
+#else
+    throw Exception(
+        "directml backend: fused_mha=true requires a build with "
+        "DML_TARGET_VERSION >= 0x6300");
+#endif
+  }
   ReportDmlErrors(
       dml_device_->CreateCommandRecorder(IID_PPV_ARGS(&recorder_)),
       "CreateCommandRecorder");

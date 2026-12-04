@@ -501,6 +501,7 @@ class EncoderBlock {
   void BuildKdaTails(int N, DmlExecScope& scope);
   void BuildMhaProj(int N, DmlExecScope& scope);
   void BuildSmolgen(int N, DmlExecScope& scope);
+  void BuildMhaAttn(int N, DmlExecScope& scope);
   void BuildMhaTails(int N, DmlExecScope& scope);
 
   void EvalKda(int N, DmlPtr in_out_tensor, DmlPtr scratch, DmlPtr buffer1,

@@ -2477,6 +2477,55 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
   }
 }
 
+#if DML_TARGET_VERSION >= 0x6300
+namespace {
+
+// MULTIHEAD_ATTENTION1 takes one stacked [batch, seq, heads, 3, head_dim]
+// tensor and writes [batch, seq, heads*head_dim]; the output desc and the
+// input descs must outlive CreateOperatorNode because the operator desc only
+// stores pointers into them.
+dml::Expression MultiHeadAttention1Expr(
+    dml::Expression stacked_qkv, dml::Optional<dml::Expression> rel_pos_bias,
+    uint32_t batch, uint32_t seq_len, uint32_t heads, uint32_t head_dim,
+    float scale) {
+  dml::TensorDesc qkv_desc = stacked_qkv.Impl()->GetOutputDesc();
+  dml::TensorDesc rel_bias_desc;
+  const bool has_rel_bias = static_cast<bool>(rel_pos_bias);
+  if (has_rel_bias) {
+    rel_bias_desc = rel_pos_bias->Impl()->GetOutputDesc();
+  }
+  dml::TensorDesc out_desc(DML_TENSOR_DATA_TYPE_FLOAT32,
+                           {batch, seq_len, heads * head_dim});
+
+  DML_MULTIHEAD_ATTENTION1_OPERATOR_DESC desc = {};
+  desc.StackedQueryKeyValueTensor = qkv_desc.AsPtr<DML_TENSOR_DESC>();
+  desc.RelativePositionBiasTensor =
+      has_rel_bias ? rel_bias_desc.AsPtr<DML_TENSOR_DESC>() : nullptr;
+  desc.OutputTensor = out_desc.AsPtr<DML_TENSOR_DESC>();
+  desc.Scale = scale;
+  desc.MaskFilterValue = 0.0f;
+  desc.QueryHeadCount = heads;
+  desc.KeyValueHeadCount = heads;
+  desc.MaskType = DML_MULTIHEAD_ATTENTION_MASK_TYPE_NONE;
+
+  // Input order matches DML_MULTIHEAD_ATTENTION1_OPERATOR_DESC:
+  // Query, Key, Value, StackedQueryKey, StackedKeyValue,
+  // StackedQueryKeyValue, Bias, Mask, RelativePositionBias, PastKey,
+  // PastValue, PastSequenceLengths.
+  dml::detail::NodeOutput* const inputs[12] = {
+      nullptr, nullptr, nullptr,
+      nullptr, nullptr, stacked_qkv.Impl(),
+      nullptr, nullptr, has_rel_bias ? rel_pos_bias->Impl() : nullptr,
+      nullptr, nullptr, nullptr};
+  auto* builder = stacked_qkv.Impl()->GetGraphBuilder();
+  auto node = builder->CreateOperatorNode(DML_OPERATOR_MULTIHEAD_ATTENTION1,
+                                          &desc, inputs);
+  return builder->CreateNodeOutput(node, 0, std::move(out_desc));
+}
+
+}  // namespace
+#endif  // DML_TARGET_VERSION >= 0x6300
+
 // ===========================================================================
 // EncoderBlock (MHA + KDA)
 // ===========================================================================
@@ -2512,17 +2561,63 @@ EncoderBlock<DataType>::EncoderBlock(
   if (!is_kda_ && !mha.q_w.empty()) {
     std::vector<float> qkv_w;
     qkv_w.reserve(mha.q_w.size() + mha.k_w.size() + mha.v_w.size());
-    qkv_w.insert(qkv_w.end(), mha.q_w.begin(), mha.q_w.end());
-    qkv_w.insert(qkv_w.end(), mha.k_w.begin(), mha.k_w.end());
-    qkv_w.insert(qkv_w.end(), mha.v_w.begin(), mha.v_w.end());
+    if (ctx.fused_mha()) {
+      // Zero-copy stack for MULTIHEAD_ATTENTION1: the GEMM output columns
+      // must already be [H, 3, D] so the dense [N*64, 3*d_model] buffer is
+      // bit-identical to [N, 64, H, 3, D]. Row order per head: Q, K, V.
+      if (encoder_heads_ <= 0 || mha_q_size_ <= 0 ||
+          mha_q_size_ % encoder_heads_ != 0) {
+        throw Exception(
+            "directml backend: fused_mha=true needs valid MHA head geometry.");
+      }
+      if (mha.k_w.size() != mha.q_w.size() ||
+          mha.v_w.size() != mha.q_w.size()) {
+        throw Exception(
+            "directml backend: fused_mha=true needs equal Q/K/V weight sizes.");
+      }
+      const int heads = encoder_heads_;
+      const int head_dim = mha_q_size_ / heads;
+      const size_t row = static_cast<size_t>(size);
+      for (int h = 0; h < heads; ++h) {
+        const size_t begin = static_cast<size_t>(h) * head_dim * row;
+        const size_t end = static_cast<size_t>(h + 1) * head_dim * row;
+        qkv_w.insert(qkv_w.end(), mha.q_w.data() + begin, mha.q_w.data() + end);
+        qkv_w.insert(qkv_w.end(), mha.k_w.data() + begin, mha.k_w.data() + end);
+        qkv_w.insert(qkv_w.end(), mha.v_w.data() + begin, mha.v_w.data() + end);
+      }
+    } else {
+      qkv_w.insert(qkv_w.end(), mha.q_w.begin(), mha.q_w.end());
+      qkv_w.insert(qkv_w.end(), mha.k_w.begin(), mha.k_w.end());
+      qkv_w.insert(qkv_w.end(), mha.v_w.begin(), mha.v_w.end());
+    }
     mha_qkv_w_ = uploader.Add(qkv_w);
 
     if (!mha.q_b.empty()) {
       std::vector<float> qkv_b;
       qkv_b.reserve(mha.q_b.size() + mha.k_b.size() + mha.v_b.size());
-      qkv_b.insert(qkv_b.end(), mha.q_b.begin(), mha.q_b.end());
-      qkv_b.insert(qkv_b.end(), mha.k_b.begin(), mha.k_b.end());
-      qkv_b.insert(qkv_b.end(), mha.v_b.begin(), mha.v_b.end());
+      if (ctx.fused_mha()) {
+        if (mha.k_b.size() != mha.q_b.size() ||
+            mha.v_b.size() != mha.q_b.size()) {
+          throw Exception(
+              "directml backend: fused_mha=true needs equal Q/K/V bias sizes.");
+        }
+        const int heads = encoder_heads_;
+        const int head_dim = mha_q_size_ / heads;
+        for (int h = 0; h < heads; ++h) {
+          const size_t begin = static_cast<size_t>(h) * head_dim;
+          const size_t end = static_cast<size_t>(h + 1) * head_dim;
+          qkv_b.insert(qkv_b.end(), mha.q_b.data() + begin,
+                       mha.q_b.data() + end);
+          qkv_b.insert(qkv_b.end(), mha.k_b.data() + begin,
+                       mha.k_b.data() + end);
+          qkv_b.insert(qkv_b.end(), mha.v_b.data() + begin,
+                       mha.v_b.data() + end);
+        }
+      } else {
+        qkv_b.insert(qkv_b.end(), mha.q_b.begin(), mha.q_b.end());
+        qkv_b.insert(qkv_b.end(), mha.k_b.begin(), mha.k_b.end());
+        qkv_b.insert(qkv_b.end(), mha.v_b.begin(), mha.v_b.end());
+      }
       mha_qkv_b_ = uploader.Add(qkv_b);
     }
   }
@@ -2704,8 +2799,12 @@ EncoderBlock<DataType>::EncoderBlock(
     // macro, so both sides of every dispatch must agree, and mha_qkv_compiled_
     // /mha_attn_compiled_ now feed/consume genuine float32 buffers -- mirrors
     // kda_recurrence_'s existing unconditional /*fp16=*/false a few lines up.
-    // A no-op for fp32 networks (fp16 is already false there).
-    mha_transpose_ = std::make_unique<MhaTransposeLayer>(ctx.device(), false);
+    // A no-op for fp32 networks (fp16 is already false there). The fused
+    // MULTIHEAD_ATTENTION1 path consumes the stacked QKV buffer directly, so
+    // it needs no transpose passes at all.
+    if (!ctx.fused_mha()) {
+      mha_transpose_ = std::make_unique<MhaTransposeLayer>(ctx.device(), false);
+    }
   }
   // Both block kinds have the same two LayerNorms in their tail.
   layer_norm_ = std::make_unique<LayerNormLayer>(ctx.device(), fp16);
@@ -2734,68 +2833,11 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     return;
   }
 
-  // MHA block.
-  const uint32_t H = encoder_heads_;
-  const uint32_t d_model = mha_q_size_;
-  const uint32_t D = d_model / H;
-  const uint32_t tokens = N * 64;
-  const uint32_t B = (uint32_t)N * H;
-  const size_t elem = sizeof(DataType);
   BuildMhaProj(N, scope);
   if (has_smolgen_) {
     BuildSmolgen(N, scope);
   }
-  if (!mha_attn_compiled_.count(N)) {
-    GraphFactory<DataType> g(scope.ctx());
-    // qt/kt/vt are genuinely float32 in memory now (see mha_qkv_compiled_'s
-    // to_rec cast above and mha_transpose_'s always-fp32 shader) -- read
-    // them as such. In a fp32 network InputF32/Input2F32/ScratchF32 are
-    // identical to Input/Input2/Scratch (DataType is already float), so this
-    // is not conditional on fp16_.
-    auto qt_in = g.InputF32({B, 1, 64, D});
-    auto kt_in = g.Input2F32({B, 1, 64, D});
-    auto vt_in = g.ScratchF32({B, 1, 64, D});
-    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    dml::Expression logits = [&] {
-      if (has_smolgen_) {
-        auto bias_in = g.Extra({(uint32_t)B, 1, 64, 64});
-        dml::Expression be =
-            fp16_ ? dml::Cast(bias_in, DML_TENSOR_DATA_TYPE_FLOAT32) : bias_in;
-        return dml::Gemm(qt_in, kt_in, be, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale, 1.0f);
-      } else {
-        return dml::Gemm(qt_in, kt_in, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale);
-      }
-    }();
-    const uint32_t softmax_axes[] = {3};
-    const dml::Span<const uint32_t> softmax_axis(softmax_axes, 1);
-    // Native DML softmax over axis 3 (ACTIVATION_SOFTMAX1), replacing an
-    // eight-operator hand decomposition: reduce-max, broadcast, subtract,
-    // exp, reduce-sum, broadcast, reciprocal, multiply. Every intermediate
-    // was a full [B, 1, 64, 64] tensor round-tripped through GPU memory;
-    // the native operator does the row reduction in a single pass.
-    //
-    // WHY THE HAND VERSION EXISTED, kept because the hazard outlives it:
-    // broadcasting the per-row reduction back over the row needs strides
-    // {64, 64, 1, 0} for a [B,1,64,1] result viewed as [B,1,64,64]. It was
-    // once {0, 0, 0, 1} -- stride 1 on the axis just reduced away -- so every
-    // row subtracted the same 64 values. That bug passed EVERY synthetic MHA
-    // parity net and broke EVERY real net: synthetic weights near 0.05 leave
-    // the logits small enough that softmax is nearly uniform, and a wrong
-    // max/sum stays under the 2e-4 bar. Anything replacing this block must
-    // therefore be validated on TRAINED nets, not the parity suite alone.
-    dml::Expression attn = dml::ActivationSoftmax(logits, softmax_axis);
-    // context stays float32 (attn/vt_in both are) all the way through the
-    // merge-transpose; the one downcast to native DataType happens at
-    // BuildMhaTails' mha_tail1_compiled_ entry, mirroring BuildKdaTails'
-    // existing mixed_in pattern.
-    dml::Expression context =
-        dml::Gemm(attn, vt_in, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_NONE);
-    mha_attn_compiled_.emplace(
-        N, g.Compile({context}, {(uint64_t)B * 64 * D * sizeof(float)}));
-  }
+  BuildMhaAttn(N, scope);
   BuildMhaTails(N, scope);
 }
 
@@ -2996,6 +3038,99 @@ void EncoderBlock<DataType>::BuildMhaProj(int N, DmlExecScope& scope) {
 }
 
 template <typename DataType>
+void EncoderBlock<DataType>::BuildMhaAttn(int N, DmlExecScope& scope) {
+  if (mha_attn_compiled_.count(N)) return;
+  const uint32_t H = encoder_heads_;
+  const uint32_t d_model = mha_q_size_;
+  if (H == 0 || d_model == 0 || d_model % H != 0) {
+    throw Exception(
+        "directml backend: malformed MHA head geometry in this net.");
+  }
+  const uint32_t D = d_model / H;
+  const uint32_t tokens = N * 64;
+  const uint32_t B = (uint32_t)N * H;
+
+  GraphFactory<DataType> g(scope.ctx());
+  if (ctx_.fused_mha()) {
+#if DML_TARGET_VERSION >= 0x6300
+    if (has_smolgen_ && smolgen_global_size_ != 64 * 64) {
+      throw Exception(
+          "directml backend: fused_mha=true requires a 64x64 Smolgen bias "
+          "table.");
+    }
+    // The QKV projection's weight was packed [H,3,D] in the constructor, so
+    // the dense [N*64, 3*d_model] buffer already has this shape in memory.
+    auto qkv_in = g.InputF32({(uint32_t)N, 64u, H, 3u, D});
+    dml::Optional<dml::Expression> rel_bias;
+    if (has_smolgen_) {
+      auto bias_in = g.Extra({(uint32_t)N, H, 64u, 64u});
+      rel_bias =
+          fp16_ ? dml::Cast(bias_in, DML_TENSOR_DATA_TYPE_FLOAT32) : bias_in;
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    dml::Expression out = MultiHeadAttention1Expr(qkv_in, rel_bias, (uint32_t)N,
+                                                  64u, H, D, scale);
+    mha_attn_compiled_.emplace(
+        N, g.Compile({out}, {(uint64_t)tokens * d_model * sizeof(float)}));
+    return;
+#else
+    throw Exception(
+        "directml backend: fused_mha=true requires DML_TARGET_VERSION >= "
+        "0x6300");
+#endif
+  }
+
+  // Unfused path: qt/kt/vt are genuinely float32 in memory now (see
+  // mha_qkv_compiled_'s to_rec cast and mha_transpose_'s always-fp32
+  // shader) -- read them as such. In a fp32 network
+  // InputF32/Input2F32/ScratchF32 are identical to Input/Input2/Scratch
+  // (DataType is already float), so this is not conditional on fp16_.
+  auto qt_in = g.InputF32({B, 1, 64, D});
+  auto kt_in = g.Input2F32({B, 1, 64, D});
+  auto vt_in = g.ScratchF32({B, 1, 64, D});
+  const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
+  dml::Expression logits = [&] {
+    if (has_smolgen_) {
+      auto bias_in = g.Extra({(uint32_t)B, 1, 64, 64});
+      dml::Expression be =
+          fp16_ ? dml::Cast(bias_in, DML_TENSOR_DATA_TYPE_FLOAT32) : bias_in;
+      return dml::Gemm(qt_in, kt_in, be, DML_MATRIX_TRANSFORM_NONE,
+                       DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale, 1.0f);
+    } else {
+      return dml::Gemm(qt_in, kt_in, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                       DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale);
+    }
+  }();
+  const uint32_t softmax_axes[] = {3};
+  const dml::Span<const uint32_t> softmax_axis(softmax_axes, 1);
+  // Native DML softmax over axis 3 (ACTIVATION_SOFTMAX1), replacing an
+  // eight-operator hand decomposition: reduce-max, broadcast, subtract,
+  // exp, reduce-sum, broadcast, reciprocal, multiply. Every intermediate
+  // was a full [B, 1, 64, 64] tensor round-tripped through GPU memory;
+  // the native operator does the row reduction in a single pass.
+  //
+  // WHY THE HAND VERSION EXISTED, kept because the hazard outlives it:
+  // broadcasting the per-row reduction back over the row needs strides
+  // {64, 64, 1, 0} for a [B,1,64,1] result viewed as [B,1,64,64]. It was
+  // once {0, 0, 0, 1} -- stride 1 on the axis just reduced away -- so every
+  // row subtracted the same 64 values. That bug passed EVERY synthetic MHA
+  // parity net and broke EVERY real net: synthetic weights near 0.05 leave
+  // the logits small enough that softmax is nearly uniform, and a wrong
+  // max/sum stays under the 2e-4 bar. Anything replacing this block must
+  // therefore be validated on TRAINED nets, not the parity suite alone.
+  dml::Expression attn = dml::ActivationSoftmax(logits, softmax_axis);
+  // context stays float32 (attn/vt_in both are) all the way through the
+  // merge-transpose; the one downcast to native DataType happens at
+  // BuildMhaTails' mha_tail1_compiled_ entry, mirroring BuildKdaTails'
+  // existing mixed_in pattern.
+  dml::Expression context =
+      dml::Gemm(attn, vt_in, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_NONE);
+  mha_attn_compiled_.emplace(
+      N, g.Compile({context}, {(uint64_t)B * 64 * D * sizeof(float)}));
+}
+
+template <typename DataType>
 void EncoderBlock<DataType>::BuildSmolgen(int N, DmlExecScope& scope) {
   if (!has_smolgen_ || mha_smolgen_compiled_.count(N)) return;
   if (encoder_heads_ <= 0 || smol_dense_2_size_ <= 0 ||
@@ -3145,14 +3280,12 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
   const size_t elem = sizeof(DataType);
   const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-  // Always-FP32 MHA core: qkv/qt/kt/vt/ctxb/merged are all float32 in the arena.
-  // Pack dynamically by tokens so intermediates stay resident in L3 cache (Note 2542).
+  // Always-FP32 MHA core: qkv/qt/kt/vt/ctxb/merged are all float32 in the
+  // arena. Pack dynamically by tokens so intermediates stay resident in L3
+  // cache (Note 2542).
   const uint64_t S = AlignUp(tokens * d_model * sizeof(float));
-  DmlPtr qt = buffer1;
-  DmlPtr kt = buffer1 + S;
-  DmlPtr vt = buffer1 + 2 * S;
-  DmlPtr ctxb = buffer1 + 3 * S;
-  DmlPtr merged = buffer1 + 4 * S;
+  DmlPtr merged;
+  DmlPtr bias;
 
   // 1. Fused QKV projection, dense [T, 3*H*D] into scratch.
   {
@@ -3162,47 +3295,65 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
   }
   ProfileStage("mha_qkv", scope);
 
-  // 2. 3-in-1 Head-split transpose (HLSL): [T, 3*H*D] -> [B, 64, D] each into qt, kt, vt.
-  {
-    MhaTransposeLayer::Params params{};
-    params.batch_size = N;
-    params.heads = H;
-    params.head_dim = D;
-    mha_transpose_->RecordSplit(scope.list(), params, scratch, qt, kt, vt);
-  }
-  ProfileStage("mha_split", scope);
-
-  // 3. Attention over dense [B,1,64,D]: scores, softmax, context.
-  {
-    auto it = mha_attn_compiled_.find(N);
-    if (it == mha_attn_compiled_.end()) {
-      throw Exception(
-          "directml backend: MHA attention graph was not compiled; "
-          "EnsureCompiled must run before Eval.");
-    }
-    DmlPtr bias;
+  if (ctx_.fused_mha()) {
     if (has_smolgen_) {
-      // One graph produces the whole bias; only it survives to the attention
-      // dispatch, so it is the only smolgen arena allocation.
       bias = scope.SmolgenBase();
       DispatchOp<DataType>(
           scope, RequireCompiled(mha_smolgen_compiled_, N, "MHA smolgen"),
           in_out_tensor, DmlPtr(), DmlPtr(), {bias});
       ProfileStage("mha_smolgen", scope);
     }
-    DispatchOp<DataType>(scope, it->second, qt, kt, vt, {ctxb}, bias);
-  }
-  ProfileStage("mha_attn", scope);
+    // The stacked [N,64,H,3,D] scratch is consumed directly; the fused
+    // operator writes the token-major [N,64,H*D] result the tail reads.
+    merged = buffer1;
+    DispatchOp<DataType>(
+        scope, RequireCompiled(mha_attn_compiled_, N, "MHA attention"), scratch,
+        DmlPtr(), DmlPtr(), {merged}, bias);
+    ProfileStage("mha_attn", scope);
+  } else {
+    DmlPtr qt = buffer1;
+    DmlPtr kt = buffer1 + S;
+    DmlPtr vt = buffer1 + 2 * S;
+    DmlPtr ctxb = buffer1 + 3 * S;
+    merged = buffer1 + 4 * S;
 
-  // 4. Merge back to token-major [T, H*D].
-  {
-    MhaTransposeLayer::Params params{};
-    params.batch_size = N;
-    params.heads = H;
-    params.head_dim = D;
-    mha_transpose_->RecordMerge(scope.list(), params, ctxb, merged);
+    // 2. 3-in-1 Head-split transpose (HLSL): [T, 3*H*D] -> [B, 64, D].
+    {
+      MhaTransposeLayer::Params params{};
+      params.batch_size = N;
+      params.heads = H;
+      params.head_dim = D;
+      mha_transpose_->RecordSplit(scope.list(), params, scratch, qt, kt, vt);
+    }
+    ProfileStage("mha_split", scope);
+
+    // 3. Attention over dense [B,1,64,D]: scores, softmax, context.
+    {
+      if (has_smolgen_) {
+        // One graph produces the whole bias; only it survives to the
+        // attention dispatch, so it is the only smolgen arena allocation.
+        bias = scope.SmolgenBase();
+        DispatchOp<DataType>(
+            scope, RequireCompiled(mha_smolgen_compiled_, N, "MHA smolgen"),
+            in_out_tensor, DmlPtr(), DmlPtr(), {bias});
+        ProfileStage("mha_smolgen", scope);
+      }
+      DispatchOp<DataType>(
+          scope, RequireCompiled(mha_attn_compiled_, N, "MHA attention"), qt,
+          kt, vt, {ctxb}, bias);
+    }
+    ProfileStage("mha_attn", scope);
+
+    // 4. Merge back to token-major [T, H*D].
+    {
+      MhaTransposeLayer::Params params{};
+      params.batch_size = N;
+      params.heads = H;
+      params.head_dim = D;
+      mha_transpose_->RecordMerge(scope.list(), params, ctxb, merged);
+    }
+    ProfileStage("mha_merge", scope);
   }
-  ProfileStage("mha_merge", scope);
 
   // 5. Dense projection, LN1, FFN, LN2: two GEMM graphs with a fused
   // LayerNorm dispatch after each. `dense` is dead once LN1 has consumed it,

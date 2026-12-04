@@ -424,6 +424,9 @@ class DmlDeviceContext {
   // When true, dense g.Weight tensors are compiled with
   // DML_TENSOR_FLAG_OWNED_BY_DML and pre-packed into persistent_arena_.
   bool pack_weights() const { return pack_weights_; }
+  // When true, MHA uses DML_OPERATOR_MULTIHEAD_ATTENTION1 and skips the
+  // head-split/merge shader passes (opt-in; requires DML_FEATURE_LEVEL_6_3).
+  bool fused_mha() const { return fused_mha_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -524,6 +527,7 @@ class DmlDeviceContext {
   ComPtr<ID3D12DeviceRemovedExtendedData2> dred_;  // when LC0_DML_DRED is set
   bool meta_commands_ = true;
   bool pack_weights_ = false;
+  bool fused_mha_ = false;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;

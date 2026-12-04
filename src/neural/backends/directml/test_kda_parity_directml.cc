@@ -1896,6 +1896,22 @@ TEST(DirectMlKdaParity, MatchesBlasWithPackedWeights) {
   CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &options);
 }
 
+TEST(DirectMlKdaParity, MatchesBlasWithFusedMha) {
+  OptionsDict options;
+  options.Set<bool>("fused_mha", true);
+  options.Set<bool>("capture", true);
+  CompareBackends(MakeMhaMlhNet(), &options);
+  CompareBackendsBatch(MakeMhaMlhNet(), 4, &options);
+  CompareBackends(MakeSmolgenMhaNet(), &options);
+  CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &options);
+
+  OptionsDict packed;
+  packed.Set<bool>("fused_mha", true);
+  packed.Set<bool>("pack_weights", true);
+  packed.Set<bool>("capture", true);
+  CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &packed);
+}
+
 // PE_DENSE input-embedding net (no encoders): the real trained nets use
 // INPUT_EMBEDDING_PE_DENSE, a body branch the earlier synthetic nets never
 // exercised.
