@@ -356,7 +356,8 @@ class ConvLayer : public BaseLayer<DataType> {
   ConvLayer(BaseLayer<DataType>* ip, int C, int H, int W, int kernel_size,
             bool bias, ActivationFunction activation,
             const std::vector<float>& weights, const std::vector<float>& biases,
-            DmlWeightUploader& uploader);
+            DmlWeightUploader& uploader, bool input_nhwc = false,
+            bool output_nhwc = false);
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
@@ -369,6 +370,10 @@ class ConvLayer : public BaseLayer<DataType> {
   const int kernel_size_;
   const bool use_bias_;
   const ActivationFunction act_;
+  // NHWC (InterleavedChannel) layout for the input and/or output of this
+  // conv; only the conv tower uses it, behind ctx.conv_nhwc().
+  const bool input_nhwc_;
+  const bool output_nhwc_;
   DmlPtr weights_;
   DmlPtr biases_;
   std::unordered_map<int, DmlCompiledOp> compiled_;

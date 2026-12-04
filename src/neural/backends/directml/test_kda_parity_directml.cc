@@ -1933,6 +1933,25 @@ TEST(DirectMlKdaParity, MatchesBlasWithFusedActivations) {
   CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4, &options);
 }
 
+TEST(DirectMlKdaParity, MatchesBlasWithNhwcConv) {
+  OptionsDict options;
+  options.Set<bool>("conv_nhwc", true);
+  options.Set<bool>("capture", true);
+  CompareBackends(MakeSeResNetConvPolicy(), &options);
+  CompareBackendsBatch(MakeSeResNetConvPolicy(), 4, &options);
+  CompareBackends(MakeMishSeResNetAttnPolicy(), &options);
+  CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4, &options);
+
+  OptionsDict packed;
+  packed.Set<bool>("conv_nhwc", true);
+  packed.Set<bool>("pack_weights", true);
+  packed.Set<bool>("capture", true);
+  CompareBackends(MakeSeResNetConvPolicy(), &packed);
+  CompareBackendsBatch(MakeSeResNetConvPolicy(), 4, &packed);
+  CompareBackends(MakeMishSeResNetAttnPolicy(), &packed);
+  CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4, &packed);
+}
+
 // PE_DENSE input-embedding net (no encoders): the real trained nets use
 // INPUT_EMBEDDING_PE_DENSE, a body branch the earlier synthetic nets never
 // exercised.

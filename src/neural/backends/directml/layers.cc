@@ -2025,6 +2025,11 @@ void PolicyMapLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
 // ConvLayer / ResidualBlock (NCHW SE-ResNet body)
 // ===========================================================================
 
+// NHWC strides for a logical [N, C, H, W] tensor. Same byte count as NCHW.
+inline std::vector<uint32_t> NhwcStrides(uint32_t c, uint32_t h, uint32_t w) {
+  return {h * w * c, 1u, w * c, c};
+}
+
 template <typename DataType>
 static dml::Expression ConvExpr(dml::Expression x, dml::Expression w,
                                 dml::Optional<dml::Expression> b, int pad,
@@ -2048,11 +2053,14 @@ ConvLayer<DataType>::ConvLayer(BaseLayer<DataType>* ip, int C, int H, int W,
                                ActivationFunction activation,
                                const std::vector<float>& weights,
                                const std::vector<float>& biases,
-                               DmlWeightUploader& uploader)
+                               DmlWeightUploader& uploader, bool input_nhwc,
+                               bool output_nhwc)
     : BaseLayer<DataType>(C, H, W, ip),
       kernel_size_(kernel_size),
       use_bias_(bias),
-      act_(activation) {
+      act_(activation),
+      input_nhwc_(input_nhwc),
+      output_nhwc_(output_nhwc) {
   weights_ = uploader.Add(weights);
   if (use_bias_) biases_ = uploader.Add(biases);
 }
@@ -2068,6 +2076,9 @@ void ConvLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (!this->input_ && std::is_same<DataType, DmlHalf>::value) {
     x = g.InputF32({static_cast<uint32_t>(N), input_c, 8, 8});
     x = dml::Cast(x, DML_TENSOR_DATA_TYPE_FLOAT16);
+  } else if (input_nhwc_) {
+    x = g.Input({static_cast<uint32_t>(N), input_c, 8, 8},
+                NhwcStrides(input_c, 8, 8));
   } else {
     x = g.Input({static_cast<uint32_t>(N), input_c, 8, 8});
   }
@@ -2082,6 +2093,9 @@ void ConvLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       fuse_act ? TryFusedActivation(act_, true)
                : (act_ == ACTIVATION_RELU ? dml::FusedActivation::Relu()
                                           : dml::FusedActivation::None());
+  if (output_nhwc_) {
+    g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
+  }
   dml::Expression y =
       ConvExpr<DataType>(x, w, b, kernel_size_ == 3 ? 1 : 0, fused);
   if (fuse_act) {
@@ -2127,10 +2141,16 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const uint32_t C = static_cast<uint32_t>(this->C);
   const size_t elem = sizeof(DataType);
   const bool fuse_act = scope.ctx().fuse_act();
+  const bool nhwc = scope.ctx().conv_nhwc();
   GraphFactory<DataType> g(scope.ctx());
-  auto x = g.Input({static_cast<uint32_t>(N), C, 8, 8});
+  auto x =
+      nhwc ? g.Input({static_cast<uint32_t>(N), C, 8, 8}, NhwcStrides(C, 8, 8))
+           : g.Input({static_cast<uint32_t>(N), C, 8, 8});
   auto w1 = g.Weight(conv1_w_, {C, C, 3, 3});
   auto b1 = g.Weight(conv1_b_, {1, C, 1, 1});
+  if (nhwc) {
+    g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
+  }
   const dml::FusedActivation fused =
       fuse_act ? TryFusedActivation(act_, true)
                : (act_ == ACTIVATION_RELU ? dml::FusedActivation::Relu()
@@ -2147,6 +2167,12 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   dml::Expression h2 =
       ConvExpr<DataType>(h1, w2, b2, 1, dml::FusedActivation::None());
   if (has_se_) {
+    // SE's reduce/slices/fc are dense small tensors; drop back to Default
+    // for them, then restore NHWC for the broadcast multiply and the
+    // residual add.
+    if (nhwc) {
+      g.graph().SetTensorPolicy(dml::TensorPolicy::Default());
+    }
     const uint32_t axes[2] = {2, 3};
     auto pool = dml::Reduce(h2, DML_REDUCE_FUNCTION_AVERAGE,
                             dml::Span<const uint32_t>(axes, 2));
@@ -2188,6 +2214,9 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
         shift_raw, {static_cast<uint32_t>(N), C, 8, 8},
         {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
          broadcast_strides[3]});
+    if (nhwc) {
+      g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
+    }
     h2 = h2 * scale + shift;
   }
   dml::Expression out;
@@ -3705,6 +3734,11 @@ void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     dml::Expression x;
     if (attention_body_) {
       x = g.Input({1, 1, tokens, (uint32_t)input_c});
+    } else if (scope.ctx().conv_nhwc()) {
+      // The upstream NHWC [N, C, 8, 8] buffer already has strides
+      // {64*C, 1, 8*C, C}, which is dense [1, 1, N*64, C] in memory; no
+      // NCHW->NHWC Identity transpose is needed at all.
+      x = g.Input({1u, 1u, tokens, (uint32_t)input_c});
     } else {
       // Conv-tower policy head (T79): input is NCHW [N, C, 8, 8]. View it as
       // [N, C, 64, 1], reinterpret to NHWC [N, 64, C, 1] with strides, then
@@ -3890,9 +3924,12 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     flat = GraphFactory<DataType>::ReinterpretView(
         emb, {1, 1, (uint32_t)N, (uint32_t)(64 * embedding_size_)});
   } else {
-    // Conv tower: 1x1 conv on NCHW, then flatten [N, Cval, 8, 8] into
-    // [N, 64*Cval] for ip1_val (no NHWC transpose; same as BLAS/SYCL).
-    auto x = g.Input({(uint32_t)N, input_c, 8, 8});
+    // Conv tower: 1x1 conv on the tower layout, then flatten
+    // [N, Cval, 8, 8] into [N, 64*Cval] for ip1_val. Keep the graph's
+    // Default policy so this op writes dense NCHW for the flatten.
+    auto x = scope.ctx().conv_nhwc() ? g.Input({(uint32_t)N, input_c, 8, 8},
+                                               NhwcStrides(input_c, 8, 8))
+                                     : g.Input({(uint32_t)N, input_c, 8, 8});
     auto w0 = g.Weight(conv_w_, {(uint32_t)embedding_size_, input_c, 1, 1});
     auto b0 = g.Weight(conv_b_, {1, (uint32_t)embedding_size_, 1, 1});
     // Unfused for the same ReinterpretView -> Gemm driver hazard as the
@@ -4004,9 +4041,11 @@ void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     // [N*64, Cmov] -> [N, Cmov*64]: same bytes, same order, metadata only.
     flat_emb = GraphFactory<DataType>::ReinterpretView(emb, {1, 1, N32, flat});
   } else {
-    // Conv tower: 1x1 conv on NCHW, then the C-major [N, Cmov, 8, 8] output
-    // is flattened to [N, 64*Cmov] for ip1_mov (no NHWC transpose).
-    auto x = g.Input({N32, d_model, 8, 8});
+    // Conv tower: 1x1 conv on the tower layout, then the dense NCHW
+    // [N, Cmov, 8, 8] output is flattened to [N, 64*Cmov] for ip1_mov.
+    auto x = scope.ctx().conv_nhwc()
+                 ? g.Input({N32, d_model, 8, 8}, NhwcStrides(d_model, 8, 8))
+                 : g.Input({N32, d_model, 8, 8});
     auto w0 = g.Weight(conv_w_,
                        {static_cast<uint32_t>(embedding_size_), d_model, 1, 1});
     auto b0 =

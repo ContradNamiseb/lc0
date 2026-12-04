@@ -430,6 +430,9 @@ class DmlDeviceContext {
   // When true, supported activations are fused into the producing
   // Gemm/Conv/Add node instead of being separate elementwise dispatches.
   bool fuse_act() const { return fuse_act_; }
+  // When true, the conv tower runs in NHWC via
+  // TensorPolicy::InterleavedChannel() (opt-in layout experiment).
+  bool conv_nhwc() const { return conv_nhwc_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -532,6 +535,7 @@ class DmlDeviceContext {
   bool pack_weights_ = false;
   bool fused_mha_ = false;
   bool fuse_act_ = true;
+  bool conv_nhwc_ = false;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;

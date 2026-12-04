@@ -163,6 +163,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   const int fuse_act_int = options.GetOrDefault<int>("fuse_act", -1);
   fuse_act_ = fuse_act_int >= 0 ? (fuse_act_int != 0)
                                 : options.GetOrDefault<bool>("fuse_act", true);
+  const int conv_nhwc_int = options.GetOrDefault<int>("conv_nhwc", -1);
+  conv_nhwc_ = conv_nhwc_int >= 0
+                   ? (conv_nhwc_int != 0)
+                   : options.GetOrDefault<bool>("conv_nhwc", false);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -903,7 +907,8 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   if (!attn_body_) {
     auto input_conv = std::make_unique<ConvLayer<DataType>>(
         nullptr, num_filters_, 8, 8, 3, true, act, weights_.input.weights,
-        weights_.input.biases, uploader);
+        weights_.input.biases, uploader, /*input_nhwc=*/false,
+        /*output_nhwc=*/ctx_.conv_nhwc());
     network_.emplace_back(std::move(input_conv));
     for (const auto& res : weights_.residual) {
       const int se_k =
@@ -931,12 +936,14 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   } else {
     auto policy1 = std::make_unique<ConvLayer<DataType>>(
         getLastLayer(), num_filters_, 8, 8, 3, true, act,
-        policy_head.policy1.weights, policy_head.policy1.biases, uploader);
+        policy_head.policy1.weights, policy_head.policy1.biases, uploader,
+        /*input_nhwc=*/ctx_.conv_nhwc(), /*output_nhwc=*/ctx_.conv_nhwc());
     network_.emplace_back(std::move(policy1));
     const int pol_ch = static_cast<int>(policy_head.policy.biases.size());
     auto policy2 = std::make_unique<ConvLayer<DataType>>(
         getLastLayer(), pol_ch, 8, 8, 3, true, ACTIVATION_NONE,
-        policy_head.policy.weights, policy_head.policy.biases, uploader);
+        policy_head.policy.weights, policy_head.policy.biases, uploader,
+        /*input_nhwc=*/ctx_.conv_nhwc(), /*output_nhwc=*/false);
     network_.emplace_back(std::move(policy2));
     auto policymap = std::make_unique<PolicyMapLayer<DataType>>(
         getLastLayer(), 73 * 8 * 8, false, kConvPolicyMap, uploader);
