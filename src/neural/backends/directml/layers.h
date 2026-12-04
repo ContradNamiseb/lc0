@@ -491,10 +491,7 @@ class EncoderBlock {
     }
     return mha_qkv_compiled_.count(N) && mha_attn_compiled_.count(N) &&
            mha_tail1_compiled_.count(N) && mha_tail2_compiled_.count(N) &&
-           (!has_smolgen_ || (mha_mlp_compiled_.count(N) &&
-                              mha_mlp2_compiled_.count(N) &&
-                              mha_mlp3_compiled_.count(N) &&
-                              mha_smolbias_compiled_.count(N)));
+           (!has_smolgen_ || mha_smolgen_compiled_.count(N));
   }
 
  private:
@@ -503,6 +500,7 @@ class EncoderBlock {
   void BuildKdaProj(int N, DmlExecScope& scope);
   void BuildKdaTails(int N, DmlExecScope& scope);
   void BuildMhaProj(int N, DmlExecScope& scope);
+  void BuildSmolgen(int N, DmlExecScope& scope);
   void BuildMhaTails(int N, DmlExecScope& scope);
 
   void EvalKda(int N, DmlPtr in_out_tensor, DmlPtr scratch, DmlPtr buffer1,
@@ -560,10 +558,10 @@ class EncoderBlock {
   // a tail graph per N. KDA: a projections graph and a tail graph per N,
   // with the recurrence shader in between.
   std::unordered_map<int, DmlCompiledOp> mha_qkv_compiled_;
-  std::unordered_map<int, DmlCompiledOp> mha_mlp_compiled_;
-  std::unordered_map<int, DmlCompiledOp> mha_mlp2_compiled_;
-  std::unordered_map<int, DmlCompiledOp> mha_mlp3_compiled_;
-  std::unordered_map<int, DmlCompiledOp> mha_smolbias_compiled_;
+  // One graph for the whole Smolgen MLP plus its generated attention bias:
+  // compress, dense1+LN, dense2+LN and the table GEMM, with dense reshapes
+  // inside the graph (Brief 0D H1 proved dml::Reinterpret compiles here).
+  std::unordered_map<int, DmlCompiledOp> mha_smolgen_compiled_;
   std::unordered_map<int, DmlCompiledOp> mha_attn_compiled_;
   // The LN/FFN tails split at each fused LayerNorm: "1" is the graph up to
   // the first LN, "2" the FFN sandwiched between the two LNs. The LNs

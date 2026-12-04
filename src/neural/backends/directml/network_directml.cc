@@ -818,23 +818,15 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   weight_arena_.Create(ctx_.device(), weight_arena_bytes, "weights",
                        D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Smolgen intermediates for one encoder at max batch: the compress
-  // output, the two MLP stage outputs and the generated bias, all live at
-  // once and all crossing dispatch boundaries. Only one encoder's are live
-  // at a time, so this is a max over encoders, not a sum.
+  // Only the generated [N, H, 64, 64] attention bias crosses a dispatch
+  // boundary now; the compress/dense1/dense2 intermediates live inside the
+  // single Smolgen graph. Only one encoder's bias is live at a time, so this
+  // is a max over encoders, not a sum.
   uint64_t smolgen_bytes = 0;
   for (const auto& enc : weights_.encoder) {
     if (!enc.mha.has_smolgen || enc.is_kda) continue;
-    const uint64_t compress_size =
-        emb_size ? enc.mha.smolgen.compress.size() / emb_size : 0;
-    const uint64_t need =
-        AlignUp(max_tokens * compress_size * elem) +
-        AlignUp((uint64_t)max_batch_size_ * enc.mha.smolgen.dense1_b.size() *
-                elem) +
-        AlignUp((uint64_t)max_batch_size_ * enc.mha.smolgen.dense2_b.size() *
-                elem) +
-        AlignUp((uint64_t)max_batch_size_ * weights_.encoder_head_count * 64 *
-                64 * elem);
+    const uint64_t need = AlignUp((uint64_t)max_batch_size_ *
+                                  weights_.encoder_head_count * 64 * 64 * elem);
     smolgen_bytes = std::max(smolgen_bytes, need);
   }
   // A zero-size committed resource is invalid; keep one aligned block so the

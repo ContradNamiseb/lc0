@@ -599,17 +599,14 @@ class DmlExecScope {
   // global UAV barrier (DispatchOperator), so the region may be legally
   // reused, and DirectML graphs' transient requirements here reach ~100MB
   // -- bump-allocating per dispatch exhausts the arena within one batch.
-  // Base of the region for smolgen's cross-dispatch intermediates. These
-  // must NOT come from TakeTransient: that hands every caller the same
+  // Base of the region for the Smolgen-generated attention bias. The bias
+  // must survive from the Smolgen graph dispatch to the attention dispatch,
+  // so it cannot come from TakeTransient: that hands every caller the same
   // offset-0 region on purpose (DirectML's internal scratch is reusable
-  // between barrier-separated dispatches), so a chain of values that has to
-  // survive from one dispatch to the next aliases itself -- and the
-  // consuming graph's own DML temporary lands on top of it as well. Only one
-  // encoder's smolgen values are live at a time, so a fixed layout in a
-  // dedicated arena is enough; EvalMha carves the sub-ranges.
-  DmlPtr SmolgenBase() const {
-    return DmlPtr(smolgen_arena_->resource(), 0);
-  }
+  // between barrier-separated dispatches), and the consuming graph's own DML
+  // temporary would land on top of it. Only one encoder's bias is live at a
+  // time, so a fixed single-tensor region in a dedicated arena is enough.
+  DmlPtr SmolgenBase() const { return DmlPtr(smolgen_arena_->resource(), 0); }
 
   DmlPtr TakeTransient(uint64_t bytes) {
     if (bytes > transient_arena_->size()) {

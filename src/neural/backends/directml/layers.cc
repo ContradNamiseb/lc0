@@ -2742,6 +2742,9 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const uint32_t B = (uint32_t)N * H;
   const size_t elem = sizeof(DataType);
   BuildMhaProj(N, scope);
+  if (has_smolgen_) {
+    BuildSmolgen(N, scope);
+  }
   if (!mha_attn_compiled_.count(N)) {
     GraphFactory<DataType> g(scope.ctx());
     // qt/kt/vt are genuinely float32 in memory now (see mha_qkv_compiled_'s
@@ -2752,115 +2755,6 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     auto qt_in = g.InputF32({B, 1, 64, D});
     auto kt_in = g.Input2F32({B, 1, 64, D});
     auto vt_in = g.ScratchF32({B, 1, 64, D});
-    if (has_smolgen_) {
-      // Smolgen MLP in three stage graphs with no mid-graph reshapes (this
-      // driver fails CompileGraph on reshape-carrying graphs): M1 compress
-      // GEMM; M2 dense1+LN (input reinterpreted [N*64,hid] -> [N,64*hid],
-      // legal because input descs are memory-only); M3 dense2+LN. The
-      // SmolgenBiasLayer kernel then makes the [N,H,64,64] bias.
-      const uint32_t gen = smol_dense_2_size_ / H;
-      {
-      GraphFactory<DataType> g1(scope.ctx());
-      // Input, not Extra: DispatchOp fills a kExtra binding from its
-      // `extra` argument, and the smolgen dispatch below passes the block
-      // input in the ordinary `input` position. Declaring this Extra meant
-      // the compress GEMM was bound a default-constructed (null) DmlPtr, so
-      // the whole smolgen chain -- and therefore the generated attention
-      // bias -- was independent of the block's activations and of the
-      // smolgen weight table.
-      auto x1 = g1.Input({1, 1, tokens, d_model});
-      auto compress1 =
-          g1.Weight(smol_compress_,
-                    {1, 1, (uint32_t)smol_compress_size_, d_model});
-      dml::Expression comp1 =
-          dml::Gemm(x1, compress1, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                    DML_MATRIX_TRANSFORM_TRANSPOSE);
-      mha_mlp_compiled_.emplace(
-          N, g1.Compile({comp1},
-                        {(uint64_t)N * 64 * smol_compress_size_ *
-                         sizeof(DataType)}));
-      }
-      {
-      GraphFactory<DataType> g2(scope.ctx());
-      auto comp2 = g2.Input({1, 1, (uint32_t)N,
-                             (uint32_t)(64 * smol_compress_size_)});
-      auto d1w = g2.Weight(smol_dense1_w_,
-                           {1, 1, (uint32_t)smol_dense_1_size_,
-                            (uint32_t)(64 * smol_compress_size_)});
-      auto d1b = g2.WeightChannel(smol_dense1_b_, (uint32_t)N,
-                                  (uint32_t)smol_dense_1_size_);
-      auto d1 = dml::Gemm(comp2, d1w, d1b, DML_MATRIX_TRANSFORM_NONE,
-                          DML_MATRIX_TRANSFORM_TRANSPOSE);
-      auto sln1g = g2.WeightChannel(smol_ln1_gammas_, (uint32_t)N,
-                                    (uint32_t)smol_dense_1_size_);
-      auto sln1b = g2.WeightChannel(smol_ln1_betas_, (uint32_t)N,
-                                    (uint32_t)smol_dense_1_size_);
-      // The activation goes here, on the dense output, NOT on the
-      // LayerNorm's result: the BLAS reference applies smolgen_activation
-      // inside Forward1D and only then calls LayerNorm2DWithSkipConnection
-      // (network_blas.cc EncodeLayer). Applying it afterwards was invisible
-      // while every smolgen parity net used ACTIVATION_DEFAULT (identity).
-      auto dense1 =
-          ActivationExpr<DataType>(smolgen_activation_, d1);
-      auto out1 = LayerNormExpr<DataType>(dense1, nullptr, nullptr, sln1g,
-                                          sln1b, 1.0f, 1e-3f, ACTIVATION_NONE);
-      mha_mlp2_compiled_.emplace(
-          N, g2.Compile({out1},
-                        {(uint64_t)N * smol_dense_1_size_ * sizeof(DataType)}));
-      }
-      {
-      GraphFactory<DataType> g3(scope.ctx());
-      auto d1_in = g3.Input({1, 1, (uint32_t)N,
-                             (uint32_t)smol_dense_1_size_});
-      auto d2w = g3.Weight(smol_dense2_w_,
-                           {1, 1, (uint32_t)smol_dense_2_size_,
-                            (uint32_t)smol_dense_1_size_});
-      auto d2b = g3.WeightChannel(smol_dense2_b_, (uint32_t)N,
-                                  (uint32_t)smol_dense_2_size_);
-      auto d2 = dml::Gemm(d1_in, d2w, d2b, DML_MATRIX_TRANSFORM_NONE,
-                          DML_MATRIX_TRANSFORM_TRANSPOSE);
-      auto sln2g = g3.WeightChannel(smol_ln2_gammas_, (uint32_t)N,
-                                    (uint32_t)smol_dense_2_size_);
-      auto sln2b = g3.WeightChannel(smol_ln2_betas_, (uint32_t)N,
-                                    (uint32_t)smol_dense_2_size_);
-      // Same ordering as dense1 above; this activation was missing
-      // entirely, which the identity-activation parity nets could not see.
-      auto dense2 =
-          ActivationExpr<DataType>(smolgen_activation_, d2);
-      auto out2 = LayerNormExpr<DataType>(dense2, nullptr, nullptr, sln2g,
-                                          sln2b, 1.0f, 1e-3f, ACTIVATION_NONE);
-      mha_mlp3_compiled_.emplace(
-          N, g3.Compile({out2},
-                        {(uint64_t)N * smol_dense_2_size_ * sizeof(DataType)}));
-      }
-      {
-      // The generated bias, bias[n,h,i] = sum_g table[i,g] * d2[n,h,g].
-      //
-      // This was an HLSL kernel (shaders/smolgen_bias.hlsl) because the
-      // DML-graph form was believed to need a 5-D broadcast GEMM operand
-      // this driver rejects. That was true only of the per-head reading of
-      // the weight table; the table is ONE SHARED [4096, gen] matrix, so
-      // the whole thing is a plain 2-D GEMM: d2 seen as [N*H, gen] (already
-      // dense in that order) times the table transposed, giving [N*H, 4096]
-      // -- exactly the bias buffer's layout.
-      //
-      // It matters a lot. The kernel gave one thread per output element,
-      // each re-reading gen table floats with no reuse and a gen*4-byte
-      // stride between neighbouring lanes, so it moved ~1GB per encoder at
-      // batch 32 and measured at 501ms of a 533ms eval on
-      // t1-256x10-distilled -- 94% of the whole network.
-      GraphFactory<DataType> g4(scope.ctx());
-      auto d2_in = g4.Input({1, 1, (uint32_t)N * H, gen});
-      auto table = g4.Weight(smolgen_global_,
-                                  {1, 1, (uint32_t)smolgen_global_size_, gen});
-      dml::Expression bias_e =
-          dml::Gemm(d2_in, table, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                    DML_MATRIX_TRANSFORM_TRANSPOSE);
-      mha_smolbias_compiled_.emplace(
-          N, g4.Compile({bias_e}, {(uint64_t)N * H * smolgen_global_size_ *
-                                   sizeof(DataType)}));
-      }
-    }
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
     dml::Expression logits = [&] {
       if (has_smolgen_) {
@@ -3097,8 +2991,75 @@ void EncoderBlock<DataType>::BuildMhaProj(int N, DmlExecScope& scope) {
     return fp16_ ? dml::Cast(e, DML_TENSOR_DATA_TYPE_FLOAT32) : e;
   };
   mha_qkv_compiled_.emplace(
-      N, g.Compile({to_rec(qkv_e)},
-                   {(uint64_t)tokens * 3 * d_model * rec_elem}));
+      N,
+      g.Compile({to_rec(qkv_e)}, {(uint64_t)tokens * 3 * d_model * rec_elem}));
+}
+
+template <typename DataType>
+void EncoderBlock<DataType>::BuildSmolgen(int N, DmlExecScope& scope) {
+  if (!has_smolgen_ || mha_smolgen_compiled_.count(N)) return;
+  if (encoder_heads_ <= 0 || smol_dense_2_size_ <= 0 ||
+      smol_dense_2_size_ % encoder_heads_ != 0 || smol_compress_size_ <= 0 ||
+      smol_dense_1_size_ <= 0) {
+    throw Exception(
+        "directml backend: malformed Smolgen geometry in this net.");
+  }
+  const uint32_t H = static_cast<uint32_t>(encoder_heads_);
+  const uint32_t emb = static_cast<uint32_t>(embedding_op_size_);
+  const uint32_t N32 = static_cast<uint32_t>(N);
+  const uint32_t tokens = N32 * 64;
+  const uint32_t gen = static_cast<uint32_t>(smol_dense_2_size_) / H;
+
+  // The whole MLP and the generated bias in one graph. The earlier split
+  // into four graphs existed only because this driver was believed to reject
+  // reshape-carrying graphs; Brief 0D H1 proved dml::Reinterpret compiles
+  // here, so only the bias crosses a dispatch boundary now.
+  GraphFactory<DataType> g(scope.ctx());
+  auto x = g.Input({1, 1, tokens, emb});
+  auto compress_w =
+      g.Weight(smol_compress_, {1, 1, (uint32_t)smol_compress_size_, emb});
+  dml::Expression comp =
+      dml::Gemm(x, compress_w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  dml::Expression comp_flat = GraphFactory<DataType>::ReinterpretView(
+      comp, {1, 1, N32, (uint32_t)(64 * smol_compress_size_)});
+
+  auto d1w = g.Weight(smol_dense1_w_, {1, 1, (uint32_t)smol_dense_1_size_,
+                                       (uint32_t)(64 * smol_compress_size_)});
+  auto d1b = g.WeightChannel(smol_dense1_b_, N32, (uint32_t)smol_dense_1_size_);
+  dml::Expression d1 = dml::Gemm(comp_flat, d1w, d1b, DML_MATRIX_TRANSFORM_NONE,
+                                 DML_MATRIX_TRANSFORM_TRANSPOSE);
+  dml::Expression dense1 = ActivationExpr<DataType>(smolgen_activation_, d1);
+  auto sln1g =
+      g.WeightChannel(smol_ln1_gammas_, N32, (uint32_t)smol_dense_1_size_);
+  auto sln1b =
+      g.WeightChannel(smol_ln1_betas_, N32, (uint32_t)smol_dense_1_size_);
+  dml::Expression out1 = LayerNormExpr<DataType>(
+      dense1, nullptr, nullptr, sln1g, sln1b, 1.0f, 1e-3f, ACTIVATION_NONE);
+
+  auto d2w = g.Weight(smol_dense2_w_, {1, 1, (uint32_t)smol_dense_2_size_,
+                                       (uint32_t)smol_dense_1_size_});
+  auto d2b = g.WeightChannel(smol_dense2_b_, N32, (uint32_t)smol_dense_2_size_);
+  dml::Expression d2 = dml::Gemm(out1, d2w, d2b, DML_MATRIX_TRANSFORM_NONE,
+                                 DML_MATRIX_TRANSFORM_TRANSPOSE);
+  dml::Expression dense2 = ActivationExpr<DataType>(smolgen_activation_, d2);
+  auto sln2g =
+      g.WeightChannel(smol_ln2_gammas_, N32, (uint32_t)smol_dense_2_size_);
+  auto sln2b =
+      g.WeightChannel(smol_ln2_betas_, N32, (uint32_t)smol_dense_2_size_);
+  dml::Expression out2 = LayerNormExpr<DataType>(
+      dense2, nullptr, nullptr, sln2g, sln2b, 1.0f, 1e-3f, ACTIVATION_NONE);
+
+  dml::Expression d2_heads =
+      GraphFactory<DataType>::ReinterpretView(out2, {1, 1, N32 * H, gen});
+  auto table =
+      g.Weight(smolgen_global_, {1, 1, (uint32_t)smolgen_global_size_, gen});
+  dml::Expression bias_e =
+      dml::Gemm(d2_heads, table, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  mha_smolgen_compiled_.emplace(
+      N, g.Compile({bias_e}, {(uint64_t)N * H * smolgen_global_size_ *
+                              sizeof(DataType)}));
 }
 
 template <typename DataType>
@@ -3221,40 +3182,13 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     }
     DmlPtr bias;
     if (has_smolgen_) {
-      // Smolgen MLP stage graphs (compress / dense1+LN / dense2+LN), then
-      // the bias HLSL kernel: all intermediates are per-batch, so they come
-      // from the transient arena at the real batch size.
-      auto m1 = mha_mlp_compiled_.find(N);
-      auto m2 = mha_mlp2_compiled_.find(N);
-      auto m3 = mha_mlp3_compiled_.find(N);
-      auto m4 = mha_smolbias_compiled_.find(N);
-      if (m1 == mha_mlp_compiled_.end() || m2 == mha_mlp2_compiled_.end() ||
-          m3 == mha_mlp3_compiled_.end() ||
-          m4 == mha_smolbias_compiled_.end()) {
-        throw Exception(
-            "directml backend: smolgen MLP graphs were not compiled; "
-            "EnsureCompiled must run before Eval.");
-      }
-      // Sized at max_batch and laid out end to end, matching the sizing in
-      // network_directml.cc. See DmlExecScope::SmolgenBase for why these
-      // cannot be TakeTransient allocations.
-      const DmlPtr smol_base = scope.SmolgenBase();
-      const uint64_t max_batch = (uint64_t)max_batch_size_;
-      const DmlPtr compressed = smol_base;
-      const DmlPtr d1 =
-          compressed + AlignUp(max_batch * 64 * smol_compress_size_ * elem);
-      const DmlPtr d2 = d1 + AlignUp(max_batch * smol_dense_1_size_ * elem);
-      bias = d2 + AlignUp(max_batch * smol_dense_2_size_ * elem);
-      DispatchOp<DataType>(scope, m1->second, in_out_tensor, DmlPtr(),
-                           DmlPtr(), {compressed});
-      ProfileStage("mha_smol_compress", scope);
-      DispatchOp<DataType>(scope, m2->second, compressed, DmlPtr(), DmlPtr(),
-                           {d1});
-      ProfileStage("mha_smol_d1", scope);
-      DispatchOp<DataType>(scope, m3->second, d1, DmlPtr(), DmlPtr(), {d2});
-      ProfileStage("mha_smol_d2", scope);
-      DispatchOp<DataType>(scope, m4->second, d2, DmlPtr(), DmlPtr(), {bias});
-      ProfileStage("mha_smol_bias", scope);
+      // One graph produces the whole bias; only it survives to the attention
+      // dispatch, so it is the only smolgen arena allocation.
+      bias = scope.SmolgenBase();
+      DispatchOp<DataType>(
+          scope, RequireCompiled(mha_smolgen_compiled_, N, "MHA smolgen"),
+          in_out_tensor, DmlPtr(), DmlPtr(), {bias});
+      ProfileStage("mha_smolgen", scope);
     }
     DispatchOp<DataType>(scope, it->second, qt, kt, vt, {ctxb}, bias);
   }
