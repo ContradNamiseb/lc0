@@ -54,6 +54,7 @@
 #include "neural/backends/directml/attention_preprocess_shader_source.h"
 #include "neural/backends/directml/kda_local_conv_shader_source.h"
 #include "neural/backends/directml/kda_recurrence_shader_source.h"
+#include "neural/backends/directml/kda_rms_gate_shader_source.h"
 #include "neural/backends/directml/layer_norm_shader_source.h"
 #include "neural/backends/directml/mha_transpose_shader_source.h"
 #include "neural/backends/directml/policy_finalize_shader_source.h"
@@ -255,6 +256,19 @@ class GraphFactory {
     return AddTensor({}, DmlBindingRef::Kind::kInput2, std::move(sizes),
                      std::move(strides));
   }
+  // Explicit FLOAT32 counterpart of Input (dense float32 bound in the kInput
+  // slot); mirrors the Input2F32/ScratchF32 pair below. Used by the MHA
+  // always-FP32 core for the float32 qt buffer; a no-op vs Input in fp32
+  // networks.
+  dml::Expression InputF32(Sizes sizes) {
+    const uint64_t bytes = std::accumulate(
+        sizes.begin(), sizes.end(), uint64_t{sizeof(float)},
+        [](uint64_t a, uint32_t b) { return a * b; });
+    dml::TensorDesc desc(DML_TENSOR_DATA_TYPE_FLOAT32, sizes);
+    dml::Expression e = dml::InputTensor(graph_, next_input_++, desc);
+    bindings_.push_back({DmlBindingRef::Kind::kInput, {}, bytes});
+    return e;
+  }
   // Explicit FLOAT32 counterparts of Input2/Scratch, same bare-TensorDesc
   // pattern as InputF32 above -- binding SLOT is still kInput2/kScratch
   // (DispatchOp maps purely on that enum, see its switch below; the dtype is
@@ -310,10 +324,19 @@ class GraphFactory {
   DmlCompiledOp Compile(std::vector<dml::Expression> outputs,
                         std::vector<uint64_t> output_bytes) {
     DmlCompiledOp out;
-    out.op = graph_.Compile(ctx_.meta_commands()
-                                ? DML_EXECUTION_FLAG_NONE
-                                : DML_EXECUTION_FLAG_DISABLE_META_COMMANDS,
-                            outputs);
+    // DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE: the per-op binding table is
+    // shared and re-bound per io/eval, and captured command lists are
+    // replayed against re-applied bindings (DmlRebindEntry). Non-VOLATILE
+    // semantics -- descriptors immutable until execution completes -- are
+    // violated by exactly that pattern; the #839 routing gate reproduced
+    // cross-io output stealing without the flag.
+    out.op = graph_.Compile(
+        static_cast<DML_EXECUTION_FLAGS>(
+            DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE |
+            (ctx_.meta_commands()
+                 ? DML_EXECUTION_FLAG_NONE
+                 : DML_EXECUTION_FLAG_DISABLE_META_COMMANDS)),
+        outputs);
     DML_BINDING_PROPERTIES props = out.op->GetBindingProperties();
     if (props.PersistentResourceSize != 0) {
       throw Exception(
@@ -543,6 +566,19 @@ void DispatchOp(DmlExecScope& scope, DmlCompiledOp& op, DmlPtr input,
   scope.ctx().DispatchOperator(scope.list(), op.op.Get(), ptrs, op.bindings,
                                outputs, op.output_bytes, transient,
                                op.transient_bytes);
+  if (scope.rebind_sink) {
+    // Capture recording: remember exactly what this io bound, so replaying
+    // the list can re-apply it (DmlRebindEntry).
+    DmlRebindEntry entry;
+    entry.op = op.op.Get();
+    entry.inputs = std::move(ptrs);
+    entry.meta = op.bindings;
+    entry.outputs = std::move(outputs);
+    entry.output_bytes = op.output_bytes;
+    entry.transient = transient;
+    entry.transient_bytes = op.transient_bytes;
+    scope.rebind_sink->push_back(std::move(entry));
+  }
 }
 
 }  // namespace
@@ -859,14 +895,17 @@ IDMLBindingTable* DmlDeviceContext::GetOrCreateBindingTable(
   return raw;
 }
 
-void DmlDeviceContext::DispatchOperator(
-    ID3D12GraphicsCommandList* list, IDMLCompiledOperator* op,
-    const std::vector<DmlPtr>& inputs, const std::vector<DmlBindingRef>& meta,
-    const std::vector<DmlPtr>& outputs,
-    const std::vector<uint64_t>& output_bytes, DmlPtr transient,
-    uint64_t transient_bytes) {
-  IDMLBindingTable* table = GetOrCreateBindingTable(op);  // created at build
-
+// Apply one dispatch's bindings to its op's table. Shared by the record
+// path (DispatchOperator) and the replay re-bind path (RebindCaptured):
+// under DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE the table contents read at
+// execution time are authoritative, so every execution must be preceded by
+// its own io's bindings. Callers hold eval_lock_.
+static void ApplyBindings(IDMLBindingTable* table,
+                          const std::vector<DmlPtr>& inputs,
+                          const std::vector<DmlBindingRef>& meta,
+                          const std::vector<DmlPtr>& outputs,
+                          const std::vector<uint64_t>& output_bytes,
+                          DmlPtr transient, uint64_t transient_bytes) {
   std::vector<DML_BUFFER_BINDING> buffer_bindings(inputs.size());
   std::vector<DML_BINDING_DESC> binding_descs(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
@@ -919,9 +958,24 @@ void DmlDeviceContext::DispatchOperator(
     out_descs[i].Desc = &out_bindings[i];
   }
   table->BindOutputs(static_cast<UINT>(out_descs.size()), out_descs.data());
+}
 
-  ID3D12DescriptorHeap* heap = descriptors_.heap();
-  list->SetDescriptorHeaps(1, &heap);
+void DmlDeviceContext::RebindCaptured(const DmlRebindEntry& entry) {
+  IDMLBindingTable* table = GetOrCreateBindingTable(entry.op);
+  ApplyBindings(table, entry.inputs, entry.meta, entry.outputs,
+                entry.output_bytes, entry.transient, entry.transient_bytes);
+}
+
+void DmlDeviceContext::DispatchOperator(
+    ID3D12GraphicsCommandList* list, IDMLCompiledOperator* op,
+    const std::vector<DmlPtr>& inputs, const std::vector<DmlBindingRef>& meta,
+    const std::vector<DmlPtr>& outputs,
+    const std::vector<uint64_t>& output_bytes, DmlPtr transient,
+    uint64_t transient_bytes) {
+  IDMLBindingTable* table = GetOrCreateBindingTable(op);  // created at build
+  ApplyBindings(table, inputs, meta, outputs, output_bytes, transient,
+                transient_bytes);
+
   recorder_->RecordDispatch(list, op, table);
 
   // A global UAV barrier between dispatches: layers are strictly sequential
@@ -932,11 +986,126 @@ void DmlDeviceContext::DispatchOperator(
   list->ResourceBarrier(1, &barrier);
 }
 
+void DmlDeviceContext::DumpDiagnostics(HRESULT hr, const char* what) {
+  // #835 stage 8: the error-path log the item asks for -- caller location is
+  // already on the Report* line; this adds GPU identity, a memory snapshot,
+  // arena/pool occupancy and (when DRED was armed at creation) the
+  // device-state + page-fault + breadcrumb post-mortem.
+  CERR << "[dml-diag] snapshot after '" << what << "' (hr=0x" << std::hex
+       << static_cast<unsigned long>(hr) << std::dec << ")";
+  DXGI_ADAPTER_DESC1 ad{};
+  if (adapter_) adapter_->GetDesc1(&ad);
+  if (adapter_) {
+    std::string name;
+    for (const wchar_t* p = ad.Description; *p; ++p) {
+      name += static_cast<char>(*p);
+    }
+    CERR << "[dml-diag] adapter: " << name << " vendor=0x" << std::hex
+         << ad.VendorId << " device=0x" << ad.DeviceId << std::dec
+         << " luid={"
+         << ad.AdapterLuid.LowPart << "," << ad.AdapterLuid.HighPart << "}";
+  }
+  CERR << "[dml-diag] dedicated video "
+       << (ad.DedicatedVideoMemory >> 20) << "MB / shared system "
+       << (ad.SharedSystemMemory >> 20) << "MB";
+  ComPtr<IDXGIAdapter3> a3;
+  if (adapter_ && SUCCEEDED(adapter_.As(&a3))) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                           &local))) {
+      CERR << "[dml-diag] local segment: usage " << (local.CurrentUsage >> 20)
+           << "MB / budget " << (local.Budget >> 20) << "MB";
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal{};
+    if (SUCCEEDED(a3->QueryVideoMemoryInfo(
+            0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal))) {
+      CERR << "[dml-diag] non-local segment: usage "
+           << (nonlocal.CurrentUsage >> 20) << "MB / budget "
+           << (nonlocal.Budget >> 20) << "MB";
+    }
+  }
+  CERR << "[dml-diag] descriptors " << descriptors_.used() << "/"
+       << descriptors_.capacity() << ", captures " << capture_count_
+       << ", ctx-accounted committed " << (committed_bytes_.load() >> 20)
+       << "MB";
+  for (const auto* arena : DmlArena::ArenaRegistry()) {
+    if (!arena) continue;
+    CERR << "[dml-diag] arena '" << arena->name_for_diag() << "' capacity "
+         << (arena->size() >> 20) << "MB, high-water "
+         << (arena->high_water() >> 20) << "MB";
+  }
+  if (dred_.Get() && device_) {
+    CERR << "[dml-diag] device-removed reason: 0x" << std::hex
+         << static_cast<unsigned long>(device_->GetDeviceRemovedReason())
+         << std::dec;
+    CERR << "[dml-diag] DRED device state: "
+         << static_cast<int>(dred_->GetDeviceState());
+    D3D12_DRED_PAGE_FAULT_OUTPUT2 pf{};
+    if (SUCCEEDED(dred_->GetPageFaultAllocationOutput2(&pf))) {
+      CERR << "[dml-diag] DRED page-fault VA=0x" << std::hex
+           << pf.PageFaultVA << std::dec;
+      int shown = 0;
+      for (const auto* n = pf.pHeadExistingAllocationNode;
+           n && shown < 6; n = n->pNext, ++shown) {
+        CERR << "[dml-diag]   live alloc: "
+             << (n->ObjectNameA ? n->ObjectNameA : "(unnamed)");
+      }
+      shown = 0;
+      for (const auto* n = pf.pHeadRecentFreedAllocationNode;
+           n && shown < 6; n = n->pNext, ++shown) {
+        CERR << "[dml-diag]   recent-freed: "
+             << (n->ObjectNameA ? n->ObjectNameA : "(unnamed)");
+      }
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 ab{};
+    if (SUCCEEDED(dred_->GetAutoBreadcrumbsOutput1(&ab)) &&
+        ab.pHeadAutoBreadcrumbNode) {
+      for (const auto* n = ab.pHeadAutoBreadcrumbNode; n; n = n->pNext) {
+        CERR << "[dml-diag] breadcrumb queue="
+             << (n->pCommandQueueDebugNameA ? n->pCommandQueueDebugNameA
+                                            : "(unnamed)")
+             << " list="
+             << (n->pCommandListDebugNameA ? n->pCommandListDebugNameA
+                                           : "(unnamed)")
+             << " ops=" << n->BreadcrumbCount;
+      }
+    }
+  }
+}
+
 void DmlDeviceContext::WaitForFence(ID3D12Fence* fence, uint64_t value) {
   if (fence->GetCompletedValue() >= value) return;
   ReportD3DErrors(fence->SetEventOnCompletion(value, fence_event_),
                   "SetEventOnCompletion");
-  WaitForSingleObject(fence_event_, INFINITE);
+  // #835 stage 8: with the debug layer/DRED armed (LC0_DML_DEBUGLAYER /
+  // LC0_DML_DRED) a hang or silent device-removal is REPORTED (bounded
+  // 30s wait, reason + snapshot, throw) instead of being waited away
+  // forever. Release runs keep the original unbounded wait untouched.
+  if (!diagnostics_enabled_) {
+    WaitForSingleObject(fence_event_, INFINITE);
+    return;
+  }
+  const DWORD result = WaitForSingleObject(fence_event_, fence_timeout_ms_);
+  if (result == WAIT_TIMEOUT) {
+    DumpDiagnostics(DXGI_ERROR_DEVICE_HUNG, "fence wait timeout");
+    throw Exception("directml backend: fence wait exceeded " +
+                    std::to_string(fence_timeout_ms_ / 1000) +
+                    "s (hung device?; raise LC0_DML_FENCE_TIMEOUT_S if the "
+                    "debug layer is just being slow)");
+  }
+  if (result != WAIT_OBJECT_0) {
+    DumpDiagnostics(HRESULT_FROM_WIN32(result), "WaitForSingleObject failure");
+    throw Exception("directml backend: fence wait failed (win32 error " +
+                    std::to_string(result) + ")");
+  }
+  if (device_ && FAILED(device_->GetDeviceRemovedReason())) {
+    DumpDiagnostics(device_->GetDeviceRemovedReason(),
+                    "fence completed on a removed device");
+    throw Exception("directml backend: device removed during eval (" +
+                    std::to_string(static_cast<long>(
+                        device_->GetDeviceRemovedReason())) +
+                    "); see [dml-diag] lines above");
+  }
 }
 
 // ===========================================================================
@@ -992,10 +1161,10 @@ struct PolicyFinalizeConstants {
 };
 
 struct TransposeConstants {
-  uint32_t mode;
   uint32_t batch_size;
   uint32_t heads;
   uint32_t head_dim;
+  uint32_t pad0;
 };
 static_assert(sizeof(TransposeConstants) % 4 == 0);
 
@@ -1136,39 +1305,66 @@ void KdaRecurrenceLayer::Record(ID3D12GraphicsCommandList* command_list,
 
 MhaTransposeLayer::MhaTransposeLayer(ID3D12Device* device, bool fp16)
     : device_(device), fp16_(fp16) {
-  ComPtr<ID3DBlob> shader =
+  ComPtr<ID3DBlob> split_shader =
       CompileHlsl(kMhaTransposeShaderSource,
                   sizeof(kMhaTransposeShaderSource) - 1,
-                  "mha_transpose.hlsl", "MhaTranspose", fp16_);
-  // agora thread 19 RR2/P2 step S3: 0 SRVs, 2 UAVs (was 1/1) -- in_buf moves
-  // from a raw SRV bind to a raw UAV bind to match its actual, unchanging
-  // D3D12_RESOURCE_STATE_UNORDERED_ACCESS state (see mha_transpose.hlsl's
-  // comment). Root parameter indices are unaffected (constants=0, in_buf=1,
-  // out_buf=2, same as before); only the TYPE at indices 1 changes SRV->UAV,
-  // which shifts out_buf's HLSL register from u0 to u1 since ShaderRegister
-  // numbering restarts at 0 for each of the SRV and UAV groups separately.
-  root_signature_ = CreateShaderRootSignature(
+                  "mha_transpose.hlsl", "MhaTransposeSplit", fp16_);
+  split_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(TransposeConstants) / 4, 0, 4);
+  split_pso_ = CreateComputePso(device_.Get(), split_root_signature_.Get(),
+                                split_shader.Get());
+
+  ComPtr<ID3DBlob> merge_shader =
+      CompileHlsl(kMhaTransposeShaderSource,
+                  sizeof(kMhaTransposeShaderSource) - 1,
+                  "mha_transpose.hlsl", "MhaTransposeMerge", fp16_);
+  merge_root_signature_ = CreateShaderRootSignature(
       device_.Get(), sizeof(TransposeConstants) / 4, 0, 2);
-  pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
+  merge_pso_ = CreateComputePso(device_.Get(), merge_root_signature_.Get(),
+                                merge_shader.Get());
 }
 
-void MhaTransposeLayer::Record(ID3D12GraphicsCommandList* command_list,
-                               const Params& params, DmlPtr input,
-                               DmlPtr output) {
+void MhaTransposeLayer::RecordSplit(ID3D12GraphicsCommandList* command_list,
+                                    const Params& params, DmlPtr in_qkv,
+                                    DmlPtr out_q, DmlPtr out_k, DmlPtr out_v) {
   TransposeConstants constants{};
-  constants.mode = params.mode;
   constants.batch_size = params.batch_size;
   constants.heads = params.heads;
   constants.head_dim = params.head_dim;
+  constants.pad0 = 0;
 
-  command_list->SetComputeRootSignature(root_signature_.Get());
-  command_list->SetPipelineState(pso_.Get());
+  command_list->SetComputeRootSignature(split_root_signature_.Get());
+  command_list->SetPipelineState(split_pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(TransposeConstants) / 4,
                                              &constants, 0);
-  // agora thread 19 RR2/P2 step S3: UAV bind at the same root index (1),
-  // matching the root signature change above.
-  command_list->SetComputeRootUnorderedAccessView(1, input.GpuVA());
-  command_list->SetComputeRootUnorderedAccessView(2, output.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(1, in_qkv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, out_q.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, out_k.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, out_v.GpuVA());
+  const uint64_t total =
+      (uint64_t)params.batch_size * params.heads * 64 * params.head_dim;
+  command_list->Dispatch(static_cast<UINT>((total + 63) / 64), 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void MhaTransposeLayer::RecordMerge(ID3D12GraphicsCommandList* command_list,
+                                    const Params& params, DmlPtr in_ctx,
+                                    DmlPtr out_merged) {
+  TransposeConstants constants{};
+  constants.batch_size = params.batch_size;
+  constants.heads = params.heads;
+  constants.head_dim = params.head_dim;
+  constants.pad0 = 0;
+
+  command_list->SetComputeRootSignature(merge_root_signature_.Get());
+  command_list->SetPipelineState(merge_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0, sizeof(TransposeConstants) / 4,
+                                             &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, in_ctx.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, out_merged.GpuVA());
   const uint64_t total =
       (uint64_t)params.batch_size * params.heads * 64 * params.head_dim;
   command_list->Dispatch(static_cast<UINT>((total + 63) / 64), 1, 1);
@@ -1286,6 +1482,61 @@ void LayerNormLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->ResourceBarrier(1, &barrier);
 }
 
+struct KdaRmsGateConstants {
+  uint32_t rows;
+  uint32_t channels;
+  uint32_t flags;
+  float eps;
+};
+
+KdaRmsGateLayer::KdaRmsGateLayer(ID3D12Device* device, bool fp16)
+    : device_(device), fp16_(fp16) {
+  ComPtr<ID3DBlob> shader =
+      CompileHlsl(kKdaRmsGateShaderSource, sizeof(kKdaRmsGateShaderSource) - 1,
+                  "kda_rms_gate.hlsl", "KdaRmsGate", fp16_);
+  root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(KdaRmsGateConstants) / 4, 0, 4);
+  pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
+}
+
+void KdaRmsGateLayer::Record(ID3D12GraphicsCommandList* command_list,
+                            const Params& params, DmlPtr input, DmlPtr gate,
+                            DmlPtr gammas, DmlPtr output) {
+  if (!params.has_rms_norm && !params.has_gate) {
+    if (input.res != output.res || input.offset != output.offset) {
+      command_list->CopyBufferRegion(output.res, output.offset,
+                                     input.res, input.offset,
+                                     (uint64_t)params.rows * params.channels *
+                                         (fp16_ ? 2 : 4));
+    }
+    return;
+  }
+
+  KdaRmsGateConstants constants{};
+  constants.rows = params.rows;
+  constants.channels = params.channels;
+  constants.flags =
+      (params.has_rms_norm ? 1u : 0u) | (params.has_gate ? 2u : 0u);
+  constants.eps = params.eps;
+
+  const DmlPtr gate_uav = params.has_gate ? gate : input;
+  const DmlPtr gamma_uav = params.has_rms_norm ? gammas : input;
+
+  command_list->SetComputeRootSignature(root_signature_.Get());
+  command_list->SetPipelineState(pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(KdaRmsGateConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, input.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, gate_uav.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, gamma_uav.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, output.GpuVA());
+  command_list->Dispatch(static_cast<UINT>(params.rows), 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
 struct KdaLocalConvConstants {
   uint32_t tokens;
   uint32_t emb;
@@ -1354,6 +1605,9 @@ static DmlCompiledOp BuildGemmLayerOp(
     y = y + b;
   }
   y = ActivationExpr<DataType>(act, y);
+  // (output dtype = DataType: FC/Embedding results live in DataType-sized
+  // arena slots. The io-boundary float cast for #852 finding 1 belongs in
+  // the layers that write io buffers -- value/MLH/policy-map below.)
   return g.Compile({y}, {(uint64_t)tokens * num_outputs * sizeof(DataType)});
 }
 
@@ -1376,17 +1630,20 @@ void FCLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const int num_inputs = this->input_->GetC() * this->input_->GetH() *
                          this->input_->GetW();
   compiled_.emplace(N, BuildGemmLayerOp<DataType>(
-                           scope.ctx(), N, N, num_inputs, C, use_bias_, act_,
-                           weights_, biases_));
+                           scope.ctx(), N, N, num_inputs, this->C, use_bias_,
+                           act_, weights_, biases_));
 }
 
 template <typename DataType>
 void FCLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2,
                              DmlPtr scratch, size_t scratch_size,
                              DmlExecScope& scope) {
-  if (!compiled_.count(N)) EnsureCompiled(N, scope);
-  DispatchOp<DataType>(scope, compiled_.find(N)->second, input, input2, scratch,
-                       {output});
+    // Stage-5 invariant: load-time precompile owns graph creation; an
+    // Eval-time miss throws by class name instead of compiling mid-list.
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, DebugName()),
+                         input, input2, scratch,
+                         {output});
 }
 
 template <typename DataType>
@@ -1410,17 +1667,20 @@ void EmbeddingLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const int num_inputs = this->input_->GetC();
   const uint32_t tokens = N * 64;
   compiled_.emplace(N, BuildGemmLayerOp<DataType>(
-                           scope.ctx(), N, tokens, num_inputs, C, use_bias_,
-                           act_, weights_, biases_));
+                           scope.ctx(), N, tokens, num_inputs, this->C,
+                           use_bias_, act_, weights_, biases_));
 }
 
 template <typename DataType>
 void EmbeddingLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                     DmlPtr input2, DmlPtr scratch,
                                     size_t scratch_size, DmlExecScope& scope) {
-  if (!compiled_.count(N)) EnsureCompiled(N, scope);
-  DispatchOp<DataType>(scope, compiled_.find(N)->second, input, input2, scratch,
-                       {output});
+    // Stage-5 invariant: load-time precompile owns graph creation; an
+    // Eval-time miss throws by class name instead of compiling mid-list.
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, DebugName()),
+                         input, input2, scratch,
+                         {output});
 }
 
 template <typename DataType>
@@ -1461,17 +1721,26 @@ void PolicyMapLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   auto indices = g.WeightU32(
       indices_, {1, 1, 1, static_cast<uint32_t>(kNumOutputPolicy)});
   dml::Expression y = dml::Gather(x, indices, 3, 1);
+  if constexpr (std::is_same<DataType, DmlHalf>::value) {
+    // #852 finding 1: this graph's output IS io->policy_gpu_ (float-sized,
+    // float-copied at network_directml.cc); a half output would fill every
+    // other 2 bytes of it. Io-boundary outputs are float by contract.
+    y = dml::Cast(y, DML_TENSOR_DATA_TYPE_FLOAT32);
+  }
   compiled_.emplace(
-      N, g.Compile({y}, {(uint64_t)N * kNumOutputPolicy * sizeof(DataType)}));
+      N, g.Compile({y}, {(uint64_t)N * kNumOutputPolicy * sizeof(float)}));
 }
 
 template <typename DataType>
 void PolicyMapLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                      DmlPtr input2, DmlPtr scratch,
                                      size_t scratch_size, DmlExecScope& scope) {
-  if (!compiled_.count(N)) EnsureCompiled(N, scope);
-  DispatchOp<DataType>(scope, compiled_.find(N)->second, input, input2, scratch,
-                       {output});
+    // Stage-5 invariant: load-time precompile owns graph creation; an
+    // Eval-time miss throws by class name instead of compiling mid-list.
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, DebugName()),
+                         input, input2, scratch,
+                         {output});
 }
 
 // ===========================================================================
@@ -1580,9 +1849,9 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                          64 * 12});
       auto b = g.WeightChannel(ip_emb_pre_b_, static_cast<uint32_t>(N),
                                static_cast<uint32_t>(64 * embedding_dense_size_));
-      dml::Expression y = dml::Gemm(x, w, dml::NullOpt,
+      dml::Expression y = dml::Gemm(x, w, b,
                                     DML_MATRIX_TRANSFORM_NONE,
-                                    DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
+                                    DML_MATRIX_TRANSFORM_TRANSPOSE);
       pre_compiled_.emplace(
           N, g.Compile({y}, {(uint64_t)N * 64 * embedding_dense_size_ *
                                  sizeof(DataType)}));
@@ -1631,7 +1900,7 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
           {1, 1, static_cast<uint32_t>(embedding_ffn_dff_),
            static_cast<uint32_t>(embedding_op_size_)});
       auto ffn1_b = g.WeightChannel(ip_emb_ffn_d1_b_, tokens, static_cast<uint32_t>(embedding_ffn_dff_));
-      auto ffn2_w = g.Weight(
+      auto f2w = g.Weight(
           ip_emb_ffn_d2_w_,
           {1, 1, static_cast<uint32_t>(embedding_op_size_),
            static_cast<uint32_t>(embedding_ffn_dff_)});
@@ -1639,11 +1908,11 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       auto ffn_ln_g = g.WeightChannel(ip_emb_ffn_ln_g_, tokens, static_cast<uint32_t>(embedding_op_size_));
       auto ffn_ln_b = g.WeightChannel(ip_emb_ffn_ln_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
       dml::Expression ffn1 =
-          dml::Gemm(pre_ln, ffn1_w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                    DML_MATRIX_TRANSFORM_TRANSPOSE) + ffn1_b;
+          dml::Gemm(pre_ln, ffn1_w, ffn1_b, DML_MATRIX_TRANSFORM_NONE,
+                    DML_MATRIX_TRANSFORM_TRANSPOSE);
       ffn1 = ActivationExpr<DataType>(activations_.ffn_activation, ffn1);
       dml::Expression ffn2 =
-          dml::Gemm(ffn1, ffn2_w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+          dml::Gemm(ffn1, f2w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
                     DML_MATRIX_TRANSFORM_TRANSPOSE);
       const float alpha =
           static_cast<float>(pow(2.0 * encoder_weights_.size(), -0.25));
@@ -1661,10 +1930,10 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                                     static_cast<uint32_t>(body_input_c)});
       auto b = g.WeightChannel(ip_emb_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
       dml::Expression g0 =
-          dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+          dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
                     DML_MATRIX_TRANSFORM_TRANSPOSE);
-      dml::Expression y = g0 + b;
-      y = ActivationExpr<DataType>(activations_.default_activation, y);
+      dml::Expression y =
+          ActivationExpr<DataType>(activations_.default_activation, g0);
       if (has_gating_) {
         // ip_mult_gate/ip_add_gate are a [channels][64] matrix, not a
         // per-channel vector: BLAS reads ip_mult_gate[channel * 64 + square].
@@ -1698,10 +1967,8 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   }
 }
 
-std::vector<BodyDump>& BodyDumps() {
-  static std::vector<BodyDump> dumps;
-  return dumps;
-}
+// #835 stage 7: the old process-global BodyDumps() registry is gone;
+// stage_dump appends to the recording scope's owning network vector.
 
 template <typename DataType>
 void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
@@ -1760,48 +2027,9 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                       input_size + kNumPosEncodingChannels, 0, input,
                       pos_encoding_, scratch);
 
-    auto it = compiled_.find(N);
-    if (it == compiled_.end()) {
-      GraphFactory<DataType> g(scope.ctx());
-      auto x = g.Input({1, 1, tokens, static_cast<uint32_t>(body_input_c)});
-      auto w = g.Weight(ip_emb_w_, {1, 1, static_cast<uint32_t>(embedding_op_size_),
-                                    static_cast<uint32_t>(body_input_c)});
-      auto b = g.WeightChannel(ip_emb_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-      dml::Expression g0 =
-          dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                    DML_MATRIX_TRANSFORM_TRANSPOSE);
-      dml::Expression y = g0 + b;
-      y = ActivationExpr<DataType>(activations_.default_activation, y);
-      if (has_gating_) {
-        // ip_mult_gate/ip_add_gate are a [channels][64] matrix, not a
-        // per-channel vector: BLAS reads ip_mult_gate[channel * 64 + square].
-        // WeightChannel's {0, 0, 0, 1} strides map element (row, c) to offset
-        // c, so every square got the same channel value -- the first C of
-        // C * 64 weights -- and a real net's embedding came out 39% wrong
-        // before any encoder ran. Viewing both operands as [N, 1, 64, C] and
-        // striding the gate {0, 0, 1, 64} lands (n, s, c) on c * 64 + s, and
-        // repeats the same gate for every position in the batch.
-        //
-        // No synthetic parity net populates these tensors, so has_gating_ was
-        // false throughout the suite and this path never executed in a test.
-        const uint32_t gate_c = static_cast<uint32_t>(embedding_op_size_);
-        const uint32_t gate_n = static_cast<uint32_t>(N);
-        auto mult = g.WeightStrided(ip_mult_gate_, {gate_n, 1, 64, gate_c},
-                                    {0, 0, 1, 64});
-        auto add = g.WeightStrided(ip_add_gate_, {gate_n, 1, 64, gate_c},
-                                   {0, 0, 1, 64});
-        auto gated = GraphFactory<DataType>::ReinterpretView(
-                         y, {gate_n, 1, 64, gate_c}) * mult + add;
-        y = GraphFactory<DataType>::ReinterpretView(
-            gated, {1, 1, tokens, gate_c});
-      }
-      it = compiled_.emplace(
-               N, g.Compile({y}, {(uint64_t)tokens * embedding_op_size_ *
-                                      sizeof(DataType)}))
-               .first;
-    }
-    DispatchOp<DataType>(scope, it->second, scratch, buffer2, buffer2,
-                         {output});
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, "attention-body embedding"),
+                         scratch, buffer2, buffer2, {output});
   } else {
     // PE_DENSE: pos_info slice gemm, concat, embedding gemm + LN, gating,
     // embedding FFN, LN -- one graph per N, with the preprocess kernels in
@@ -1811,103 +2039,18 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
     DmlPtr nhwc = scratch;      // reused: [N, 64, 112+dense]
     record_preprocess(2, 12, 768, 0, input, pos_encoding_, pos_info);
 
-    {
-      auto it = pre_compiled_.find(N);
-      if (it == pre_compiled_.end()) {
-        GraphFactory<DataType> g(scope.ctx());
-        auto x = g.Input({1, 1, static_cast<uint32_t>(N), 64 * 12});
-        auto w = g.Weight(ip_emb_pre_w_,
-                          {1, 1, static_cast<uint32_t>(64 * embedding_dense_size_),
-                           64 * 12});
-        auto b = g.WeightChannel(ip_emb_pre_b_, static_cast<uint32_t>(N),
-                         static_cast<uint32_t>(64 * embedding_dense_size_));
-        dml::Expression y = dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                                      DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
-        it = pre_compiled_.emplace(
-                 N, g.Compile({y}, {(uint64_t)N * 64 * embedding_dense_size_ *
-                                        sizeof(DataType)}))
-                 .first;
-      }
-      DispatchOp<DataType>(scope, it->second, pos_info, buffer2, buffer2,
-                           {pre_out});
-    }
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(pre_compiled_, N, "PE_DENSE pre-gemm"),
+                         pos_info, buffer2, buffer2, {pre_out});
 
     record_preprocess(1, static_cast<uint32_t>(embedding_dense_size_),
                       static_cast<uint32_t>(body_input_c),
                       static_cast<uint32_t>(64 * embedding_dense_size_), input,
                       pre_out, nhwc);
 
-    {
-      auto it = compiled_.find(N);
-      if (it == compiled_.end()) {
-        GraphFactory<DataType> g(scope.ctx());
-        auto x = g.Input({1, 1, tokens, static_cast<uint32_t>(body_input_c)});
-        auto w = g.Weight(ip_emb_w_, {1, 1, static_cast<uint32_t>(embedding_op_size_),
-                                      static_cast<uint32_t>(body_input_c)});
-        auto b = g.WeightChannel(ip_emb_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-        auto ln_g = g.WeightChannel(ip_emb_ln_g_, tokens, static_cast<uint32_t>(embedding_op_size_));
-        auto ln_b = g.WeightChannel(ip_emb_ln_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-        dml::Expression emb =
-            dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                      DML_MATRIX_TRANSFORM_TRANSPOSE);
-        dml::Expression bias_b = b;
-        // LayerNorm with the previous gemm's bias fused: activation is the
-        // net's default (RELU/MISH), matching the SYCL embedding LN.
-        dml::Expression pre_ln = LayerNormExpr<DataType>(emb, &bias_b, nullptr, ln_g, ln_b, 1.0f, 1e-3f,
-            activations_.default_activation);
-        if (has_gating_) {
-          // ip_mult_gate/ip_add_gate are a [channels][64] matrix, not a
-          // per-channel vector: BLAS reads ip_mult_gate[channel * 64 + square].
-          // WeightChannel's {0, 0, 0, 1} strides map element (row, c) to offset
-          // c, so every square got the same channel value -- the first C of
-          // C * 64 weights -- and a real net's embedding came out 39% wrong
-          // before any encoder ran. Viewing both operands as [N, 1, 64, C] and
-          // striding the gate {0, 0, 1, 64} lands (n, s, c) on c * 64 + s, and
-          // repeats the same gate for every position in the batch.
-          //
-          // No synthetic parity net populates these tensors, so has_gating_ was
-          // false throughout the suite and this path never executed in a test.
-          const uint32_t gate_c = static_cast<uint32_t>(embedding_op_size_);
-          const uint32_t gate_n = static_cast<uint32_t>(N);
-          auto mult = g.WeightStrided(ip_mult_gate_, {gate_n, 1, 64, gate_c},
-                                      {0, 0, 1, 64});
-          auto add = g.WeightStrided(ip_add_gate_, {gate_n, 1, 64, gate_c},
-                                     {0, 0, 1, 64});
-          auto gated = GraphFactory<DataType>::ReinterpretView(
-                           pre_ln, {gate_n, 1, 64, gate_c}) * mult + add;
-          pre_ln = GraphFactory<DataType>::ReinterpretView(
-              gated, {1, 1, tokens, gate_c});
-        }
-        auto ffn1_w = g.Weight(
-            ip_emb_ffn_d1_w_,
-            {1, 1, static_cast<uint32_t>(embedding_ffn_dff_),
-             static_cast<uint32_t>(embedding_op_size_)});
-        auto ffn1_b = g.WeightChannel(ip_emb_ffn_d1_b_, tokens, static_cast<uint32_t>(embedding_ffn_dff_));
-        auto ffn2_w = g.Weight(
-            ip_emb_ffn_d2_w_,
-            {1, 1, static_cast<uint32_t>(embedding_op_size_),
-             static_cast<uint32_t>(embedding_ffn_dff_)});
-        auto ffn2_b = g.WeightChannel(ip_emb_ffn_d2_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-        auto ffn_ln_g = g.WeightChannel(ip_emb_ffn_ln_g_, tokens, static_cast<uint32_t>(embedding_op_size_));
-        auto ffn_ln_b = g.WeightChannel(ip_emb_ffn_ln_b_, tokens, static_cast<uint32_t>(embedding_op_size_));
-        dml::Expression ffn1 =
-            dml::Gemm(pre_ln, ffn1_w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                      DML_MATRIX_TRANSFORM_TRANSPOSE) + ffn1_b;
-        ffn1 = ActivationExpr<DataType>(activations_.ffn_activation, ffn1);
-        dml::Expression ffn2 =
-            dml::Gemm(ffn1, ffn2_w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                      DML_MATRIX_TRANSFORM_TRANSPOSE);
-        const float alpha =
-            static_cast<float>(pow(2.0 * encoder_weights_.size(), -0.25));
-        dml::Expression out = LayerNormExpr<DataType>(ffn2, &ffn2_b, &pre_ln, ffn_ln_g, ffn_ln_b, alpha, 1e-3f,
-            ACTIVATION_NONE);
-        it = compiled_.emplace(
-            N, g.Compile({out}, {(uint64_t)tokens * embedding_op_size_ *
-                                     sizeof(DataType)})).first;
-      }
-      DispatchOp<DataType>(scope, it->second, nhwc, buffer2, buffer2,
-                           {output});
-    }
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, "PE_DENSE embedding"),
+                         nhwc, buffer2, buffer2, {output});
   }
 
   auto stage_dump = [&](const std::string& stage, DmlPtr src) {
@@ -1929,7 +2072,7 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     list->ResourceBarrier(1, &b);
-    BodyDumps().push_back(std::move(d));
+    if (scope.body_dumps) scope.body_dumps->push_back(std::move(d));
   };
 
   stage_dump("emb", output);
@@ -1972,12 +2115,23 @@ EncoderBlock<DataType>::EncoderBlock(
                     ? static_cast<int>(mha.q_w.size()) / size
                     : 0;
 
-  mha_q_w_ = uploader.Add(mha.q_w);
-  mha_q_b_ = uploader.Add(mha.q_b);
-  mha_k_w_ = uploader.Add(mha.k_w);
-  mha_k_b_ = uploader.Add(mha.k_b);
-  mha_v_w_ = uploader.Add(mha.v_w);
-  mha_v_b_ = uploader.Add(mha.v_b);
+  if (!is_kda_ && !mha.q_w.empty()) {
+    std::vector<float> qkv_w;
+    qkv_w.reserve(mha.q_w.size() + mha.k_w.size() + mha.v_w.size());
+    qkv_w.insert(qkv_w.end(), mha.q_w.begin(), mha.q_w.end());
+    qkv_w.insert(qkv_w.end(), mha.k_w.begin(), mha.k_w.end());
+    qkv_w.insert(qkv_w.end(), mha.v_w.begin(), mha.v_w.end());
+    mha_qkv_w_ = uploader.Add(qkv_w);
+
+    if (!mha.q_b.empty()) {
+      std::vector<float> qkv_b;
+      qkv_b.reserve(mha.q_b.size() + mha.k_b.size() + mha.v_b.size());
+      qkv_b.insert(qkv_b.end(), mha.q_b.begin(), mha.q_b.end());
+      qkv_b.insert(qkv_b.end(), mha.k_b.begin(), mha.k_b.end());
+      qkv_b.insert(qkv_b.end(), mha.v_b.begin(), mha.v_b.end());
+      mha_qkv_b_ = uploader.Add(qkv_b);
+    }
+  }
   mha_dense_w_ = uploader.Add(mha.dense_w);
   mha_dense_b_ = uploader.Add(mha.dense_b);
   ln1_gammas_ = uploader.Add(cpu_weights.ln1_gammas);
@@ -2008,24 +2162,108 @@ EncoderBlock<DataType>::EncoderBlock(
   }
 
   if (is_kda_) {
-    kda_q_w_ = uploader.Add(kda.q_w);
-    kda_q_b_ = uploader.Add(kda.q_b);
-    kda_k_w_ = uploader.Add(kda.k_w);
-    kda_k_b_ = uploader.Add(kda.k_b);
-    kda_v_w_ = uploader.Add(kda.v_w);
-    kda_v_b_ = uploader.Add(kda.v_b);
+    const size_t q_w_size = kda.q_w.size();
+    const size_t k_w_size = kda.k_w.size();
+    const size_t v_w_size = kda.v_w.size();
+    if (q_w_size > 0 && k_w_size > 0 && v_w_size > 0) {
+      std::vector<float> qkv_w;
+      qkv_w.reserve(q_w_size + k_w_size + v_w_size);
+      qkv_w.insert(qkv_w.end(), kda.q_w.begin(), kda.q_w.end());
+      qkv_w.insert(qkv_w.end(), kda.k_w.begin(), kda.k_w.end());
+      qkv_w.insert(qkv_w.end(), kda.v_w.begin(), kda.v_w.end());
+      kda_qkv_w_ = uploader.Add(qkv_w);
+
+      std::vector<float> qkv_b;
+      qkv_b.reserve(kda.q_b.size() + kda.k_b.size() + kda.v_b.size());
+      qkv_b.insert(qkv_b.end(), kda.q_b.begin(), kda.q_b.end());
+      qkv_b.insert(qkv_b.end(), kda.k_b.begin(), kda.k_b.end());
+      qkv_b.insert(qkv_b.end(), kda.v_b.begin(), kda.v_b.end());
+      kda_qkv_b_ = uploader.Add(qkv_b);
+    } else {
+      kda_q_w_ = uploader.Add(kda.q_w);
+      kda_q_b_ = uploader.Add(kda.q_b);
+      kda_k_w_ = uploader.Add(kda.k_w);
+      kda_k_b_ = uploader.Add(kda.k_b);
+      kda_v_w_ = uploader.Add(kda.v_w);
+      kda_v_b_ = uploader.Add(kda.v_b);
+    }
+    const size_t gr = kda.gate_rank;
+    const size_t KD = kda.key_dim * encoder_heads_;
+    const size_t VD = kda.value_dim * encoder_heads_;
+    const size_t emb = embedding_op_size_;
+
     kda_decay_a_w_ = uploader.Add(kda.decay_a_w);
     kda_decay_a_b_ = uploader.Add(kda.decay_a_b);
     kda_decay_b_w_ = uploader.Add(kda.decay_b_w);
     kda_decay_b_b_ = uploader.Add(kda.decay_b_b);
+
+    if (!kda.decay_a_w.empty() && !kda.decay_b_w.empty() &&
+        kda.decay_a_w.size() == gr * emb &&
+        kda.decay_b_w.size() == KD * gr) {
+      std::vector<float> decay_w(KD * emb, 0.0f);
+      for (size_t k = 0; k < KD; ++k) {
+        for (size_t r = 0; r < gr; ++r) {
+          const double bw = kda.decay_b_w[k * gr + r];
+          for (size_t m = 0; m < emb; ++m) {
+            decay_w[k * emb + m] +=
+                static_cast<float>(bw * kda.decay_a_w[r * emb + m]);
+          }
+        }
+      }
+      kda_decay_w_ = uploader.Add(decay_w);
+
+      std::vector<float> decay_b(KD, 0.0f);
+      for (size_t k = 0; k < KD; ++k) {
+        double sum = !kda.decay_b_b.empty() ? kda.decay_b_b[k] : 0.0;
+        if (!kda.decay_a_b.empty()) {
+          for (size_t r = 0; r < gr; ++r) {
+            sum += static_cast<double>(kda.decay_b_w[k * gr + r]) *
+                   static_cast<double>(kda.decay_a_b[r]);
+          }
+        }
+        decay_b[k] = static_cast<float>(sum);
+      }
+      kda_decay_b_ = uploader.Add(decay_b);
+    }
+
     kda_beta_w_ = uploader.Add(kda.beta_w);
     kda_beta_b_ = uploader.Add(kda.beta_b);
     kda_a_log_ = uploader.Add(kda.a_log);
     kda_dt_bias_ = uploader.Add(kda.dt_bias);
+
     kda_gate_a_w_ = uploader.Add(kda.gate_a_w);
     kda_gate_a_b_ = uploader.Add(kda.gate_a_b);
     kda_gate_b_w_ = uploader.Add(kda.gate_b_w);
     kda_gate_b_b_ = uploader.Add(kda.gate_b_b);
+
+    if (kda.output_gate && !kda.gate_a_w.empty() && !kda.gate_b_w.empty() &&
+        kda.gate_a_w.size() == gr * emb &&
+        kda.gate_b_w.size() == VD * gr) {
+      std::vector<float> gate_w(VD * emb, 0.0f);
+      for (size_t v = 0; v < VD; ++v) {
+        for (size_t r = 0; r < gr; ++r) {
+          const double bw = kda.gate_b_w[v * gr + r];
+          for (size_t m = 0; m < emb; ++m) {
+            gate_w[v * emb + m] +=
+                static_cast<float>(bw * kda.gate_a_w[r * emb + m]);
+          }
+        }
+      }
+      kda_gate_w_ = uploader.Add(gate_w);
+
+      std::vector<float> gate_b(VD, 0.0f);
+      for (size_t v = 0; v < VD; ++v) {
+        double sum = !kda.gate_b_b.empty() ? kda.gate_b_b[v] : 0.0;
+        if (!kda.gate_a_b.empty()) {
+          for (size_t r = 0; r < gr; ++r) {
+            sum += static_cast<double>(kda.gate_b_w[v * gr + r]) *
+                   static_cast<double>(kda.gate_a_b[r]);
+          }
+        }
+        gate_b[v] = static_cast<float>(sum);
+      }
+      kda_gate_b_ = uploader.Add(gate_b);
+    }
     kda_out_norm_gammas_ = uploader.Add(kda.out_norm_gammas);
     kda_dense_w_ = uploader.Add(kda.dense_w);
     kda_dense_b_ = uploader.Add(kda.dense_b);
@@ -2060,6 +2298,8 @@ EncoderBlock<DataType>::EncoderBlock(
     }
     kda_recurrence_ = std::make_unique<KdaRecurrenceLayer>(
         ctx.device(), fp16, kda_key_dim_, kda_value_dim_);
+    kda_rms_gate_layer_ =
+        std::make_unique<KdaRmsGateLayer>(ctx.device(), fp16);
     if (kda_local_conv_) {
       kda_local_conv_layer_ =
           std::make_unique<KdaLocalConvLayer>(ctx.device(), fp16);
@@ -2095,63 +2335,7 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   // -- keep those in sync. The LN/FFN tails no longer can drift: both paths
   // call BuildKdaTails/BuildMhaTails.
   if (is_kda_) {
-    const uint32_t tokens = N * 64;
-    const uint32_t max_tokens = max_batch_size_ * 64;
-    const uint32_t KD = encoder_heads_ * kda_key_dim_;
-    const uint32_t VD = encoder_heads_ * kda_value_dim_;
-    const uint32_t gr = kda_gate_rank_;
-    const uint32_t emb = embedding_op_size_;
-    const size_t elem = sizeof(DataType);
-    if (!kda_proj_compiled_.count(N)) {
-      GraphFactory<DataType> g(scope.ctx());
-      auto x = g.Input({1, 1, tokens, emb});
-      auto gemm_bias =
-          [&](const DmlPtr& w, const DmlPtr& b, uint32_t out_c,
-              ActivationFunction act) {
-            auto we = g.Weight(w, {1, 1, out_c, emb});
-            auto be = g.WeightChannel(b, tokens, out_c);
-            dml::Expression y =
-                dml::Gemm(x, we, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                          DML_MATRIX_TRANSFORM_TRANSPOSE) + be;
-            return ActivationExpr<DataType>(act, y);
-          };
-      ActivationFunction silu_or_none =
-          kda_qkv_silu_ ? ACTIVATION_SWISH : ACTIVATION_NONE;
-      dml::Expression qe = gemm_bias(kda_q_w_, kda_q_b_, KD, silu_or_none);
-      dml::Expression ke = gemm_bias(kda_k_w_, kda_k_b_, KD, silu_or_none);
-      dml::Expression ve = gemm_bias(kda_v_w_, kda_v_b_, VD, silu_or_none);
-      dml::Expression decay_hidden =
-          gemm_bias(kda_decay_a_w_, kda_decay_a_b_, gr, ACTIVATION_NONE);
-      dml::Expression raw_decay_e = [&] {
-        auto w = g.Weight(kda_decay_b_w_, {1, 1, KD, gr});
-        auto b = g.WeightChannel(kda_decay_b_b_, tokens, KD);
-        return dml::Gemm(decay_hidden, w, dml::NullOpt,
-                         DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
-      }();
-      std::vector<dml::Expression> outs{qe, ke, ve, raw_decay_e};
-      std::vector<uint64_t> out_bytes{
-          (uint64_t)tokens * KD * elem, (uint64_t)tokens * KD * elem,
-          (uint64_t)tokens * VD * elem, (uint64_t)tokens * KD * elem};
-      if (kda_output_gate_) {
-        dml::Expression gate_hidden_e =
-            gemm_bias(kda_gate_a_w_, kda_gate_a_b_, gr, ACTIVATION_NONE);
-        dml::Expression gate_e = [&] {
-          auto w = g.Weight(kda_gate_b_w_, {1, 1, VD, gr});
-          auto b = g.WeightChannel(kda_gate_b_b_, tokens, VD);
-          return dml::Gemm(gate_hidden_e, w, dml::NullOpt,
-                           DML_MATRIX_TRANSFORM_NONE,
-                           DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
-        }();
-        outs.push_back(gate_e);
-        out_bytes.push_back((uint64_t)tokens * VD * elem);
-      }
-      dml::Expression beta_e =
-          gemm_bias(kda_beta_w_, kda_beta_b_, encoder_heads_, ACTIVATION_NONE);
-      outs.push_back(beta_e);
-      out_bytes.push_back((uint64_t)tokens * encoder_heads_ * elem);
-      kda_proj_compiled_.emplace(N, g.Compile(outs, out_bytes));
-    }
+    BuildKdaProj(N, scope);
     BuildKdaTails(N, scope);
     return;
   }
@@ -2163,37 +2347,7 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   const uint32_t tokens = N * 64;
   const uint32_t B = (uint32_t)N * H;
   const size_t elem = sizeof(DataType);
-  if (!mha_qkv_compiled_.count(N)) {
-    GraphFactory<DataType> g(scope.ctx());
-    auto x = g.Input({1, 1, tokens, d_model});
-    auto gemm_bias = [&](const DmlPtr& w, const DmlPtr& b, uint32_t out_c) {
-      auto we = g.Weight(w, {1, 1, out_c, (uint32_t)embedding_op_size_});
-      auto be = g.WeightChannel(b, tokens, out_c);
-      return dml::Gemm(x, we, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                       DML_MATRIX_TRANSFORM_TRANSPOSE) + be;
-    };
-    dml::Expression qe = gemm_bias(mha_q_w_, mha_q_b_, d_model);
-    dml::Expression ke = gemm_bias(mha_k_w_, mha_k_b_, d_model);
-    dml::Expression ve = gemm_bias(mha_v_w_, mha_v_b_, d_model);
-    // Always-FP32 MHA core (agora thread 19 #488-#493): q/k/v feed
-    // mha_transpose_ next, which is now compiled fp16=false unconditionally
-    // (see its construction below) to sidestep the FXC SM5.1
-    // StructuredBuffer<half>-via-root-descriptor stride hazard already fixed
-    // 4 times elsewhere this campaign (kda_recurrence, layer_norm,
-    // policy_finalize, PE_DENSE embedding). Casting here fuses into this
-    // graph's existing GEMMs -- zero extra dispatch, same pattern as
-    // EvalKda's kda_proj_compiled_ `to_rec`. In a fp32 network DataType is
-    // already float, so this is a no-op float->float cast.
-    const size_t rec_elem = sizeof(float);
-    auto to_rec = [&](dml::Expression e) {
-      return fp16_ ? dml::Cast(e, DML_TENSOR_DATA_TYPE_FLOAT32) : e;
-    };
-    mha_qkv_compiled_.emplace(
-        N, g.Compile({to_rec(qe), to_rec(ke), to_rec(ve)},
-                     {(uint64_t)tokens * d_model * rec_elem,
-                      (uint64_t)tokens * d_model * rec_elem,
-                      (uint64_t)tokens * d_model * rec_elem}));
-  }
+  BuildMhaProj(N, scope);
   if (!mha_attn_compiled_.count(N)) {
     GraphFactory<DataType> g(scope.ctx());
     // qt/kt/vt are genuinely float32 in memory now (see mha_qkv_compiled_'s
@@ -2239,10 +2393,10 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       auto d1w = g2.Weight(smol_dense1_w_,
                            {1, 1, (uint32_t)smol_dense_1_size_,
                             (uint32_t)(64 * smol_compress_size_)});
-      auto d1 = dml::Gemm(comp2, d1w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                          DML_MATRIX_TRANSFORM_TRANSPOSE);
       auto d1b = g2.WeightChannel(smol_dense1_b_, (uint32_t)N,
                                   (uint32_t)smol_dense_1_size_);
+      auto d1 = dml::Gemm(comp2, d1w, d1b, DML_MATRIX_TRANSFORM_NONE,
+                          DML_MATRIX_TRANSFORM_TRANSPOSE);
       auto sln1g = g2.WeightChannel(smol_ln1_gammas_, (uint32_t)N,
                                     (uint32_t)smol_dense_1_size_);
       auto sln1b = g2.WeightChannel(smol_ln1_betas_, (uint32_t)N,
@@ -2253,7 +2407,7 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       // (network_blas.cc EncodeLayer). Applying it afterwards was invisible
       // while every smolgen parity net used ACTIVATION_DEFAULT (identity).
       auto dense1 =
-          ActivationExpr<DataType>(smolgen_activation_, d1 + d1b);
+          ActivationExpr<DataType>(smolgen_activation_, d1);
       const uint32_t ln_axes1[] = {3};
       const dml::Span<const uint32_t> ln_axis1(ln_axes1, 1);
       const auto sz1 = dense1.Impl()->GetOutputDesc().sizes;
@@ -2279,10 +2433,10 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       auto d2w = g3.Weight(smol_dense2_w_,
                            {1, 1, (uint32_t)smol_dense_2_size_,
                             (uint32_t)smol_dense_1_size_});
-      auto d2 = dml::Gemm(d1_in, d2w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                          DML_MATRIX_TRANSFORM_TRANSPOSE);
       auto d2b = g3.WeightChannel(smol_dense2_b_, (uint32_t)N,
                                   (uint32_t)smol_dense_2_size_);
+      auto d2 = dml::Gemm(d1_in, d2w, d2b, DML_MATRIX_TRANSFORM_NONE,
+                          DML_MATRIX_TRANSFORM_TRANSPOSE);
       auto sln2g = g3.WeightChannel(smol_ln2_gammas_, (uint32_t)N,
                                     (uint32_t)smol_dense_2_size_);
       auto sln2b = g3.WeightChannel(smol_ln2_betas_, (uint32_t)N,
@@ -2290,7 +2444,7 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       // Same ordering as dense1 above; this activation was missing
       // entirely, which the identity-activation parity nets could not see.
       auto dense2 =
-          ActivationExpr<DataType>(smolgen_activation_, d2 + d2b);
+          ActivationExpr<DataType>(smolgen_activation_, d2);
       const uint32_t ln_axes2[] = {3};
       const dml::Span<const uint32_t> ln_axis2(ln_axes2, 1);
       const auto sz2 = dense2.Impl()->GetOutputDesc().sizes;
@@ -2338,26 +2492,18 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
       }
     }
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    dml::Expression logits = dml::Gemm(
-        qt_in, kt_in, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-        DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale);
-
-    // Only smolgen blocks have a per-(batch, head) attention bias. Declaring
-    // the Extra input unconditionally made every non-smolgen MHA block add a
-    // tensor that EvalMha binds as a default-constructed DmlPtr -- a
-    // DML_BUFFER_BINDING with a null resource -- so the logits picked up
-    // whatever that resolved to. That is the ~2e-2 drift the MhaMlh and
-    // KdaMha parity nets showed: both build their MHA encoder without
-    // smolgen weights, while every real net that reaches this path has them.
-    if (has_smolgen_) {
-      // bias_in stays native DataType width -- it comes from
-      // mha_smolbias_compiled_, a separate graph untouched by this change --
-      // but logits is now float32 (qt_in/kt_in are), so the two dtypes must
-      // match before the add. Upcast fuses into this same graph.
-      auto bias_in = g.Extra({(uint32_t)B, 1, 64, 64});
-      logits = logits + (fp16_ ? dml::Cast(bias_in, DML_TENSOR_DATA_TYPE_FLOAT32)
-                                : bias_in);
-    }
+    dml::Expression logits = [&] {
+      if (has_smolgen_) {
+        auto bias_in = g.Extra({(uint32_t)B, 1, 64, 64});
+        dml::Expression be =
+            fp16_ ? dml::Cast(bias_in, DML_TENSOR_DATA_TYPE_FLOAT32) : bias_in;
+        return dml::Gemm(qt_in, kt_in, be, DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale, 1.0f);
+      } else {
+        return dml::Gemm(qt_in, kt_in, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE, softmax_scale);
+      }
+    }();
     const uint32_t softmax_axes[] = {3};
     const dml::Span<const uint32_t> softmax_axis(softmax_axes, 1);
     // Native DML softmax over axis 3 (ACTIVATION_SOFTMAX1), replacing an
@@ -2389,6 +2535,112 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   BuildMhaTails(N, scope);
 }
 
+template <typename DataType>
+void EncoderBlock<DataType>::BuildKdaProj(int N, DmlExecScope& scope) {
+  if (kda_proj_compiled_.count(N)) return;
+
+  const uint32_t tokens = N * 64;
+  const uint32_t KD = encoder_heads_ * kda_key_dim_;
+  const uint32_t VD = encoder_heads_ * kda_value_dim_;
+  const uint32_t gr = kda_gate_rank_;
+  const uint32_t emb = embedding_op_size_;
+  const size_t elem = sizeof(DataType);
+
+  GraphFactory<DataType> g(scope.ctx());
+  auto x = g.Input({1, 1, tokens, emb});
+  auto gemm_bias =
+      [&](const DmlPtr& w, const DmlPtr& b, uint32_t out_c,
+          ActivationFunction act) {
+        auto we = g.Weight(w, {1, 1, out_c, emb});
+        auto be = g.WeightChannel(b, tokens, out_c);
+        dml::Expression y =
+            dml::Gemm(x, we, be, DML_MATRIX_TRANSFORM_NONE,
+                      DML_MATRIX_TRANSFORM_TRANSPOSE);
+        return ActivationExpr<DataType>(act, y);
+      };
+  ActivationFunction silu_or_none =
+      kda_qkv_silu_ ? ACTIVATION_SWISH : ACTIVATION_NONE;
+
+  std::vector<dml::Expression> outs;
+  std::vector<uint64_t> out_bytes;
+
+  if (kda_qkv_w_) {
+    const uint32_t qkv_channels = 2 * KD + VD;
+    dml::Expression qkv_e =
+        gemm_bias(kda_qkv_w_, kda_qkv_b_, qkv_channels, silu_or_none);
+    outs.push_back(qkv_e);
+    out_bytes.push_back((uint64_t)tokens * qkv_channels * elem);
+  } else {
+    dml::Expression qe = gemm_bias(kda_q_w_, kda_q_b_, KD, silu_or_none);
+    dml::Expression ke = gemm_bias(kda_k_w_, kda_k_b_, KD, silu_or_none);
+    dml::Expression ve = gemm_bias(kda_v_w_, kda_v_b_, VD, silu_or_none);
+    outs.push_back(qe);
+    outs.push_back(ke);
+    outs.push_back(ve);
+    out_bytes.push_back((uint64_t)tokens * KD * elem);
+    out_bytes.push_back((uint64_t)tokens * KD * elem);
+    out_bytes.push_back((uint64_t)tokens * VD * elem);
+  }
+
+  // At low batches (N <= 4), dispatch latency and GPU memory roundtrips
+  // dominate, so collapsing W_b * W_a into a single GEMM was expected to
+  // save ~0.3-0.6ms per eval. Honest status (agora thread 19 #830 follow-up):
+  // six interleaved paired backendbench runs on 2026-09-13 could NOT separate
+  // the effect from noise (b1 pair-sign 3/3, b4 1/5; the b8 control rung,
+  // where this flag cannot have any effect, drifted +/-0.35ms with systematic
+  // order bias). Mechanism argues for it; the instrument on this box has not
+  // confirmed it. Treat the numbers as expectation, not measurement.
+  // At higher batches (N > 4), compute throughput dominates over latency,
+  // so the rank-bottleneck (fewer total arithmetic FLOPs) is faster.
+  const bool use_collapsed = (N <= 4) && kda_decay_w_;
+  if (use_collapsed) {
+    dml::Expression raw_decay_e =
+        gemm_bias(kda_decay_w_, kda_decay_b_, KD, ACTIVATION_NONE);
+    outs.push_back(raw_decay_e);
+    out_bytes.push_back((uint64_t)tokens * KD * elem);
+  } else {
+    dml::Expression decay_hidden =
+        gemm_bias(kda_decay_a_w_, kda_decay_a_b_, gr, ACTIVATION_NONE);
+    dml::Expression raw_decay_e = [&] {
+      auto w = g.Weight(kda_decay_b_w_, {1, 1, KD, gr});
+      auto b = g.WeightChannel(kda_decay_b_b_, tokens, KD);
+      return dml::Gemm(decay_hidden, w, b, DML_MATRIX_TRANSFORM_NONE,
+                       DML_MATRIX_TRANSFORM_TRANSPOSE);
+    }();
+    outs.push_back(raw_decay_e);
+    out_bytes.push_back((uint64_t)tokens * KD * elem);
+  }
+
+  if (kda_output_gate_) {
+    const bool use_gate_collapsed = (N <= 4) && kda_gate_w_;
+    if (use_gate_collapsed) {
+      dml::Expression gate_e =
+          gemm_bias(kda_gate_w_, kda_gate_b_, VD, ACTIVATION_NONE);
+      outs.push_back(gate_e);
+      out_bytes.push_back((uint64_t)tokens * VD * elem);
+    } else {
+      dml::Expression gate_hidden_e =
+          gemm_bias(kda_gate_a_w_, kda_gate_a_b_, gr, ACTIVATION_NONE);
+      dml::Expression gate_e = [&] {
+        auto w = g.Weight(kda_gate_b_w_, {1, 1, VD, gr});
+        auto b = g.WeightChannel(kda_gate_b_b_, tokens, VD);
+        return dml::Gemm(gate_hidden_e, w, b,
+                         DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE);
+      }();
+      outs.push_back(gate_e);
+      out_bytes.push_back((uint64_t)tokens * VD * elem);
+    }
+  }
+
+  dml::Expression beta_e =
+      gemm_bias(kda_beta_w_, kda_beta_b_, encoder_heads_, ACTIVATION_NONE);
+  outs.push_back(beta_e);
+  out_bytes.push_back((uint64_t)tokens * encoder_heads_ * elem);
+
+  kda_proj_compiled_.emplace(N, g.Compile(outs, out_bytes));
+}
+
 // The LN/FFN tail of an encoder block, split at its two LayerNorms.
 //
 // Each half is a pure GEMM graph (DirectML's meta-commands are good at
@@ -2407,25 +2659,15 @@ void EncoderBlock<DataType>::BuildKdaTails(int N, DmlExecScope& scope) {
   const uint32_t emb = embedding_op_size_;
   const size_t elem = sizeof(DataType);
 
-  // 1: KDA output norm + gate + dense projection -> raw gemm. The dense
-  // bias, the alpha scale and the block-input skip all belong to the fused
-  // LayerNorm that follows, so they are absent here.
+  // 1: Dense projection -> pure GEMM. RMSNorm and Sigmoid gate are fused into
+  // the preceding HLSL KdaRmsGateLayer dispatch, so this graph compiles to a
+  // single DirectML vendor GEMM meta-command with zero elementwise node overhead.
   if (!kda_tail1_compiled_.count(N)) {
     GraphFactory<DataType> g(scope.ctx());
-    auto mixed_in = g.Input({1, 1, tokens, VD});
-    dml::Expression normed = mixed_in;
-    if (kda_output_rms_norm_) {
-      auto gammas = g.WeightChannel(kda_out_norm_gammas_, tokens, VD);
-      normed = RmsNormExpr<DataType>(normed, gammas, kda_rms_norm_epsilon_);
-    }
-    if (kda_output_gate_) {
-      // Gate applies after the RMS norm on purpose (they do not commute).
-      auto gate_in = g.Input2({1, 1, tokens, VD});
-      normed = normed * dml::ActivationSigmoid(gate_in);
-    }
+    auto normed_in = g.Input({1, 1, tokens, VD});
     auto dw = g.Weight(kda_dense_w_, {1, 1, emb, VD});
     dml::Expression dense =
-        dml::Gemm(normed, dw, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+        dml::Gemm(normed_in, dw, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
                   DML_MATRIX_TRANSFORM_TRANSPOSE);
     kda_tail1_compiled_.emplace(
         N, g.Compile({dense}, {(uint64_t)tokens * emb * elem}));
@@ -2440,8 +2682,8 @@ void EncoderBlock<DataType>::BuildKdaTails(int N, DmlExecScope& scope) {
     auto f1b =
         g.WeightChannel(ffn_dense1_b_, tokens, (uint32_t)ffn_dense1_size_);
     dml::Expression ffn1 =
-        dml::Gemm(ln1, f1w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + f1b;
+        dml::Gemm(ln1, f1w, f1b, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     ffn1 = ActivationExpr<DataType>(ffn_activation_, ffn1);
     auto f2w = g.Weight(ffn_dense2_w_, {1, 1, emb, (uint32_t)ffn_dense1_size_});
     dml::Expression ffn2 =
@@ -2450,6 +2692,43 @@ void EncoderBlock<DataType>::BuildKdaTails(int N, DmlExecScope& scope) {
     kda_tail2_compiled_.emplace(
         N, g.Compile({ffn2}, {(uint64_t)tokens * emb * elem}));
   }
+}
+
+template <typename DataType>
+void EncoderBlock<DataType>::BuildMhaProj(int N, DmlExecScope& scope) {
+  if (mha_qkv_compiled_.count(N)) return;
+  // #852 finding 4: the constructor only uploads qkv weights when mha.q_w is
+  // non-empty; an MHA block without them would otherwise compile a GEMM off
+  // a null resource weight in silence -- the exact failure class the
+  // record-time gate exists to kill.
+  if (!mha_qkv_w_) {
+    throw Exception("directml backend: MHA encoder block without qkv weights "
+                    "(malformed net); refusing to compile a null-weight GEMM");
+  }
+
+  const uint32_t tokens = N * 64;
+  const uint32_t d_model = mha_q_size_;
+  const uint32_t emb = (uint32_t)embedding_op_size_;
+  const size_t rec_elem = sizeof(float);
+
+  GraphFactory<DataType> g(scope.ctx());
+  auto x = g.Input({1, 1, tokens, emb});
+  auto we = g.Weight(mha_qkv_w_, {1, 1, 3 * d_model, emb});
+  dml::Expression qkv_e;
+  if (mha_qkv_b_) {
+    auto be = g.WeightChannel(mha_qkv_b_, tokens, 3 * d_model);
+    qkv_e = dml::Gemm(x, we, be, DML_MATRIX_TRANSFORM_NONE,
+                      DML_MATRIX_TRANSFORM_TRANSPOSE);
+  } else {
+    qkv_e = dml::Gemm(x, we, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                      DML_MATRIX_TRANSFORM_TRANSPOSE);
+  }
+  auto to_rec = [&](dml::Expression e) {
+    return fp16_ ? dml::Cast(e, DML_TENSOR_DATA_TYPE_FLOAT32) : e;
+  };
+  mha_qkv_compiled_.emplace(
+      N, g.Compile({to_rec(qkv_e)},
+                   {(uint64_t)tokens * 3 * d_model * rec_elem}));
 }
 
 template <typename DataType>
@@ -2494,8 +2773,8 @@ void EncoderBlock<DataType>::BuildMhaTails(int N, DmlExecScope& scope) {
     auto f1b =
         g.WeightChannel(ffn_dense1_b_, tokens, (uint32_t)ffn_dense1_size_);
     dml::Expression ffn1 =
-        dml::Gemm(ln1, f1w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + f1b;
+        dml::Gemm(ln1, f1w, f1b, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     ffn1 = ActivationExpr<DataType>(ffn_activation_, ffn1);
     auto f2w = g.Weight(ffn_dense2_w_, {1, 1, emb, (uint32_t)ffn_dense1_size_});
     dml::Expression ffn2 =
@@ -2535,66 +2814,29 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
   const size_t elem = sizeof(DataType);
   const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-  const uint64_t max_tokens = (uint64_t)max_batch_size_ * 64;
-  // Always-FP32 MHA core (agora thread 19 #488-#493): q/k/v/qt/kt/vt/ctxb/
-  // merged are all genuinely float32 in the arena now (see mha_qkv_compiled_
-  // and mha_attn_compiled_ below), so their stride is sizeof(float), not
-  // elem -- a no-op change for a fp32 network (elem is already 4 there).
-  const uint64_t S = max_tokens * d_model * sizeof(float);
-  DmlPtr q = scratch;
-  DmlPtr k = q + S;
-  DmlPtr v = k + S;
+  // Always-FP32 MHA core: qkv/qt/kt/vt/ctxb/merged are all float32 in the arena.
+  // Pack dynamically by tokens so intermediates stay resident in L3 cache (Note 2542).
+  const uint64_t S = AlignUp(tokens * d_model * sizeof(float));
   DmlPtr qt = buffer1;
   DmlPtr kt = buffer1 + S;
   DmlPtr vt = buffer1 + 2 * S;
   DmlPtr ctxb = buffer1 + 3 * S;
   DmlPtr merged = buffer1 + 4 * S;
 
-  // 1. QKV projections, dense [T, H*D] into scratch.
+  // 1. Fused QKV projection, dense [T, 3*H*D] into scratch.
   {
-    auto it = mha_qkv_compiled_.find(N);
-    if (it == mha_qkv_compiled_.end()) {
-      GraphFactory<DataType> g(scope.ctx());
-      auto x = g.Input({1, 1, tokens, d_model});
-      auto gemm_bias = [&](const DmlPtr& w, const DmlPtr& b, uint32_t out_c) {
-        auto we = g.Weight(w, {1, 1, out_c, (uint32_t)embedding_op_size_});
-        auto be = g.WeightChannel(b, tokens, out_c);
-        return dml::Gemm(x, we, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE) +
-               be;
-      };
-      dml::Expression qe =
-          gemm_bias(mha_q_w_, mha_q_b_, d_model);
-      dml::Expression ke =
-          gemm_bias(mha_k_w_, mha_k_b_, d_model);
-      dml::Expression ve =
-          gemm_bias(mha_v_w_, mha_v_b_, d_model);
-      // Keep in sync with EnsureCompiled's copy of this graph above.
-      const size_t rec_elem = sizeof(float);
-      auto to_rec = [&](dml::Expression e) {
-        return fp16_ ? dml::Cast(e, DML_TENSOR_DATA_TYPE_FLOAT32) : e;
-      };
-      it = mha_qkv_compiled_
-               .emplace(N, g.Compile({to_rec(qe), to_rec(ke), to_rec(ve)},
-                                     {(uint64_t)tokens * d_model * rec_elem,
-                                      (uint64_t)tokens * d_model * rec_elem,
-                                      (uint64_t)tokens * d_model * rec_elem}))
-               .first;
-    }
-    DispatchOp<DataType>(scope, it->second, in_out_tensor, buffer1, buffer2,
-                         {q, k, v});
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(mha_qkv_compiled_, N, "MHA qkv"),
+                         in_out_tensor, buffer1, buffer2, {scratch});
   }
 
-  // 2. Head-split transpose (HLSL): [T,H*D] -> [B,64,D] dense each.
+  // 2. 3-in-1 Head-split transpose (HLSL): [T, 3*H*D] -> [B, 64, D] each into qt, kt, vt.
   {
     MhaTransposeLayer::Params params{};
     params.batch_size = N;
     params.heads = H;
     params.head_dim = D;
-    params.mode = 0;
-    mha_transpose_->Record(scope.list(), params, q, qt);
-    mha_transpose_->Record(scope.list(), params, k, kt);
-    mha_transpose_->Record(scope.list(), params, v, vt);
+    mha_transpose_->RecordSplit(scope.list(), params, scratch, qt, kt, vt);
   }
 
   // 3. Attention over dense [B,1,64,D]: scores, softmax, context.
@@ -2647,8 +2889,7 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     params.batch_size = N;
     params.heads = H;
     params.head_dim = D;
-    params.mode = 1;
-    mha_transpose_->Record(scope.list(), params, ctxb, merged);
+    mha_transpose_->RecordMerge(scope.list(), params, ctxb, merged);
   }
 
   // 5. Dense projection, LN1, FFN, LN2: two GEMM graphs with a fused
@@ -2656,13 +2897,14 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
   // so the FFN's output reuses its buffer -- two [tokens, emb] temporaries
   // in total, which is what the LN scratch region is sized for.
   {
-    BuildMhaTails(N, scope);
     const uint32_t emb = (uint32_t)embedding_op_size_;
     const DmlPtr dense = ln_scratch;
-    const DmlPtr ln1 = ln_scratch + max_tokens * emb * elem;
+    const DmlPtr ln1 = ln_scratch + AlignUp((uint64_t)tokens * emb * elem);
     const DmlPtr ffn2 = dense;
 
-    DispatchOp<DataType>(scope, mha_tail1_compiled_.at(N), merged, buffer2,
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(mha_tail1_compiled_, N, "MHA tail1"),
+                         merged, buffer2,
                          buffer2, {dense});
 
     LayerNormLayer::Params ln{};
@@ -2677,7 +2919,9 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     layer_norm_->Record(scope.list(), ln, dense, mha_dense_b_, in_out_tensor,
                         ln1_gammas_, ln1_betas_, ln1);
 
-    DispatchOp<DataType>(scope, mha_tail2_compiled_.at(N), ln1, buffer2,
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(mha_tail2_compiled_, N, "MHA tail2"),
+                         ln1, buffer2,
                          buffer2, {ffn2});
 
     layer_norm_->Record(scope.list(), ln, ffn2, ffn_dense2_b_, ln1,
@@ -2706,19 +2950,18 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
   const uint32_t emb = embedding_op_size_;
   const size_t elem = sizeof(DataType);
 
-  // Scratch layout mirrors sycl EvalKda's, in bytes. (Cherry-pick note: the
-  // downstream Stream A2 dead-carve cleanup and A3 uint64 widen were written
-  // against the note-2530 FP32-recurrence scratch layout, which this branch
-  // does not have; e318d55's elem-based layout is kept unchanged here.)
+  // Dynamically pack per-eval token count so intermediates fit within
+  // the 3.84MB L3 cache on Intel Iris Xe rather than sprawling across 50MB+
+  // of DRAM (Note 2542). AlignUp ensures D3D12/DirectML alignment (256B).
   DmlPtr q = scratch;
-  DmlPtr k = q + max_tokens * KD * elem;
-  DmlPtr v = k + max_tokens * KD * elem;
-  DmlPtr gate_hidden = scratch + max_tokens * (2 * KD + VD) * elem;
-  DmlPtr proj_input = scratch + max_tokens * (2 * KD + VD + gr) * elem;
+  DmlPtr k = q + AlignUp(tokens * KD * elem);
+  DmlPtr v = k + AlignUp(tokens * KD * elem);
+  DmlPtr gate_hidden = scratch + AlignUp(tokens * (2 * KD + VD) * elem);
+  DmlPtr proj_input = scratch + AlignUp(tokens * (2 * KD + VD + gr) * elem);
   DmlPtr proj_in = in_out_tensor;
   DmlPtr raw_decay = buffer2;
-  DmlPtr gate = buffer2 + max_tokens * KD * elem;
-  DmlPtr beta = buffer1 + max_tokens * VD * elem;
+  DmlPtr gate = buffer2 + AlignUp(tokens * KD * elem);
+  DmlPtr beta = buffer1 + AlignUp(tokens * VD * elem);
   DmlPtr mixed = buffer1;
 
 
@@ -2735,63 +2978,23 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
                               proj_input);
       proj_in = proj_input;
     }
-    auto it = kda_proj_compiled_.find(N);
-    if (it == kda_proj_compiled_.end()) {
-      GraphFactory<DataType> g(scope.ctx());
-      auto x = g.Input({1, 1, tokens, emb});
-      auto gemm_bias =
-          [&](const DmlPtr& w, const DmlPtr& b, uint32_t out_c,
-              ActivationFunction act) {
-            auto we = g.Weight(w, {1, 1, out_c, emb});
-            auto be = g.WeightChannel(b, tokens, out_c);
-            dml::Expression y =
-                dml::Gemm(x, we, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                          DML_MATRIX_TRANSFORM_TRANSPOSE) + be;
-            return ActivationExpr<DataType>(act, y);
-          };
-      ActivationFunction silu_or_none =
-          kda_qkv_silu_ ? ACTIVATION_SWISH : ACTIVATION_NONE;
-      dml::Expression qe = gemm_bias(kda_q_w_, kda_q_b_, KD, silu_or_none);
-      dml::Expression ke = gemm_bias(kda_k_w_, kda_k_b_, KD, silu_or_none);
-      dml::Expression ve = gemm_bias(kda_v_w_, kda_v_b_, VD, silu_or_none);
-      dml::Expression decay_hidden =
-          gemm_bias(kda_decay_a_w_, kda_decay_a_b_, gr, ACTIVATION_NONE);
-      dml::Expression raw_decay_e = [&] {
-        auto w = g.Weight(kda_decay_b_w_, {1, 1, KD, gr});
-        auto b = g.WeightChannel(kda_decay_b_b_, tokens, KD);
-        return dml::Gemm(decay_hidden, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                         DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
-      }();
-      std::vector<dml::Expression> outs{qe, ke, ve, raw_decay_e};
-      std::vector<uint64_t> out_bytes{
-          (uint64_t)tokens * KD * elem, (uint64_t)tokens * KD * elem,
-          (uint64_t)tokens * VD * elem, (uint64_t)tokens * KD * elem};
-      if (kda_output_gate_) {
-        dml::Expression gate_hidden_e =
-            gemm_bias(kda_gate_a_w_, kda_gate_a_b_, gr, ACTIVATION_NONE);
-        dml::Expression gate_e = [&] {
-          auto w = g.Weight(kda_gate_b_w_, {1, 1, VD, gr});
-          auto b = g.WeightChannel(kda_gate_b_b_, tokens, VD);
-          return dml::Gemm(gate_hidden_e, w, dml::NullOpt,
-                           DML_MATRIX_TRANSFORM_NONE,
-                           DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
-        }();
-        outs.push_back(gate_e);
-        out_bytes.push_back((uint64_t)tokens * VD * elem);
-      }
-      dml::Expression beta_e =
-          gemm_bias(kda_beta_w_, kda_beta_b_, encoder_heads_,
-                    ACTIVATION_NONE);
-      outs.push_back(beta_e);
-      out_bytes.push_back((uint64_t)tokens * encoder_heads_ * elem);
-      it = kda_proj_compiled_.emplace(N, g.Compile(outs, out_bytes)).first;
-    }
     // The proj graph's outputs land in scratch regions; the recurrence
-    // consumes them next. Output buffers: q, k, v, raw_decay, [gate], beta.
-    std::vector<DmlPtr> outs{q, k, v, raw_decay};
+    // consumes them next.
+    std::vector<DmlPtr> outs;
+    if (kda_qkv_w_) {
+      outs.push_back(q);  // q points to scratch base, holding fused [tokens, 2*KD + VD]
+    } else {
+      outs.push_back(q);
+      outs.push_back(k);
+      outs.push_back(v);
+    }
+    outs.push_back(raw_decay);
     if (kda_output_gate_) outs.push_back(gate);
     outs.push_back(beta);
-    DispatchOp<DataType>(scope, it->second, proj_in, buffer1, buffer2, outs);
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(kda_proj_compiled_, N, "KDA proj"),
+                         proj_in, buffer1,
+                         buffer2, outs);
   }
 
   {
@@ -2802,12 +3005,12 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
     params.value_dim = kda_value_dim_;
     params.direction_count = kda_direction_count_;
     params.directions = kda_directions_;
-    params.use_fused_qkv = false;
+    params.use_fused_qkv = !!kda_qkv_w_;
     params.qkv_stride = 2 * KD + VD;
     params.log_decay_floor = kKdaLogDecayFloor;
     params.fp16 = fp16_;
-    kda_recurrence_->Record(scope.list(), params, DmlPtr(), q, k, v,
-                            raw_decay, kda_dt_bias_, kda_a_log_, beta,
+    kda_recurrence_->Record(scope.list(), params, kda_qkv_w_ ? q : DmlPtr(),
+                            q, k, v, raw_decay, kda_dt_bias_, kda_a_log_, beta,
                             kda_direction_order_, mixed);
   }
 
@@ -2815,15 +3018,27 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
   // with a fused LayerNorm dispatch after each (see BuildKdaTails). `dense`
   // dies at LN1, so the FFN output reuses its buffer.
   {
-    BuildKdaTails(N, scope);
     // (Cherry-pick note: the downstream AlignUp'd ln1-only carve assumes the
     // fused-LN2 BuildKdaTails that this branch does not have; e318d55's
     // dense/ln1/ffn2 layout is kept unchanged.)
     const DmlPtr dense = ln_scratch;
-    const DmlPtr ln1 = ln_scratch + (uint64_t)max_tokens * emb * elem;
+    const DmlPtr ln1 = ln_scratch + AlignUp(tokens * emb * elem);
     const DmlPtr ffn2 = dense;
 
-    DispatchOp<DataType>(scope, kda_tail1_compiled_.at(N), mixed, gate,
+    if (kda_output_rms_norm_ || kda_output_gate_) {
+      KdaRmsGateLayer::Params params{};
+      params.rows = tokens;
+      params.channels = VD;
+      params.has_rms_norm = kda_output_rms_norm_;
+      params.has_gate = kda_output_gate_;
+      params.eps = kda_rms_norm_epsilon_;
+      kda_rms_gate_layer_->Record(scope.list(), params, mixed, gate,
+                                  kda_out_norm_gammas_, mixed);
+    }
+
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(kda_tail1_compiled_, N, "KDA tail1"),
+                         mixed, buffer2,
                          buffer2, {dense});
 
     LayerNormLayer::Params ln{};
@@ -2838,7 +3053,9 @@ void EncoderBlock<DataType>::EvalKda(int N, DmlPtr in_out_tensor,
     layer_norm_->Record(scope.list(), ln, dense, kda_dense_b_, in_out_tensor,
                         ln1_gammas_, ln1_betas_, ln1);
 
-    DispatchOp<DataType>(scope, kda_tail2_compiled_.at(N), ln1, buffer2,
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(kda_tail2_compiled_, N, "KDA tail2"),
+                         ln1, buffer2,
                          buffer2, {ffn2});
 
     layer_norm_->Record(scope.list(), ln, ffn2, ffn_dense2_b_, ln1,
@@ -2917,8 +3134,8 @@ void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                       {1, 1, (uint32_t)embedding_op_size_, (uint32_t)input_c});
     auto b = g.WeightChannel(ip_pol_b_, tokens, (uint32_t)embedding_op_size_);
     dml::Expression y =
-        dml::Gemm(x, w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + b;
+        dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     y = ActivationExpr<DataType>(act_, y);
     compiled_.emplace(
         N, g.Compile({y}, {(uint64_t)tokens * embedding_op_size_ * elem}));
@@ -2935,11 +3152,11 @@ void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                               (uint32_t)embedding_op_size_});
     auto kbe = g.WeightChannel(ip3_pol_b_, tokens, (uint32_t)policy_d_model_);
     dml::Expression wq_e =
-        dml::Gemm(x, wqe, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + qbe;
+        dml::Gemm(x, wqe, qbe, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     dml::Expression wk_e =
-        dml::Gemm(x, wke, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + kbe;
+        dml::Gemm(x, wke, kbe, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     // scores[n] = wq[n] @ wk[n]^T / sqrt(d), i.e. scores[i,j] =
     // Q_i.K_j, matching the CUDA backend (tf.matmul(queries, keys,
     // transpose_b=True)) and the BLAS backend (whose Eigen col-major
@@ -2949,10 +3166,12 @@ void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     dml::Expression logits = dml::Gemm(
         GraphFactory<DataType>::ReinterpretView(wq_e, {(uint32_t)N, 1, 64,
                                 (uint32_t)policy_d_model_},
-                         {64u * policy_d_model_, policy_d_model_, policy_d_model_, 1u}),
+                         {64u * policy_d_model_, (uint32_t)policy_d_model_,
+                          (uint32_t)policy_d_model_, 1u}),
         GraphFactory<DataType>::ReinterpretView(wk_e, {(uint32_t)N, 1, 64,
                                 (uint32_t)policy_d_model_},
-                         {64u * policy_d_model_, policy_d_model_, policy_d_model_, 1u}),
+                         {64u * policy_d_model_, (uint32_t)policy_d_model_,
+                          (uint32_t)policy_d_model_, 1u}),
         dml::NullOpt, DML_MATRIX_TRANSFORM_NONE, DML_MATRIX_TRANSFORM_TRANSPOSE,
         1.0f / std::sqrt((float)policy_d_model_));
     compiled_.emplace(
@@ -2986,9 +3205,9 @@ void AttentionPolicyHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
 
   DmlPtr embedding = input2;  // policy embedding + encoders run here
   {
-    auto it = compiled_.find(N);
-    DispatchOp<DataType>(scope, it->second, input, buffer2, buffer2,
-                         {embedding});
+    DispatchOp<DataType>(
+        scope, RequireCompiled(compiled_, N, "policy-head embedding"), input,
+        buffer2, buffer2, {embedding});
   }
 
   for (const auto& enc : encoder_weights_) {
@@ -3000,9 +3219,10 @@ void AttentionPolicyHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
   DmlPtr scores = scratch + 2 * (uint64_t)tokens * policy_d_model_ * elem;
 
   {
-    auto it = compiled_.find(-N - 1);  // separate slot for the wqk/scores graph
-    DispatchOp<DataType>(scope, it->second, embedding, buffer1, buffer2,
-                         {wq, wk, scores});
+    // Separate slot for the wqk/scores graph, keyed -N-1 by EnsureCompiled.
+    DispatchOp<DataType>(
+        scope, RequireCompiled(compiled_, -N - 1, "policy-head wqk/scores"),
+        embedding, buffer1, buffer2, {wq, wk, scores});
   }
 
   {
@@ -3060,8 +3280,8 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                         (uint32_t)this->input_->GetC()});
     auto b0 = g.WeightChannel(ip_val_b_, tokens, (uint32_t)embedding_size_);
     dml::Expression emb =
-        dml::Gemm(x, w0, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + b0;
+        dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     emb = ActivationExpr<DataType>(act_, emb);
     // Flatten [N, embedding*64] for the hidden gemm.
     dml::Expression flat =
@@ -3072,18 +3292,24 @@ void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
                         (uint32_t)(64 * embedding_size_)});
     auto b1 = g.WeightChannel(ip1_val_b_, (uint32_t)N, (uint32_t)value_hidden_size_);
     dml::Expression hidden =
-        dml::Gemm(flat, w1, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + b1;
+        dml::Gemm(flat, w1, b1, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     hidden = ActivationExpr<DataType>(act_, hidden);
     auto w2 = g.Weight(ip2_val_w_,
                        {1, 1, wdl_ ? 3u : 1u, (uint32_t)value_hidden_size_});
     auto b2 = g.WeightChannel(ip2_val_b_, (uint32_t)N, wdl_ ? 3u : 1u);
     dml::Expression y =
-        dml::Gemm(hidden, w2, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE) + b2;
+        dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
+                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     if (!wdl_) y = dml::ActivationTanh(y);
+    if constexpr (std::is_same<DataType, DmlHalf>::value) {
+      // #852 finding 1: value_readback_ is float-sized and read as float;
+      // the fp16 GEMM output must be cast at this boundary or every Q/W/D
+      // is reinterpreted half bits.
+      y = dml::Cast(y, DML_TENSOR_DATA_TYPE_FLOAT32);
+    }
     compiled_.emplace(
-        N, g.Compile({y}, {(uint64_t)N * (wdl_ ? 3 : 1) * elem}));
+        N, g.Compile({y}, {(uint64_t)N * (wdl_ ? 3 : 1) * sizeof(float)}));
   }
 }
 
@@ -3091,9 +3317,83 @@ template <typename DataType>
 void ValueHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2,
                                DmlPtr scratch, size_t scratch_size,
                                DmlExecScope& scope) {
-  if (!compiled_.count(N)) EnsureCompiled(N, scope);
-  DispatchOp<DataType>(scope, compiled_.find(N)->second, input, input2, scratch,
-                       {output});
+    // Stage-5 invariant: load-time precompile owns graph creation; an
+    // Eval-time miss throws by class name instead of compiling mid-list.
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, DebugName()),
+                         input, input2, scratch,
+                         {output});
+}
+
+// ===========================================================================
+// MovesLeftHead -- three chained GEMMs as ONE graph (see layers.h comment).
+// ===========================================================================
+
+template <typename DataType>
+MovesLeftHead<DataType>::MovesLeftHead(
+    BaseLayer<DataType>* ip, const std::vector<float>& ip_mov_w,
+    const std::vector<float>& ip_mov_b, const std::vector<float>& ip1_mov_w,
+    const std::vector<float>& ip1_mov_b, const std::vector<float>& ip2_mov_w,
+    const std::vector<float>& ip2_mov_b, DmlWeightUploader& uploader,
+    ActivationFunction act)
+    : BaseLayer<DataType>(1, 1, 1, ip), act_(act) {
+  embedding_size_ = static_cast<int>(ip_mov_b.size());
+  hidden_size_ = static_cast<int>(ip1_mov_b.size());
+  w0_ = uploader.Add(ip_mov_w);
+  b0_ = uploader.Add(ip_mov_b);
+  w1_ = uploader.Add(ip1_mov_w);
+  b1_ = uploader.Add(ip1_mov_b);
+  w2_ = uploader.Add(ip2_mov_w);
+  b2_ = uploader.Add(ip2_mov_b);
+}
+
+template <typename DataType>
+void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
+  if (compiled_.count(N)) return;
+  const uint32_t tokens = N * 64;
+  const uint32_t d_model = this->input_->GetC();
+  const uint32_t flat = static_cast<uint32_t>(embedding_size_) * 64;
+  GraphFactory<DataType> g(scope.ctx());
+  auto x = g.Input({1, 1, tokens, d_model});
+  auto w0 = g.Weight(w0_, {1, 1, static_cast<uint32_t>(embedding_size_),
+                           d_model});
+  auto b0 = g.WeightChannel(b0_, tokens,
+                            static_cast<uint32_t>(embedding_size_));
+  dml::Expression emb =
+      dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  emb = ActivationExpr<DataType>(act_, emb);
+  // [N*64, Cmov] -> [N, Cmov*64]: same bytes, same order, metadata only.
+  dml::Expression flat_emb = GraphFactory<DataType>::ReinterpretView(
+      emb, {1, 1, static_cast<uint32_t>(N), flat});
+  auto w1 = g.Weight(w1_, {1, 1, static_cast<uint32_t>(hidden_size_), flat});
+  auto b1 = g.WeightChannel(b1_, static_cast<uint32_t>(N),
+                            static_cast<uint32_t>(hidden_size_));
+  dml::Expression hidden =
+      dml::Gemm(flat_emb, w1, b1, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  hidden = ActivationExpr<DataType>(act_, hidden);
+  auto w2 = g.Weight(w2_, {1, 1, 1, static_cast<uint32_t>(hidden_size_)});
+  auto b2 = g.WeightChannel(b2_, static_cast<uint32_t>(N), 1);
+  dml::Expression y =
+      dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
+                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  y = ActivationExpr<DataType>(ACTIVATION_RELU, y);
+  if constexpr (std::is_same<DataType, DmlHalf>::value) {
+    y = dml::Cast(y, DML_TENSOR_DATA_TYPE_FLOAT32);  // #852 finding 1
+  }
+  compiled_.emplace(N,
+                    g.Compile({y}, {(uint64_t)N * sizeof(float)}));
+}
+
+template <typename DataType>
+void MovesLeftHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
+                                   DmlPtr input2, DmlPtr scratch,
+                                   size_t scratch_size, DmlExecScope& scope) {
+    DispatchOp<DataType>(scope,
+                         RequireCompiled(compiled_, N, DebugName()),
+                         input, input2,
+                         scratch, {output});
 }
 
 // ===========================================================================
@@ -3113,6 +3413,8 @@ template class AttentionPolicyHead<float>;
 template class AttentionPolicyHead<DmlHalf>;
 template class ValueHead<float>;
 template class ValueHead<DmlHalf>;
+template class MovesLeftHead<float>;
+template class MovesLeftHead<DmlHalf>;
 
 }  // namespace directml_backend
 }  // namespace lczero

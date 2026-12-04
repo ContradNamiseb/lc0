@@ -61,6 +61,7 @@
 
 #include "neural/backends/directml/dml_common.h"
 #include "neural/backends/shared/activation.h"
+#include "utils/exception.h"
 #include "neural/network_legacy.h"
 
 namespace lczero {
@@ -125,7 +126,8 @@ struct BodyDump {
   Microsoft::WRL::ComPtr<ID3D12Resource> readback;
   uint64_t bytes;
 };
-std::vector<BodyDump>& BodyDumps();
+// #835 stage 7: dumps are collected per network (DmlExecScope::body_dumps),
+// no process-global registry — two live networks cannot mix their files.
 
 using Microsoft::WRL::ComPtr;
 
@@ -211,6 +213,24 @@ class DmlWeightUploader {
 // ---------------------------------------------------------------------------
 // Base class for all layers: the cuda/layers.h BaseLayer contract with the
 // sycl::queue replaced by a DmlExecScope (command list + transient arena).
+
+// #835 stage 5: once load-time precompile has run, an Eval that finds no
+// graph for its batch is a broken invariant, not a recoverable condition --
+// building a dml::Graph between bound dispatches is what poisons later
+// CreateOperator calls on this driver (docs/directml-handoff.md section 3),
+// so every Eval-time lookup goes through here and fails loudly and by name.
+template <typename Map>
+DmlCompiledOp& RequireCompiled(Map& map, int N, const char* what) {
+  auto it = map.find(N);
+  if (it == map.end()) {
+    throw Exception(std::string("directml backend: ") + what +
+                    " graph for batch " + std::to_string(N) +
+                    " was never precompiled; EnsureCompiled must have run at "
+                    "load time for every ladder rung (stage-5 invariant)");
+  }
+  return it->second;
+}
+
 template <typename DataType>
 class BaseLayer {
  public:
@@ -224,18 +244,30 @@ class BaseLayer {
   BaseLayer(int c, int h, int w, BaseLayer* ip) : C(c), H(h), W(w), input_(ip) {}
   virtual ~BaseLayer() = default;
 
+  // #835 stage 6: stable name for diagnostics (gate throws, SetName, trace).
+  // Literal-charged, never mangled: messages must survive rebuilds and read
+  // the same in a log line as in this file.
+  virtual const char* DebugName() const { return "layer"; }
+
   virtual void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2,
                     DmlPtr scratch, size_t scratch_size,
                     DmlExecScope& scope) = 0;
 
   // Compiles this layer's per-batch-size graphs WITHOUT recording GPU work.
-  // forwardEval runs this over the whole network before the first Eval:
-  // on this driver, interleaving diverse-shape graph builds with bound
-  // dispatches poisons later CreateOperator calls (see
-  // docs/directml-handoff.md section 3), so all compilation must finish
-  // before dispatching begins. Eval falls back to this when it finds no
-  // compiled op, so nothing breaks if a call site skips the pre-pass.
+  // Called once per ladder rung at load time ONLY: on this driver,
+  // interleaving diverse-shape graph builds with bound dispatches poisons
+  // later CreateOperator calls (see docs/directml-handoff.md section 3), so
+  // all compilation must finish before dispatching begins. #835 stage 5
+  // retired the last Eval-time fallback builds: an Eval that finds no
+  // compiled graph throws by name (RequireCompiled), and forwardEval checks
+  // CompiledForBatch before recording anything.
   virtual void EnsureCompiled(int N, DmlExecScope& scope) {}
+
+  // True iff every graph this layer (and its sub-layers) dispatches for a
+  // batch of N already exists. The precompile invariant is stated in terms
+  // of this: forwardEval refuses to record against a layer it returns false
+  // for. Overrides must mirror exactly what EnsureCompiled populates.
+  virtual bool CompiledForBatch(int N) const { return false; }
 
  protected:
   BaseLayer* input_;
@@ -255,6 +287,8 @@ class FCLayer : public BaseLayer<DataType> {
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "fc"; }
+  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
 
  private:
   const bool use_bias_;
@@ -278,6 +312,8 @@ class EmbeddingLayer : public BaseLayer<DataType> {
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "embedding"; }
+  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
 
  private:
   const bool use_bias_;
@@ -298,6 +334,8 @@ class PolicyMapLayer : public BaseLayer<DataType> {
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "policy-map"; }
+  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
 
  private:
   int used_size_;
@@ -325,6 +363,18 @@ class AttentionBody : public BaseLayer<DataType> {
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
+  // Mirror of AttentionBody::EnsureCompiled: the embedding graph, the
+  // PE_DENSE pre-gemm when the body uses that embedding path, and every
+  // encoder block's graphs.
+  const char* DebugName() const override { return "attention-body"; }
+  bool CompiledForBatch(int N) const override {
+    if (!compiled_.count(N)) return false;
+    if (is_pe_dense_embedding_ && !pre_compiled_.count(N)) return false;
+    for (const auto& enc : encoder_weights_) {
+      if (!enc->CompiledForBatch(N)) return false;
+    }
+    return true;
+  }
 
  private:
   DmlPtr ip_emb_w_, ip_emb_b_;
@@ -352,9 +402,6 @@ class AttentionBody : public BaseLayer<DataType> {
   // The preprocess HLSL pipeline state (root signature + PSO), compiled once.
   ComPtr<ID3D12RootSignature> preprocess_root_signature_;
   ComPtr<ID3D12PipelineState> preprocess_pso_;
-  ComPtr<ID3D12Resource> preprocess_const_buffer_;  // persistently mapped
-  void* preprocess_const_mapped_ = nullptr;
-
   std::unordered_map<int, DmlCompiledOp> compiled_;      // embedding graph(s)
   std::unordered_map<int, DmlCompiledOp> pre_compiled_;  // PE_DENSE pre gemm
 };
@@ -382,11 +429,28 @@ class EncoderBlock {
   // Two-phase compile support: builds this block's per-N graphs without
   // recording (see BaseLayer::EnsureCompiled).
   void EnsureCompiled(int N, DmlExecScope& scope);
+  const char* DebugName() const { return is_kda_ ? "kda-encoder" : "mha-encoder"; }
+  // Mirror of EncoderBlock::EnsureCompiled, kind by kind. The smolgen MLP
+  // graphs are only built (and only dispatched) for smolgen nets.
+  bool CompiledForBatch(int N) const {
+    if (is_kda_) {
+      return kda_proj_compiled_.count(N) && kda_tail1_compiled_.count(N) &&
+             kda_tail2_compiled_.count(N);
+    }
+    return mha_qkv_compiled_.count(N) && mha_attn_compiled_.count(N) &&
+           mha_tail1_compiled_.count(N) && mha_tail2_compiled_.count(N) &&
+           (!has_smolgen_ || (mha_mlp_compiled_.count(N) &&
+                              mha_mlp2_compiled_.count(N) &&
+                              mha_mlp3_compiled_.count(N) &&
+                              mha_smolbias_compiled_.count(N)));
+  }
 
  private:
-  // Idempotent builders for the split LN/FFN tail graphs, shared by
-  // EnsureCompiled and the Eval paths so the two cannot diverge.
+  // Idempotent builders for the projection and split LN/FFN tail graphs, shared
+  // by EnsureCompiled and the Eval paths so the two cannot diverge.
+  void BuildKdaProj(int N, DmlExecScope& scope);
   void BuildKdaTails(int N, DmlExecScope& scope);
+  void BuildMhaProj(int N, DmlExecScope& scope);
   void BuildMhaTails(int N, DmlExecScope& scope);
 
   void EvalKda(int N, DmlPtr in_out_tensor, DmlPtr scratch, DmlPtr buffer1,
@@ -395,16 +459,19 @@ class EncoderBlock {
                DmlPtr buffer2, DmlPtr ln_scratch, DmlExecScope& scope);
 
   // MHA weights.
-  DmlPtr mha_q_w_, mha_q_b_, mha_k_w_, mha_k_b_;
-  DmlPtr mha_v_w_, mha_v_b_, mha_dense_w_, mha_dense_b_;
+  DmlPtr mha_qkv_w_, mha_qkv_b_;
+  DmlPtr mha_dense_w_, mha_dense_b_;
   DmlPtr ln1_gammas_, ln1_betas_;
   DmlPtr ffn_dense1_w_, ffn_dense1_b_, ffn_dense2_w_, ffn_dense2_b_;
   DmlPtr ln2_gammas_, ln2_betas_;
 
   // KDA weights (mirroring the MultiHeadWeights::KDA fields).
+  DmlPtr kda_qkv_w_, kda_qkv_b_;
   DmlPtr kda_q_w_, kda_q_b_, kda_k_w_, kda_k_b_, kda_v_w_, kda_v_b_;
+  DmlPtr kda_decay_w_, kda_decay_b_;
   DmlPtr kda_decay_a_w_, kda_decay_a_b_, kda_decay_b_w_, kda_decay_b_b_;
   DmlPtr kda_beta_w_, kda_beta_b_, kda_a_log_, kda_dt_bias_;
+  DmlPtr kda_gate_w_, kda_gate_b_;
   DmlPtr kda_gate_a_w_, kda_gate_a_b_, kda_gate_b_w_, kda_gate_b_b_;
   DmlPtr kda_out_norm_gammas_;
   DmlPtr kda_dense_w_, kda_dense_b_;
@@ -464,6 +531,8 @@ class EncoderBlock {
   std::unique_ptr<class KdaLocalConvLayer> kda_local_conv_layer_;
   // Fused LayerNorm, shared by this block's two LN sites.
   std::unique_ptr<class LayerNormLayer> layer_norm_;
+  // Fused KDA output RMSNorm + Sigmoid gate.
+  std::unique_ptr<class KdaRmsGateLayer> kda_rms_gate_layer_;
 };
 
 // Attention policy head: ip_pol embedding, optional encoder stack, wq/wk
@@ -481,6 +550,14 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "attention-policy-head"; }
+  bool CompiledForBatch(int N) const override {
+    if (!compiled_.count(N) || !compiled_.count(-N - 1)) return false;
+    for (const auto& enc : encoder_weights_) {
+      if (!enc->CompiledForBatch(N)) return false;
+    }
+    return true;
+  }
 
   // Output layout is [N, 64*64 + 8*24] (the attention policy map's input).
  private:
@@ -514,12 +591,49 @@ class ValueHead : public BaseLayer<DataType> {
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "value-head"; }
+  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
 
  private:
   DmlPtr ip_val_w_, ip_val_b_, ip1_val_w_, ip1_val_b_, ip2_val_w_, ip2_val_b_;
   int embedding_size_;
   int value_hidden_size_;
   bool wdl_;
+  ActivationFunction act_;
+  std::unordered_map<int, DmlCompiledOp> compiled_;
+};
+
+// ---------------------------------------------------------------------------
+// Moves-left head (MLH): embedding GEMM -> hidden GEMM -> output GEMM in ONE
+// compiled dml::Graph. As three separate FCLayer/EmbeddingLayer objects this
+// chain cost three RecordDispatches plus their UAV barriers each eval --
+// batch-1 eval time is dispatch-latency-bound (agora thread 19: ~0.35ms per
+// outer dispatch at b1), so the chain's shape, not its FLOPs, was the cost.
+// The embedding output [N*64, Cmov] is consumed by the hidden GEMM as
+// [N, Cmov*64] through a pure ReinterpretView (row-major identity, no copy).
+// ValueHead's fused chain is the in-tree precedent that the driver compiles
+// this shape.
+template <typename DataType>
+class MovesLeftHead : public BaseLayer<DataType> {
+ public:
+  MovesLeftHead(BaseLayer<DataType>* ip,
+                const std::vector<float>& ip_mov_w,
+                const std::vector<float>& ip_mov_b,
+                const std::vector<float>& ip1_mov_w,
+                const std::vector<float>& ip1_mov_b,
+                const std::vector<float>& ip2_mov_w,
+                const std::vector<float>& ip2_mov_b,
+                DmlWeightUploader& uploader, ActivationFunction act);
+  void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
+            size_t scratch_size, DmlExecScope& scope) override;
+  void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "moves-left-head"; }
+  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
+
+ private:
+  DmlPtr w0_, b0_, w1_, b1_, w2_, b2_;
+  int embedding_size_;
+  int hidden_size_;
   ActivationFunction act_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
@@ -534,18 +648,21 @@ class MhaTransposeLayer {
     uint32_t batch_size;  // N
     uint32_t heads;       // H
     uint32_t head_dim;    // D
-    uint32_t mode;        // 0 = split, 1 = merge
   };
 
   MhaTransposeLayer(ID3D12Device* device, bool fp16);
 
-  void Record(ID3D12GraphicsCommandList* command_list, const Params& params,
-              DmlPtr input, DmlPtr output);
+  void RecordSplit(ID3D12GraphicsCommandList* command_list, const Params& params,
+                   DmlPtr in_qkv, DmlPtr out_q, DmlPtr out_k, DmlPtr out_v);
+  void RecordMerge(ID3D12GraphicsCommandList* command_list, const Params& params,
+                   DmlPtr in_ctx, DmlPtr out_merged);
 
  private:
   ComPtr<ID3D12Device> device_;
-  ComPtr<ID3D12RootSignature> root_signature_;
-  ComPtr<ID3D12PipelineState> pso_;
+  ComPtr<ID3D12RootSignature> split_root_signature_;
+  ComPtr<ID3D12PipelineState> split_pso_;
+  ComPtr<ID3D12RootSignature> merge_root_signature_;
+  ComPtr<ID3D12PipelineState> merge_pso_;
   bool fp16_;
 };
 
@@ -628,6 +745,31 @@ class LayerNormLayer {
   void Record(ID3D12GraphicsCommandList* command_list, const Params& params,
               DmlPtr input, DmlPtr bias, DmlPtr skip, DmlPtr gammas,
               DmlPtr betas, DmlPtr output);
+
+ private:
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> root_signature_;
+  ComPtr<ID3D12PipelineState> pso_;
+  bool fp16_;
+};
+
+// ---------------------------------------------------------------------------
+// Fused KDA output RMS normalization and Sigmoid gating layer.
+// ---------------------------------------------------------------------------
+class KdaRmsGateLayer {
+ public:
+  struct Params {
+    uint32_t rows;      // token count, N * 64
+    uint32_t channels;  // normalized dimension (heads * value_dim)
+    bool has_rms_norm;
+    bool has_gate;
+    float eps;
+  };
+
+  KdaRmsGateLayer(ID3D12Device* device, bool fp16);
+
+  void Record(ID3D12GraphicsCommandList* command_list, const Params& params,
+              DmlPtr input, DmlPtr gate, DmlPtr gammas, DmlPtr output);
 
  private:
   ComPtr<ID3D12Device> device_;

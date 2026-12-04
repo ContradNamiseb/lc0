@@ -54,6 +54,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
 #include <iterator>
 #include "utils/optionsdict.h"
 #include "neural/backends/directml/dml_common.h"
@@ -465,6 +466,46 @@ pblczero::Net MakeNoEncoderNet() {
   return file;
 }
 
+// Net 3b: classical (non-WDL) value head -- the only net in the suite that
+// exercises the non-WDL GetQVal branch (value_mapped_[sample] instead of the
+// WDL triplet), the single-output value GEMM, and the no-softmax finishEval
+// path. Every other net is VALUE_WDL, so without this the classical branch
+// is dead under test -- the same one-sided-coverage shape as the input gates
+// and the disabled KDA branches before it.
+pblczero::Net MakeClassicalValueNet() {
+  const NetDims d;
+  const int input_size = kInputPlanes + 64;
+  std::mt19937 rng(8);
+  pblczero::Net file;
+  auto* weights = file.mutable_weights();
+  auto* nf = file.mutable_format()->mutable_network_format();
+  using NF = pblczero::NetworkFormat;
+  nf->set_input(NF::INPUT_CLASSICAL_112_PLANE);
+  nf->set_network(NF::NETWORK_KDA_HYBRID_WITH_MULTIHEADFORMAT);
+  nf->set_policy(NF::POLICY_ATTENTION);
+  nf->set_value(NF::VALUE_CLASSICAL);
+  nf->set_moves_left(NF::MOVES_LEFT_NONE);
+  nf->set_input_embedding(NF::INPUT_EMBEDDING_NONE);
+  nf->set_default_activation(NF::DEFAULT_ACTIVATION_RELU);
+  nf->set_ffn_activation(NF::ACTIVATION_DEFAULT);
+  nf->set_smolgen_activation(NF::ACTIVATION_DEFAULT);
+  nf->add_kda_directions(static_cast<NF::KdaDirection>(1));
+
+  FillLayer(weights->mutable_ip_emb_w(),
+            RandomVec(rng, d.embedding * input_size, 0.05f));
+  FillLayer(weights->mutable_ip_emb_b(), RandomVec(rng, d.embedding, 0.05f));
+  weights->set_headcount(d.heads);
+  FillPolicyAndValueHeads(&file, rng, d, false, 0);
+  // FillPolicyAndValueHeads always writes the 3-output WDL ip2_val; a
+  // classical head is a single tanh output, so shrink both tensors -- both
+  // backends read ip2_val as [1, C] for VALUE_CLASSICAL.
+  auto* winner = weights->mutable_value_heads()->mutable_winner();
+  FillLayer(winner->mutable_ip2_val_w(),
+            RandomVec(rng, 1 * d.val_channels, 0.05f));
+  FillLayer(winner->mutable_ip2_val_b(), RandomVec(rng, 1, 0.05f));
+  return file;
+}
+
 
 // Distinct positions. A batch of identical inputs would hide any per-sample
 // indexing bug, because every row would hold the same numbers.
@@ -478,6 +519,14 @@ std::vector<InputPlanes> EncodeDistinctPositions(int count) {
       "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
       "rnbq1rk1/pp2bppp/4pn2/2pp4/2PP4/2N1PN2/PP2BPPP/R1BQ1RK1 w - - 0 1",
       "4rrk1/pp1n1ppp/2pb4/q2p4/3P4/1QPB1N2/PP3PPP/R4RK1 w - - 0 1",
+      "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+      "8/8/8/8/8/4k3/4p3/4K3 w - - 0 1",
+      "rnbqkbnr/pp1ppppp/2p5/7P/3P4/8/PPP1PPP1/RNBQKBNR b KQkq - 0 3",
+      "2r1k3/1p2bppp/pP1p4/4p3/2B1P3/5N2/P4PPP/R3K2R w KQ - 0 1",
+      "q7/8/1k6/1b5p/6p1/P7/1P6/1K6 w - - 0 1",
+      "8/p6k/1qp2p2/2p1p3/4P3/2P2P1P/P4P2/2K1R3 b - - 0 1",
+      "r4rk1/1b1qbppp/ppp1p3/4P3/8/2NB1N2/PP3PPP/R2Q1RK1 w - - 0 1",
+      "3r1k2/pppb1ppp/2n5/8/3QN3/8/PPP2PPP/2KR1B1R w - - 0 1",
   };
   const int kCount = static_cast<int>(sizeof(kFens) / sizeof(kFens[0]));
   std::vector<InputPlanes> out;
@@ -1782,6 +1831,298 @@ TEST(DirectMlKdaParity, MatchesBlasOnNoEncoderNet) {
   CompareBackends(MakeNoEncoderNet());
 }
 
+TEST(DirectMlKdaParity, MatchesBlasOnClassicalValueNet) {
+  CompareBackends(MakeClassicalValueNet());
+}
+
+// ---------------------------------------------------------------------------
+// codex-sol #834 P0 / #839 ruling: captured-descriptor ROUTING gate.
+//
+// Two computations are held alive at once so they cannot share an Inputs-
+// Outputs. Each io captures the rung-4 lists for its own distinct inputs; a
+// LATER replay of ioX's captured list is driven with a THIRD input set C --
+// different from both ioX's original A and ioY's B. Under correct capture
+// semantics the replay must compute C; under live-heap descriptor aliasing it
+// must return stale A or routed-B outputs; under a stale readback it must
+// return A bit-for-bit. The earlier same_bits(a1, a2) comparison could not
+// tell these apart (#837): a stale replay returns exactly A, and a correct
+// replay of identical input is also exactly A. Distinct inputs break the tie.
+//
+// The bit-identity sequence from #836 (A->B->A replays, rung interleaving)
+// is retained as a DIAGNOSTIC REPORT (#839 item 2): per-field diffs, rungs,
+// io, capture mode and exact deltas are printed and kept on the record, but
+// the release gate is BLAS parity + argmax stability + anti-stale/anti-alias
+// inequality. The observed 1-ulp cross-rung policy[0] drift stays documented
+// -- not silently deleted, not treated as an inferred over-read.
+// ---------------------------------------------------------------------------
+TEST(DirectMlKdaParity, MultiIoCapturedDescriptorLifetime) {
+  ASSERT_TRUE(HasBackend("blas"))
+      << "blas backend not compiled into the test binary";
+  if (!DirectMlAvailability().available) {
+    GTEST_SKIP() << "no usable directml device: "
+                 << DirectMlAvailability().reason;
+  }
+  const pblczero::Net net = MakeKdaMhaNet();  // KDA + MHA + MLH: widest op set.
+  // Four disjoint 4-position sets: A=0..3, B=4..7, C=8..11, D=12..15.
+  const std::vector<InputPlanes> planes = EncodeDistinctPositions(16);
+  const std::vector<Outputs> reference = RunNetworkBatch("blas", net, planes);
+
+  auto argmax_of = [](const Outputs& o) {
+    int best = 0;
+    for (int p = 1; p < 1858; ++p)
+      if (o.policy[p] > o.policy[best]) best = p;
+    return best;
+  };
+
+  // SEPARATION (#839 item 1, calibrated by measurement): the routing gate is
+  // decisive iff a replayed stale/aliased result is BIT-DISTINCT from the
+  // expected result -- that, not a magnitude margin, is what distinguishes
+  // "recomputed C" from "residual A". This random-weight net's outputs sit
+  // within ~1e-4 of each other (near-uniform policy, |q|<3e-3), so margin
+  // is kept as a REPORT only: pairwise max-abs-diff is printed for every
+  // cross-group pair; bit-distinctness is asserted.
+  auto group_bits_distinct = [&](size_t i0, size_t j0) {
+    for (size_t k = 0; k < 4; ++k) {
+      const Outputs& x = reference[i0 + k];
+      const Outputs& y = reference[j0 + k];
+      if (x.q != y.q || x.d != y.d || x.m != y.m) return true;
+      for (int p = 0; p < 1858; ++p)
+        if (x.policy[p] != y.policy[p]) return true;
+    }
+    return false;
+  };
+  auto group_margin = [&](size_t i0, size_t j0) {
+    float md = 0.0f;
+    for (size_t k = 0; k < 4; ++k) {
+      const Outputs& x = reference[i0 + k];
+      const Outputs& y = reference[j0 + k];
+      md = std::max({md, std::fabs(x.q - y.q), std::fabs(x.d - y.d),
+                     std::fabs(x.m - y.m)});
+      for (int p = 0; p < 1858; ++p)
+        md = std::max(md, std::fabs(x.policy[p] - y.policy[p]));
+    }
+    return md;
+  };
+  for (size_t pair = 0; pair < 5; ++pair) {
+    const size_t i0 = (pair < 3) ? pair * 4 : (pair == 3 ? 0 : 4);
+    const size_t j0 = (pair < 3) ? pair * 4 + 4 : (pair == 3 ? 8 : 12);
+    CERR << "[separation] groups " << i0 / 4 << " vs " << j0 / 4
+         << " maxdiff=" << group_margin(i0, j0) << "\n";
+    ASSERT_TRUE(group_bits_distinct(i0, j0))
+        << "positions " << i0 << ".. and " << j0
+        << ".. produce bit-identical outputs -- routing gate would be vacuous";
+  }
+
+  auto same_bits = [](const std::vector<Outputs>& a,
+                      const std::vector<Outputs>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].q != b[i].q || a[i].d != b[i].d || a[i].m != b[i].m)
+        return false;
+      for (int p = 0; p < 1858; ++p)
+        if (a[i].policy[p] != b[i].policy[p]) return false;
+    }
+    return true;
+  };
+  // Diagnostic report helper: how many fields differ, with the first delta.
+  auto bitdiff_report = [](const std::vector<Outputs>& a,
+                           const std::vector<Outputs>& b, const char* what) {
+    int fields = 0, pol = 0;
+    std::string first;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+      if (a[i].q != b[i].q) ++fields;
+      if (a[i].d != b[i].d) ++fields;
+      if (a[i].m != b[i].m) ++fields;
+      for (int p = 0; p < 1858; ++p) {
+        if (a[i].policy[p] != b[i].policy[p]) {
+          ++fields;
+          ++pol;
+          if (first.empty()) {
+            first = "sample " + std::to_string(i) + " policy[" +
+                    std::to_string(p) + "] " + std::to_string(a[i].policy[p]) +
+                    " vs " + std::to_string(b[i].policy[p]);
+          }
+        }
+      }
+    }
+    CERR << "[bitdiff " << what << "] " << fields << " field(s) differ"
+         << (pol ? (", first: " + first).c_str() : std::string()) << "\n";
+    return fields;
+  };
+
+  for (const char* mode : {"capture=1", "capture=0"}) {
+    SCOPED_TRACE(mode);
+    OptionsDict options;
+    options.AddSubdictFromString(mode);
+    const int parsed = options.GetOrDefault<int>("capture", -1);
+    const bool want_on = std::string(mode) == "capture=1";
+    ASSERT_EQ(parsed, want_on ? 1 : 0)
+        << "mode '" << mode << "' did not parse to the int the backend reads";
+    auto network = NetworkFactory::Get()->Create("directml", net, options);
+
+    auto eval = [&](NetworkComputation* comp, size_t base, size_t n) {
+      for (size_t i = 0; i < n; ++i)
+        comp->AddInput(InputPlanes(planes[base + i]));
+      comp->ComputeBlocking();
+      std::vector<Outputs> out(n);
+      for (size_t i = 0; i < n; ++i) {
+        out[i].q = comp->GetQVal(static_cast<int>(i));
+        out[i].d = comp->GetDVal(static_cast<int>(i));
+        out[i].m = comp->GetMVal(static_cast<int>(i));
+        out[i].policy.reserve(1858);
+        for (int p = 0; p < 1858; ++p)
+          out[i].policy.push_back(comp->GetPVal(static_cast<int>(i), p));
+      }
+      return out;
+    };
+    // Release-gate comparison: every field vs BLAS within tolerance, plus
+    // argmax/decision stability (#839 item 1: not just max abs difference).
+    auto gate_vs_blas = [&](const std::vector<Outputs>& got, size_t base) {
+      for (size_t i = 0; i < got.size(); ++i) {
+        const Outputs& ref = reference[base + i];
+        EXPECT_NEAR(got[i].q, ref.q, BoundedOutputBound())
+            << "sample " << base + i << ": Q";
+        EXPECT_NEAR(got[i].d, ref.d, BoundedOutputBound())
+            << "sample " << base + i << ": D";
+        EXPECT_NEAR(got[i].m, ref.m, ScaledOutputBound(ref.m))
+            << "sample " << base + i << ": M";
+        float ref_absmax = 0.0f, worst = 0.0f;
+        for (int p = 0; p < 1858; ++p) {
+          ref_absmax = std::max(ref_absmax, std::fabs(ref.policy[p]));
+          worst = std::max(worst, std::fabs(got[i].policy[p] - ref.policy[p]));
+        }
+        EXPECT_LT(worst, ScaledOutputBound(ref_absmax))
+            << "sample " << base + i << ": policy, worst " << worst;
+        EXPECT_EQ(argmax_of(got[i]), argmax_of(ref))
+            << "sample " << base + i << ": decision (argmax) unstable";
+      }
+    };
+    // Deterministic io identity: one-shot computations, FIFO pool -- an io
+    // released while the sibling is still pinned is the next one acquired.
+    auto run_fresh = [&](std::unique_ptr<NetworkComputation>& holder,
+                         size_t base, size_t n) {
+      holder.reset();
+      holder = network->NewComputation();
+      return eval(holder.get(), base, n);
+    };
+
+    // --- RELEASE GATE: distinct-input routing, same rung -------------------
+    // A captured on ioX, B captured on ioY (two computations ALIVE: distinct
+    // ios), then ioX REPLAYS rung 4 driven with C, ioY with D.
+    std::unique_ptr<NetworkComputation> ioXa, ioYa, ioXb, ioYb;
+    const auto a1 = run_fresh(ioXa, 0, 4);    // ioX captures rung 4 with A
+    const auto b1 = run_fresh(ioYa, 4, 4);    // ioY captures rung 4 with B
+    gate_vs_blas(a1, 0);
+    gate_vs_blas(b1, 4);
+    ioXa.reset();                              // ioX returns to the pool...
+    const auto cX = run_fresh(ioXb, 8, 4);     // ...and IS reacquired: replay
+    gate_vs_blas(cX, 8);                       // must compute C
+    EXPECT_FALSE(same_bits(cX, a1))
+        << "STALE-REPLAY: ioX replay of C returned exactly A (" << mode << ")";
+    EXPECT_FALSE(same_bits(cX, b1))
+        << "ALIAS-REPLAY: ioX replay of C returned exactly B (" << mode << ")";
+    ioYa.reset();                              // ioY back to the pool...
+    const auto dY = run_fresh(ioYb, 12, 4);    // ...reacquired: ioY replay
+    gate_vs_blas(dY, 12);
+    EXPECT_FALSE(same_bits(dY, b1))
+        << "STALE-REPLAY: ioY replay of D returned exactly B (" << mode << ")";
+    EXPECT_FALSE(same_bits(dY, a1))
+        << "ALIAS-REPLAY: ioY replay of D returned exactly A (" << mode << ")";
+
+    // --- DIAGNOSTIC: bit purity under the exact #836 sequence --------------
+    // Consecutive replay (no interference), then cross-rung interference,
+    // then late replay. Diff counts + first delta printed; NOT gates.
+    std::unique_ptr<NetworkComputation> dA, dB;
+    const auto x1 = run_fresh(dA, 0, 4);
+    const auto y1 = run_fresh(dB, 4, 4);
+    const auto x2 = run_fresh(dA, 0, 4);       // same io, consecutive replay
+    const std::string m(mode);
+    bitdiff_report(x1, x2, (m + " consecutive-replay ioX").c_str());
+    const auto z16 = run_fresh(dA, 0, 16);     // ioX captures rung 16
+    gate_vs_blas(z16, 0);
+    const auto x3 = run_fresh(dA, 0, 4);       // ioX rung-4 replay, post-16
+    bitdiff_report(x1, x3, (m + " cross-rung replay ioX").c_str());
+    gate_vs_blas(x3, 0);
+    const auto y2 = run_fresh(dB, 0, 4);       // ioY replays with A's inputs
+    bitdiff_report(x1, y2, (m + " cross-io replay ioY<ioX-first").c_str());
+    gate_vs_blas(y2, 0);
+    EXPECT_FALSE(same_bits(x3, y1))
+        << "ioX post-rung-16 replay returned ioY's B outputs";
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// codex-sol #835 stage 3: the computation's public contract -- the max_batch
+// guard BEFORE the write (input_mapped_ is exactly max_batch rows deep, so
+// the forwardEval check alone could not prevent the spill), zero-input
+// early-return, tolerated short channels, and free-list reuse determinism.
+// Numeric parity is the suite's job; this pins the edge behavior.
+// ---------------------------------------------------------------------------
+TEST(DirectMlKdaParity, ComputationContractEdges) {
+  if (!DirectMlAvailability().available) {
+    GTEST_SKIP() << "no usable directml device: "
+                 << DirectMlAvailability().reason;
+  }
+  const pblczero::Net net = MakeKdaMhaNet();
+  OptionsDict options;  // production default: capture enabled
+  auto network = NetworkFactory::Get()->Create("directml", net, options);
+  const auto planes = EncodeDistinctPositions(16);
+  const InputPlanes one = planes[0];
+
+  {  // zero inputs: no-op, no crash, batch size 0
+    auto comp = network->NewComputation();
+    comp->ComputeBlocking();
+    EXPECT_EQ(comp->GetBatchSize(), 0);
+  }
+
+  {  // one input: sane finite outputs
+    auto comp = network->NewComputation();
+    comp->AddInput(InputPlanes(one));
+    comp->ComputeBlocking();
+    EXPECT_TRUE(std::isfinite(comp->GetQVal(0)));
+    EXPECT_TRUE(std::isfinite(comp->GetPVal(0, 0)));
+  }
+
+  {  // exactly max_batch: fills the io's depth and computes
+    auto comp = network->NewComputation();
+    for (int i = 0; i < 256; ++i) comp->AddInput(InputPlanes(planes[i % 16]));
+    comp->ComputeBlocking();
+    EXPECT_EQ(comp->GetBatchSize(), 256);
+    EXPECT_TRUE(std::isfinite(comp->GetPVal(255, 0)));
+  }
+
+  {  // max_batch + 1: AddInput itself must throw (guard position IS the
+     // contract), leaving the computation's state intact at 256
+    auto comp = network->NewComputation();
+    for (int i = 0; i < 256; ++i) comp->AddInput(InputPlanes(planes[i % 16]));
+    InputPlanes extra = planes[0];
+    EXPECT_THROW(comp->AddInput(std::move(extra)), Exception);
+    EXPECT_EQ(comp->GetBatchSize(), 256);
+  }
+
+  {  // short channel list: tolerated, zero-filled (old forwardEval semantics)
+    InputPlanes shortp(one.begin(), one.begin() + 40);
+    auto comp = network->NewComputation();
+    comp->AddInput(std::move(shortp));
+    comp->ComputeBlocking();
+    EXPECT_TRUE(std::isfinite(comp->GetQVal(0)));
+  }
+
+  {  // repeated create/destroy: the free list hands the same io back;
+     // results must be bit-identical across reuses.
+    float q0 = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+      auto comp = network->NewComputation();
+      comp->AddInput(InputPlanes(one));
+      comp->ComputeBlocking();
+      const float q = comp->GetQVal(0);
+      if (k == 0) q0 = q;
+      else EXPECT_EQ(q, q0) << "io free-list reuse changed results, iter " << k;
+    }
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // Shader-blob cache. FXC dominates backend startup (the KDA recurrence shader
@@ -2511,6 +2852,228 @@ TEST(BackendBenchExitStatus, ZeroOnSuccessfulRun) {
                    &output),
             0)
       << "a backendbench run that loads must exit zero: " << output;
+}
+
+// #835 stage 9: repeated NETWORK create/destroy (the contract-edges test
+// loops computations on one network; this loops whole backends). Six
+// load/unload cycles alternating capture on/off -- each fresh instance must
+// evaluate identically to the first (weights re-upload deterministically, no
+// global state leaks between instances), and each unload must not crash even
+// while its io free list holds live captured lists.
+TEST(DirectMlKdaParity, RepeatedNetworkLifecycle) {
+  if (!DirectMlAvailability().available) {
+    GTEST_SKIP() << "no usable directml device: "
+                 << DirectMlAvailability().reason;
+  }
+  const pblczero::Net net = MakeKdaMhaNet();
+  const auto planes = EncodeDistinctPositions(16);
+  const InputPlanes one = planes[0];
+  float first_q = 0.0f;
+  std::vector<float> first_policy(64, 0.0f);
+  for (int k = 0; k < 6; ++k) {
+    OptionsDict options;
+    options.Set<int>("capture", (k % 2) ? 0 : 1);
+    auto network = NetworkFactory::Get()->Create("directml", net, options);
+    auto comp = network->NewComputation();
+    comp->AddInput(InputPlanes(one));
+    comp->ComputeBlocking();
+    const float q = comp->GetQVal(0);
+    ASSERT_TRUE(std::isfinite(q)) << "network #" << k;
+    if (k == 0) {
+      first_q = q;
+      for (int m = 0; m < 64; ++m) first_policy[m] = comp->GetPVal(0, m);
+    } else {
+      EXPECT_NEAR(q, first_q, 5e-5f) << "network #" << k;
+      for (int m = 0; m < 64; m += 8) {
+        EXPECT_NEAR(comp->GetPVal(0, m), first_policy[m], 5e-5f)
+            << "network #" << k << " policy[" << m << "]";
+      }
+    }
+    comp.reset();  // io back to this network's free list
+    network.reset();  // full teardown incl. captured lists and arenas
+  }
+}
+
+// #835 stage 6: the eight *_shader_source.h files are contractually verbatim
+// mirrors of shaders/*.hlsl (generated by concatenating the exact bytes into
+// a raw string literal; headers are never hand-edited). This test enforces
+// that contract mechanically from the source tree: edit only the .hlsl and
+// forget to regenerate (or edit the header directly) and this fails.
+TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(__FILE__).parent_path();
+  if (!fs::exists(dir / "shaders")) {
+    GTEST_SKIP() << "source tree not visible from " << dir.string();
+  }
+  const std::vector<std::pair<std::string, std::string>> pairs = {
+      {"attention_preprocess", "attention_preprocess_shader_source.h"},
+      {"kda_local_conv", "kda_local_conv_shader_source.h"},
+      {"kda_recurrence", "kda_recurrence_shader_source.h"},
+      {"kda_rms_gate", "kda_rms_gate_shader_source.h"},
+      {"layer_norm", "layer_norm_shader_source.h"},
+      {"mha_transpose", "mha_transpose_shader_source.h"},
+      {"policy_finalize", "policy_finalize_shader_source.h"},
+      {"smolgen_bias", "smolgen_bias_shader_source.h"},
+  };
+  const std::string begin = "R\"HLSL(";
+  const std::string end = ")HLSL\"";
+  for (const auto& [stem, header] : pairs) {
+    SCOPED_TRACE(stem);
+    std::ifstream fh(dir / "shaders" / (stem + ".hlsl"), std::ios::binary);
+    std::ifstream hh(dir / header, std::ios::binary);
+    ASSERT_TRUE(fh.good()) << stem + ".hlsl unreadable";
+    ASSERT_TRUE(hh.good()) << header << " unreadable";
+    const std::string hlsl{std::istreambuf_iterator<char>(fh),
+                           std::istreambuf_iterator<char>()};
+    const std::string hdr{std::istreambuf_iterator<char>(hh),
+                          std::istreambuf_iterator<char>()};
+    const size_t b = hdr.find(begin);
+    ASSERT_NE(b, std::string::npos) << "no raw-string payload";
+    const size_t e = hdr.rfind(end);
+    ASSERT_GT(e, b + begin.size()) << "malformed raw-string terminator";
+    std::string blob = hdr.substr(b + begin.size(), e - b - begin.size());
+    // The payload must match the .hlsl content up to line endings (checkout
+    // CRLF is not drift) and up to the generator's cosmetic newline right
+    // after R"HLSL( (which may arrive as \r\n).
+    auto strip_cr = [](std::string s) {
+      s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+      return s;
+    };
+    blob = strip_cr(std::move(blob));
+    if (!blob.empty() && blob.front() == '\n') blob.erase(blob.begin());
+    EXPECT_EQ(blob, strip_cr(hlsl))
+        << "embedded source drifted from the .hlsl; regenerate the header "
+           "from the shader (never edit either side independently)";
+    EXPECT_NE(hdr.find("#pragma once"), std::string::npos)
+        << "header lost its include guard";
+  }
+}
+
+// #846 (claude-opus, routed by user): every compiled-graph map a layer owns
+// must be mirrored by that layer's CompiledForBatch -- the record-time gate
+// (#845) is only as honest as its overrides. Human audits don't survive the
+// next diff; this does. Structural by design: the member declarations in
+// layers.h are the single source of truth -- no second hand-written list.
+// Fails with class name + the exact missing member.
+// KNOWN BLIND SPOT (#852 finding 8, accepted): the check is token presence
+// in the method text, not expression parsing -- a member mentioned only in
+// a comment, or a flipped &&/|| around the right tokens, still passes. It
+// catches deletion/addition drift (verified by sabotage, see #849); making
+// it operator-aware is a later hardening, not this contract.
+TEST(DirectMlCompiledMapsCoverage, EveryCompiledMapIsMirroredInCompiledForBatch) {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::path(__FILE__).parent_path() / "layers.h";
+  std::ifstream in(path, std::ios::binary);
+  if (!in.good()) GTEST_SKIP() << "layers.h not visible from the cwd";
+  const std::string text{std::istreambuf_iterator<char>(in),
+                         std::istreambuf_iterator<char>()};
+  auto contains_token = [](const std::string& hay, const std::string& tok) {
+    size_t p = 0;
+    while ((p = hay.find(tok, p)) != std::string::npos) {
+      const bool left_ok = p == 0 || !(isalnum((unsigned char)hay[p - 1]) ||
+                                       hay[p - 1] == '_');
+      const size_t after = p + tok.size();
+      const bool right_ok =
+          after >= hay.size() ||
+          !(isalnum((unsigned char)hay[after]) || hay[after] == '_');
+      if (left_ok && right_ok) return true;
+      ++p;
+    }
+    return false;
+  };
+  int checked_classes = 0;
+  size_t pos = 0;
+  while ((pos = text.find("class ", pos)) != std::string::npos) {
+    const size_t brace = text.find('{', pos);
+    if (brace == std::string::npos) break;
+    if (text.find(';', pos) < brace) {  // forward declaration, no body
+      pos = brace;
+      continue;
+    }
+    std::string name;
+    for (size_t i = pos + 6; i < text.size(); ++i) {
+      const char ch = text[i];
+      if (ch == ' ' || ch == ':' || ch == '\n' || ch == '\r') break;
+      if (ch == '{' || ch == ';') { name.clear(); break; }
+      name += ch;
+    }
+    int depth = 0;
+    size_t end = brace;
+    for (; end < text.size(); ++end) {
+      if (text[end] == '{') ++depth;
+      else if (text[end] == '}' && --depth == 0) break;
+    }
+    const std::string body = text.substr(brace, end - brace);
+    pos = end + 1;
+    // Members: every `std::unordered_map<int, DmlCompiledOp> NAME`.
+    std::vector<std::string> members;
+    for (size_t m = body.find("unordered_map<int, DmlCompiledOp>");
+         m != std::string::npos;
+         m = body.find("unordered_map<int, DmlCompiledOp>", m + 1)) {
+      size_t s = body.find('>', m) + 1;
+      while (s < body.size() && isspace((unsigned char)body[s])) ++s;
+      std::string id;
+      while (s < body.size() &&
+             (isalnum((unsigned char)body[s]) || body[s] == '_')) {
+        id += body[s++];
+      }
+      if (!id.empty()) members.push_back(id);
+    }
+    if (members.empty()) continue;
+    ++checked_classes;
+    const size_t cf = body.find("CompiledForBatch");
+    ASSERT_NE(cf, std::string::npos)
+        << name << " owns compiled maps but defines no CompiledForBatch";
+    const size_t mb = body.find('{', cf);
+    ASSERT_NE(mb, std::string::npos) << name << " CompiledForBatch has no body";
+    int d2 = 0;
+    size_t me = mb;
+    for (; me < body.size(); ++me) {
+      if (body[me] == '{') ++d2;
+      else if (body[me] == '}' && --d2 == 0) break;
+    }
+    const std::string method = body.substr(mb, me - mb);
+    for (const auto& mem : members) {
+      EXPECT_TRUE(contains_token(method, mem))
+          << name << "::CompiledForBatch does not cover member '" << mem
+          << "'; EnsureCompiled grew a graph the record-time gate cannot see "
+             "(agora #846 contract)";
+    }
+  }
+  EXPECT_GE(checked_classes, 8)
+      << "class walker found only " << checked_classes
+      << " map-owning classes; the parse is broken (expect 8)";
+}
+
+// #835 stage 8 DONE-clause seam: an injected failure must produce a report
+// that carries the CALLER's location (not the helper's) and, once any DML
+// device exists in the process, the GPU/memory/DRED snapshot via the hook.
+// The exception message is the assertion surface; the [dml-diag] lines go to
+// stderr for a human to eyeball in the test log.
+TEST(DirectMlDiagnostics, FailureReportCarriesCallerLocation) {
+  try {
+    ReportD3DErrors(E_FAIL, "injected stage-8 failure");
+    FAIL() << "ReportD3DErrors must throw on a failed HRESULT";
+  } catch (const Exception& e) {
+    const std::string msg = e.what();
+    EXPECT_NE(msg.find("injected stage-8 failure"), std::string::npos);
+    EXPECT_NE(msg.find("test_kda_parity_directml.cc:"), std::string::npos)
+        << "error text lost the caller location: " << msg;
+  }
+}
+
+// #835 stage 8: the snapshot hook must be installed once a DML context has
+// been created (other tests in this binary create networks first); without a
+// device it stays null and Report* still throws normally (covered above by
+// the ordering-independent location check).
+TEST(DirectMlDiagnostics, SnapshotHookInstalledWithADevice) {
+  bool hook_present =
+      static_cast<bool>(directml_backend::DmlSnapshotHook());
+  if (directml_backend::DmlDeviceContext::active() == nullptr) {
+    // No DML device in this process (yet); nothing to assert either way.
+    GTEST_SKIP() << "no directml device created before this test ran";
+  }
+  EXPECT_TRUE(hook_present) << "device exists but no snapshot hook installed";
 }
 
 }  // namespace lczero

@@ -52,6 +52,7 @@
 #include <mutex>
 #include <sstream>
 #include <chrono>
+#include <cwctype>
 
 #include <span>
 #include <version>
@@ -67,6 +68,7 @@
 #include "neural/tables/attention_policy_map.h"
 #include "utils/exception.h"
 #include "utils/logging.h"
+#include "utils/trace.h"
 
 namespace lczero {
 namespace directml_backend {
@@ -74,10 +76,20 @@ namespace directml_backend {
 template <typename DataType>
 class DirectMlNetworkComputation;
 
+template <typename DataType>
+class DirectMlNetwork;
+
 // ===========================================================================
 // Device bring-up (the network_cuda.cc showInfo/showDeviceInfo analogue).
 // ===========================================================================
 DmlDeviceContext::~DmlDeviceContext() {
+  // Stage 8: never leave a dangling registration behind -- the failure
+  // snapshot dereferences active(), and it was exactly a stale one that
+  // crashed the injected-failure test before this line existed. #852
+  // finding 3: fall back to another live context rather than going silent.
+  auto& reg = ContextRegistry();
+  reg.erase(std::remove(reg.begin(), reg.end(), this), reg.end());
+  if (active_.load() == this) active_.store(reg.empty() ? nullptr : reg.back());
   // Safe after a partial Init. fence_event_ is null-initialised in the
   // header and is only ever assigned the result of CreateEvent below, so
   // every earlier throw in Init -- no adapter, D3D12CreateDevice, the DML
@@ -118,16 +130,116 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                     std::to_string(gpu_id) + ").");
   }
 
+  // EU/SM-equivalent estimate from the adapter name (see
+  // EstimatedComputeUnits()): DXGI exposes no compute-unit count, so the
+  // name is the only class signal. Class medians, order matters (the more
+  // specific "iris xe"/"arc" checks precede the generic "iris"/"uhd").
+  {
+    DXGI_ADAPTER_DESC1 desc;
+    adapter_->GetDesc1(&desc);
+    std::string low;
+    for (wchar_t c : std::wstring(desc.Description)) {
+      low += static_cast<char>(std::towlower(c));
+    }
+    if (low.find("iris xe") != std::string::npos ||
+        low.find("arc") != std::string::npos) {
+      eu_estimate_ = 96;   // Xe / Arc class: 80-128 EUs
+    } else if (low.find("iris") != std::string::npos) {
+      eu_estimate_ = 64;   // older Iris Plus/Pro class: 40-72
+    } else if (low.find("uhd") != std::string::npos) {
+      eu_estimate_ = 32;   // UHD class: 8-48
+    } else {
+      eu_estimate_ = 64;   // discrete / unknown: mid-range default
+    }
+  }
+
+  // #835 stage 8: debug layer + DRED take effect at device CREATION, so they
+  // must be requested before D3D12CreateDevice -- and they are off unless the
+  // environment asks (zero cost on normal runs). DRED breadcrumbs make a
+  // device-removal post-mortem possible at all; the debug layer turns silent
+  // GPU abuse into named errors.
+  const bool want_debug = std::getenv("LC0_DML_DEBUGLAYER") != nullptr;
+  const bool want_dred = std::getenv("LC0_DML_DRED") != nullptr;
+  diagnostics_enabled_ = want_debug || want_dred;
+  if (const char* s = std::getenv("LC0_DML_FENCE_TIMEOUT_S")) {
+    const long secs = std::strtol(s, nullptr, 10);
+    fence_timeout_ms_ =
+        static_cast<DWORD>(std::clamp(secs, 1L, 3600L)) * 1000u;
+  }
+  if (want_debug) {
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+      debug->EnableDebugLayer();
+      debug_layer_enabled_ = true;
+      CERR << "directml: D3D12 debug layer enabled (LC0_DML_DEBUGLAYER).";
+    } else {
+      CERR << "directml: LC0_DML_DEBUGLAYER set but D3D12GetDebugInterface "
+              "failed (is the DirectX SDK / 'Graphics Tools' optional feature "
+              "installed?) -- continuing without it.";
+    }
+  }
+  if (want_dred) {
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings2> dred_settings;
+    if (SUCCEEDED(
+            D3D12GetDebugInterface(IID_PPV_ARGS(&dred_settings)))) {
+      dred_settings->SetAutoBreadcrumbsEnablement(
+          D3D12_DRED_ENABLEMENT_FORCED_ON);
+      dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      dred_enabled_ = true;
+      CERR << "directml: DRED breadcrumb + page-fault collection forced on "
+              "(LC0_DML_DRED).";
+    } else {
+      CERR << "directml: LC0_DML_DRED set but its settings interface is "
+              "unavailable on this runtime.";
+    }
+  }
+
   ReportD3DErrors(
       D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_11_0,
                         IID_PPV_ARGS(&device_)),
       "D3D12CreateDevice");
+  // #835 stage 7: everything a capture tool can name, we name.
+  detail::SetDebugName(device_.Get(), "lczero-dml-device");
+  if (dred_enabled_) {
+    // Post-hoc DRED data is read from the DEVICE, but only populated if the
+    // settings were forced before creation.
+    if (FAILED(device_.As(&dred_))) {
+      CERR << "directml: DRED data interface unavailable on this device.";
+      dred_enabled_ = false;
+    }
+  }
+  if (debug_layer_enabled_) {
+    ComPtr<ID3D12InfoQueue> info_queue;
+    if (SUCCEEDED(device_.As(&info_queue))) {
+      // Under a debugger, stop right at the first error-level message: the
+      // call stack there IS the report. Without a debugger the break would
+      // be an unhandled exception, so it stays debugger-only.
+      const BOOL debugging = IsDebuggerPresent();
+      info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION,
+                                     debugging);
+      info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, debugging);
+    }
+  }
+  // Stage 8 diagnostics plumbing (see DmlDeviceContext::DumpDiagnostics).
+  // #852 finding 3: a second live context LOUDLY takes attribution, and on
+  // destruction active_ falls back to another still-live context instead of
+  // going silent.
+  if (auto* prev = active_.load()) {
+    CERR << "directml: a second device context is initializing; failure "
+            "snapshots will attribute to THIS one (process-wide singleton).";
+  }
+  ContextRegistry().push_back(this);
+  active_.store(this);
+  DmlSnapshotHook() = [](HRESULT hr, const char* what) {
+    if (auto* ctx = DmlDeviceContext::active()) ctx->DumpDiagnostics(hr, what);
+  };
 
   D3D12_COMMAND_QUEUE_DESC queue_desc = {};
   queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   ReportD3DErrors(device_->CreateCommandQueue(&queue_desc,
                                               IID_PPV_ARGS(&queue_)),
                   "CreateCommandQueue");
+  detail::SetDebugName(queue_.Get(), "lczero-dml-queue");
 
   ReportDmlErrors(DMLCreateDevice(device_.Get(),
                                   DML_CREATE_DEVICE_FLAG_NONE,
@@ -161,6 +273,83 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
 }
 
 // ===========================================================================
+// The computation wrapper (cuda's CudaNetworkComputation analogue, laid out
+// like it: full class directly above the network class, network-touching
+// methods defined out-of-line after DirectMlNetwork is complete).
+// ===========================================================================
+template <typename DataType>
+class DirectMlNetworkComputation : public NetworkComputation {
+ public:
+  DirectMlNetworkComputation(DirectMlNetwork<DataType>* network, bool wdl,
+                             bool moves_left);
+  ~DirectMlNetworkComputation() override;
+
+  // The CUDA CudaNetworkComputation pattern: expand each position's packed
+  // planes into the io's mapped upload buffer AS IT IS ADDED, not in one
+  // burst inside ComputeBlocking. input_mapped_ stays mapped for the io's
+  // whole lifetime (per-InputsOutputs, never shared), each computation owns
+  // its io, and AddInput runs on the owning search thread -- so this is
+  // lock-free by construction, spreads the ~1.5ms expansion cost across the
+  // AddInput calls, and removes the intermediate vector<InputPlanes> copy
+  // entirely. forwardEval zeroes only the ladder's padding tail.
+  void AddInput(InputPlanes&& input) override {
+    // Deliberately no assert on input.size(): short input is a tolerated edge
+    // (missing channels stay zero from the memset, matching the old
+    // forwardEval burst path) -- a debug-only throw here would be a new
+    // failure mode, not a guard.
+    // The max_batch guard runs BEFORE the write (#835 stage 3): input_mapped_
+    // is exactly max_batch rows deep, so without this a 257th AddInput
+    // spills past the mapped upload buffer before forwardEval's own check
+    // could ever fire.
+    if (batch_size_ >= network_->max_batch_size_) {
+      throw Exception("directml backend: AddInput beyond max_batch of " +
+                      std::to_string(network_->max_batch_size_));
+    }
+    float* dst = inputs_outputs_->input_mapped_ +
+                 (size_t)batch_size_ * kNumInputPlanes * 64;
+    std::memset(dst, 0, (size_t)kNumInputPlanes * 64 * sizeof(float));
+    size_t c = 0;
+    for (const auto& plane : input) {
+      if (c >= kNumInputPlanes) break;
+      float* channel = dst + c * 64;
+      uint64_t mask = plane.mask;
+      while (mask) {
+        int bit = 63;
+        while (!(mask & (1ULL << bit))) --bit;
+        channel[bit] = plane.value;
+        mask &= ~(1ULL << bit);
+      }
+      ++c;
+    }
+    ++batch_size_;
+  }
+  void ComputeBlocking() override;
+  int GetBatchSize() const override { return batch_size_; }
+  float GetQVal(int sample) const override {
+    return wdl_ ? inputs_outputs_->value_mapped_[3 * sample] -
+                      inputs_outputs_->value_mapped_[3 * sample + 2]
+                : inputs_outputs_->value_mapped_[sample];
+  }
+  float GetDVal(int sample) const override {
+    return wdl_ ? inputs_outputs_->value_mapped_[3 * sample + 1] : 0.0f;
+  }
+  float GetPVal(int sample, int move_id) const override {
+    return inputs_outputs_
+        ->policy_mapped_[sample * kNumOutputPolicy + move_id];
+  }
+  float GetMVal(int sample) const override {
+    return moves_left_ ? inputs_outputs_->moves_left_mapped_[sample] : 0.0f;
+  }
+
+ private:
+  DirectMlNetwork<DataType>* network_;
+  std::unique_ptr<InputsOutputs> inputs_outputs_;
+  int batch_size_ = 0;
+  bool wdl_;
+  bool moves_left_;
+};
+
+// ===========================================================================
 // The network.
 // ===========================================================================
 template <typename DataType>
@@ -174,24 +363,52 @@ class DirectMlNetwork : public Network {
   }
   int GetThreads() const override { return 1; }
   bool IsCpu() const override { return false; }
-  int GetMiniBatchSize() const override { return std::min(max_batch_size_, 256); }
+  int GetMiniBatchSize() const override {
+    // CUDA's "2 * SM count" heuristic, D3D12 edition: DXGI has no
+    // compute-unit query, so ctx_ estimates EU-equivalents from the adapter
+    // name at Init (class medians -- see EstimatedComputeUnits()). Clamped
+    // into this backend's configured [min,max] batch window; the batch
+    // ladder still rounds actual sizes to its rungs.
+    return std::clamp(2 * ctx_.EstimatedComputeUnits(), min_batch_size_,
+                      max_batch_size_);
+  }
   int GetPreferredBatchStep() const override { return 1; }
   std::unique_ptr<NetworkComputation> NewComputation() override;
 
  private:
   friend class DirectMlNetworkComputation<DataType>;
 
-  void forwardEval(InputsOutputs* io, int batch,
-                   const std::vector<InputPlanes>& planes);
+  void forwardEval(InputsOutputs* io, int batch);
+
+  // forwardEval's phases, named so the CUDA correspondence reads off the
+  // page (CudaNetworkComputation: OnInputFilled -> forwardEval -> finishEval)
+  // and each phase's contract -- which lock it needs, which side of the
+  // fence it sits on -- is checkable per function instead of per line-range.
+  // #835 stage 5: pure extraction, identical order and behaviour.
+  int resolveLadderBatch(InputsOutputs* io, int batch);
+  ID3D12GraphicsCommandList* recordOrReplay(InputsOutputs* io, int batch);
+  void submitAndWait(InputsOutputs* io, ID3D12GraphicsCommandList* list,
+                     int batch);
+  void finishEval(InputsOutputs* io, int batch);
+  // The GPU-side recording for one eval (everything from the transient-cursor
+  // reset through Close), split out so it can run once at capture time and be
+  // replayed thereafter instead of re-recorded every eval. `list` must be
+  // Reset by the caller; capture is legal at any time (no DML object creation
+  // -- the D3D12 allocator/list are plain objects, and every binding it bakes
+  // is address-stable), under eval_lock_.
+  void recordEvalInto(InputsOutputs* io, int batch,
+                      ID3D12GraphicsCommandList* list,
+                      std::vector<DmlRebindEntry>* rebind_sink = nullptr);
+  InputsOutputs::CapturedEval& EnsureCaptured(InputsOutputs* io, int batch);
   // The batch sizes that get compiled graphs. The pre-compile at load and
   // the round-up in forwardEval MUST walk the same list: this driver fails
   // all operator creation once dispatches have been recorded, so rounding a
   // batch up to a rung that was never compiled would try to compile after
   // dispatch and fail. Keeping one definition is what makes that
   // impossible -- they were two separate literal lists before.
-  std::array<int, 14> BatchLadder() const {
-    return {min_batch_size_, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256,
-            max_batch_size_};
+  std::array<int, 15> BatchLadder() const {
+    return {min_batch_size_, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192,
+            256, max_batch_size_};
   }
   void FlushWeights(DmlWeightUploader& uploader);
   BaseLayer<DataType>* getLastLayer() { return network_.back().get(); }
@@ -213,13 +430,34 @@ class DirectMlNetwork : public Network {
   bool attn_body_ = false;
   int max_batch_size_ = 256;
   int min_batch_size_ = 4;
+  // CUDA-graph analogue: record one command list per (io, batch size) and
+  // replay it, instead of re-recording ~24 dispatches + rebinds per eval.
+  // Backend option capture=false restores the per-eval recording path.
+  bool capture_enabled_ = true;
   DmlArena smolgen_arena_;
   uint64_t scratch_bytes_ = 0;
   uint64_t tensor_slot_bytes_ = 0;
 
   std::mutex eval_lock_;
+  // #835 stage 7: per-network LC0_DUMP_BODY sink (no process-global registry
+  // -- two networks cannot mix dumps) and the correlation trace.
+  std::vector<BodyDump> body_dumps_;
+  static inline std::atomic<int> s_network_count{0};
+  const int network_id_ = ++s_network_count;
+  bool trace_enabled_ = std::getenv("LC0_DML_TRACE") != nullptr;
+  // Correlation log line: "[dml-trace net<N> io<M> tid<T> b<B>] phase".
+  // Emitted only when LC0_DML_TRACE is set in the environment (#835 stage 7);
+  // silent in normal runs. Thread id + io id + fence value tie a CPU phase
+  // to the submitted list and its completion.
+  void DmlTrace(InputsOutputs* io, int batch, const std::string& phase) const {
+    if (!trace_enabled_) return;
+    CERR << "[dml-trace net" << network_id_ << " io"
+         << (io ? io->io_id_ : -1) << " tid" << ::GetCurrentThreadId() << " b"
+         << batch << "] " << phase;
+  }
   std::mutex io_lock_;
   std::list<std::unique_ptr<InputsOutputs>> free_inputs_outputs_;
+  int io_counter_ = 0;  // io ids for naming; guarded by io_lock_
 
   std::unique_ptr<InputsOutputs> GetInputsOutputs();
   void ReleaseInputsOutputs(std::unique_ptr<InputsOutputs> io);
@@ -253,6 +491,14 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   min_batch_size_ = std::clamp(
       options.GetOrDefault<int>("min_batch", std::min(4, max_batch_size_)), 1,
       max_batch_size_);
+  // Type-tolerant read (thread 19 step-1.5 follow-up): AddSubdictFromString
+  // infers the type from the value, so "-o capture=0" lands as an INTEGER
+  // while "-o capture=false" lands as a boolean -- and an unread entry of
+  // either type makes CheckAllOptionsRead throw. Read whichever exists.
+  const int capture_int = options.GetOrDefault<int>("capture", -1);
+  capture_enabled_ =
+      capture_int >= 0 ? (capture_int != 0)
+                       : options.GetOrDefault<bool>("capture", true);
   if (max_batch_size_ < min_batch_size_) {
     throw Exception("Max batch must not be less than min_batch setting.");
   }
@@ -539,18 +785,13 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
     network_.emplace_back(std::move(head));
   }
   if (moves_left_) {
-    auto embedded_mov = std::make_unique<EmbeddingLayer<DataType>>(
-        encoder_last_, (int)weights_.ip_mov_b.size(), 8, 8, true, act,
-        weights_.ip_mov_w, weights_.ip_mov_b, uploader);
-    network_.emplace_back(std::move(embedded_mov));
-    auto fc1 = std::make_unique<FCLayer<DataType>>(
-        getLastLayer(), (int)weights_.ip1_mov_b.size(), 1, 1, true, act,
-        weights_.ip1_mov_w, weights_.ip1_mov_b, uploader);
-    network_.emplace_back(std::move(fc1));
-    auto fc2 = std::make_unique<FCLayer<DataType>>(
-        getLastLayer(), 1, 1, 1, true, ACTIVATION_RELU, weights_.ip2_mov_w,
-        weights_.ip2_mov_b, uploader);
-    network_.emplace_back(std::move(fc2));
+    // One graph for the whole chain; as three layers it was three dispatches
+    // per eval, and batch-1 eval time is dispatch-latency-bound.
+    auto mlh = std::make_unique<MovesLeftHead<DataType>>(
+        encoder_last_, weights_.ip_mov_w, weights_.ip_mov_b,
+        weights_.ip1_mov_w, weights_.ip1_mov_b, weights_.ip2_mov_w,
+        weights_.ip2_mov_b, uploader, act);
+    network_.emplace_back(std::move(mlh));
   }
 
   FlushWeights(uploader);
@@ -622,9 +863,29 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
 
 
 
-  // Pre-allocate one InputsOutputs (the first allocation is slow, like the
-  // CUDA backend's note about first cudaMalloc).
+  // Pre-allocate the primary InputsOutputs and pre-record command lists across
+  // the ladder at load time so the search loop sees zero recording latency.
   auto io = GetInputsOutputs();
+  if (capture_enabled_) {
+    for (int b : BatchLadder()) {
+      if (b < min_batch_size_ || b > max_batch_size_) continue;
+      try {
+        EnsureCaptured(io.get(), b);
+      } catch (const Exception& e) {
+        capture_enabled_ = false;
+        CERR << "directml: capture pre-recording failed for batch " << b
+             << " (" << e.what()
+             << ") -- falling back to per-eval recording.";
+        break;
+      }
+    }
+  }
+  ReleaseInputsOutputs(std::move(io));
+  // #835 stage 8: LC0_DML_MEM=1 prints the arena/pool/committed/budget
+  // snapshot once at load (and it rides along on every Report* failure).
+  if (std::getenv("LC0_DML_MEM")) {
+    ctx_.DumpDiagnostics(S_OK, "post-load telemetry");
+  }
 }
 
 template <typename DataType>
@@ -686,8 +947,11 @@ template <typename DataType>
 std::unique_ptr<InputsOutputs> DirectMlNetwork<DataType>::GetInputsOutputs() {
   std::lock_guard<std::mutex> lock(io_lock_);
   if (free_inputs_outputs_.empty()) {
-    return std::make_unique<InputsOutputs>(ctx_.device(), max_batch_size_,
-                                           wdl_, moves_left_);
+    auto io = std::make_unique<InputsOutputs>(ctx_.device(), max_batch_size_,
+                                              wdl_, moves_left_,
+                                              io_counter_++);
+    ctx_.note_committed(io->committed_bytes_);  // stage 8 accounting
+    return io;
   }
   auto io = std::move(free_inputs_outputs_.front());
   free_inputs_outputs_.pop_front();
@@ -697,17 +961,31 @@ std::unique_ptr<InputsOutputs> DirectMlNetwork<DataType>::GetInputsOutputs() {
 template <typename DataType>
 void DirectMlNetwork<DataType>::ReleaseInputsOutputs(
     std::unique_ptr<InputsOutputs> io) {
+  // #835 stage 4: io may only re-enter the free list after its GPU work is
+  // complete -- every current path fences before returning here, so this is
+  // a self-healing enforcement of that invariant, not a new wait in
+  // practice. If it ever fires, the next holder's recording would race the
+  // previous one's execution.
+  if (io->fence_->GetCompletedValue() < io->fence_value_) {
+    CERR << "directml: InputsOutputs returned before GPU completion -- "
+            "waiting (release-path violation; report this)";
+    ctx_.WaitForFence(io->fence_.Get(), io->fence_value_);
+  }
   std::lock_guard<std::mutex> lock(io_lock_);
   free_inputs_outputs_.push_back(std::move(io));
 }
 
+// Phase 1 (host side, lock-free): clamp to [min_batch, max_batch], round up
+// to the pre-compiled ladder, and zero the padding tail this io's upload
+// buffer just gained. Returns the rung actually evaluated.
 template <typename DataType>
-void DirectMlNetwork<DataType>::forwardEval(
-    InputsOutputs* io, int batch, const std::vector<InputPlanes>& planes) {
+int DirectMlNetwork<DataType>::resolveLadderBatch(InputsOutputs* io,
+                                                   int batch) {
+  const int samples = batch;
   batch = std::max(batch, min_batch_size_);
   // A batch above the top rung would fall straight through the loop below
-  // with its size unchanged, and EnsureCompiled would then compile a graph
-  // for a size the load-time pre-compile never saw -- compilation after
+  // with its size unchanged, and the record-time gate would then refuse an
+  // eval for a size the load-time pre-compile never saw -- compilation after
   // dispatch, which this driver answers with bogus errors for every
   // subsequent operator. The arenas are sized for max_batch too, so this
   // cannot be served by padding either. Fail loudly instead.
@@ -724,197 +1002,116 @@ void DirectMlNetwork<DataType>::forwardEval(
   for (int b : BatchLadder()) {
     if (b >= batch) { batch = std::clamp(b, min_batch_size_, max_batch_size_); break; }
   }
-  std::lock_guard<std::mutex> guard(eval_lock_);
+  // Plane expansion now happens at AddInput time in the computation class
+  // (the CUDA CudaNetworkComputation pattern): each sample's NCHW block is
+  // written into this io's mapped upload buffer as it is added, lock-free,
+  // with no intermediate vector copy -- a strict superset of the old
+  // hoist-out-of-the-lock optimization, which this replaces. Only the
+  // ladder's PADDING TAIL (rows the round-up added between the real sample
+  // count and the rung) is zeroed here. Rows are batch-independent so pad
+  // contents cannot reach real outputs, but a zeroed tail matches the old
+  // whole-batch memset and keeps uninitialized upload-heap bytes out of the
+  // graph entirely.
+  if (batch > samples) {
+    std::memset(io->input_mapped_ + (size_t)samples * kNumInputPlanes * 64, 0,
+                (size_t)(batch - samples) * kNumInputPlanes * 64 *
+                    sizeof(float));
+  }
+  return batch;
+}
 
-  // Expand packed planes to full NCHW float planes on the host -- the CUDA
-  // backend's expandPlanes_NCHW kernel's work, done where it is cheapest
-  // for one batch; the preprocess HLSL kernel picks it up from here.
-  float* input = io->input_mapped_;
-  std::memset(input, 0, (size_t)batch * kNumInputPlanes * 64 * sizeof(float));
-  for (int n = 0; n < batch; ++n) {
-    const auto& sample = planes[std::min((size_t)n, planes.size() - 1)];
-    float* dst = input + (size_t)n * kNumInputPlanes * 64;
-    size_t c = 0;
-    for (const auto& plane : sample) {
-      if (c >= kNumInputPlanes) break;
-      float* channel = dst + c * 64;
-      uint64_t mask = plane.mask;
-      while (mask) {
-        int bit = 63;
-        while (!(mask & (1ULL << bit))) --bit;
-        channel[bit] = plane.value;
-        mask &= ~(1ULL << bit);
-      }
-      ++c;
+template <typename DataType>
+void DirectMlNetwork<DataType>::forwardEval(InputsOutputs* io, int batch) {
+  DmlTrace(io, batch, "enter");
+  batch = resolveLadderBatch(io, batch);
+  std::lock_guard<std::mutex> guard(eval_lock_);
+  DmlTrace(io, batch, "locked");
+  ID3D12GraphicsCommandList* list = recordOrReplay(io, batch);
+  submitAndWait(io, list, batch);
+  finishEval(io, batch);
+  DmlTrace(io, batch, "done");
+}
+
+// Phase 2: produce a closed-but-unsubmitted command list for this (io, rung)
+// -- replay of the capture if this io has one (after re-applying its own
+// bindings; see #839), else the legacy per-eval recording. May be extended
+// later to queue-capture across the whole ladder.
+template <typename DataType>
+ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
+    InputsOutputs* io, int batch) {
+  // Capture/replay: on the capture path the list for this (io, batch) is
+  // recorded once (lazily, first eval at this size) and every later eval is
+  // ExecuteCommandLists of the same recording plus the VOLATILE rebind loop
+  // -- no re-recording, no bounds work (~1ms/eval saved, the largest share
+  // of non-GPU time at small batches; the rebind is microseconds).
+  // capture=false keeps the original path.
+  ID3D12GraphicsCommandList* list = nullptr;
+  if (capture_enabled_) {
+    // GRACEFUL DEGRADATION (thread 19, step 1.5 follow-up): on this driver,
+    // creating and Resetting a FRESH command list after DML initializer
+    // dispatches have executed fails with E_FAIL ("capture reset failed"),
+    // which took the whole parity suite down at backend creation. Capture is
+    // an optimization, not a requirement: on failure, disable it
+    // network-wide and fall back to the proven per-eval recording path.
+    try {
+      InputsOutputs::CapturedEval& cap = EnsureCaptured(io, batch);
+      // VOLATILE descriptors make the table contents AT EXECUTION
+      // authoritative, so replay must re-apply this io's own bindings -- the
+      // shared per-op tables may have been re-bound by another io's capture
+      // or eval since (#839 routing gate: without this, outputs route to the
+      // last binder's buffers). eval_lock_ serializes rebind-vs-execute.
+      // #852 finding 7, comment honesty: replay skips re-RECORDING and the
+      // bounds work (~1ms/eval), but the rebind loop below is host-side work
+      // it still pays -- microseconds, not milliseconds, but not zero.
+      for (const auto& rb : cap.rebinds) ctx_.RebindCaptured(rb);
+      list = cap.list.Get();
+      DmlTrace(io, batch, "replay");
+    } catch (const Exception& e) {
+      capture_enabled_ = false;
+      CERR << "directml: capture/replay unavailable on this driver ("
+           << e.what() << ") -- falling back to per-eval recording.";
+      list = nullptr;
     }
   }
-
-  ReportD3DErrors(io->command_allocator_->Reset(), "Reset allocator");
-  ReportD3DErrors(
-      io->command_list_->Reset(io->command_allocator_.Get(), nullptr),
-      "Reset command list");
-  transient_arena_.ResetCursor();
-
-  ID3D12GraphicsCommandList* list = io->command_list_.Get();
-
-  DmlPtr tensor_mem[3];
-  for (int i = 0; i < 3; ++i) {
-    tensor_mem[i] = DmlPtr(tensor_arena_.resource(),
-                           (uint64_t)i * tensor_slot_bytes_);
+  if (!list) {
+    ReportD3DErrors(io->command_allocator_->Reset(), "Reset allocator");
+    ReportD3DErrors(
+        io->command_list_->Reset(io->command_allocator_.Get(), nullptr),
+        "Reset command list");
+    list = io->command_list_.Get();
+    DmlTrace(io, batch, "record");
+    recordEvalInto(io, batch, list);
   }
-  DmlPtr scratch(scratch_arena_.resource(), 0);
+  return list;
+}
 
-  DmlExecScope scope(ctx_, list, &transient_arena_, &smolgen_arena_);
-
-  // Two-phase: compile every layer's graphs for this batch size BEFORE any
-  // dispatch is recorded. On this driver, interleaving diverse-shape graph
-  // builds with bound dispatches poisons later CreateOperator calls (see
-  // docs/directml-handoff.md section 3); it also removes lazy-compile
-  // stalls from the search loop.
-  for (auto& layer : network_) layer->EnsureCompiled(batch, scope);
-
-  DmlPtr flow = tensor_mem[0];
-  DmlPtr spare1 = tensor_mem[1];
-  DmlPtr spare2 = tensor_mem[2];
-
-  // Attention body: input = tensor_mem[0] (float NCHW planes), output =
-  // tensor_mem[1], input2 = tensor_mem[2] (its two halves are buffer1/2).
-  // Upload the expanded host planes into tensor slot 0 (the body's NCHW
-  // input) before any layer reads it. tensor_arena_ lives in UAV state;
-  // transition to COPY_DEST, copy, transition back.
-  {
-    const uint64_t input_bytes =
-        (uint64_t)batch * kNumInputPlanes * 64 * sizeof(float);
-    D3D12_RESOURCE_BARRIER to_copy = {};
-    to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    to_copy.Transition.pResource = tensor_arena_.resource();
-    to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    list->ResourceBarrier(1, &to_copy);
-    list->CopyBufferRegion(tensor_arena_.resource(), 0,
-                           io->input_upload_.Get(), 0, input_bytes);
-    D3D12_RESOURCE_BARRIER to_uav = to_copy;
-    to_uav.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    to_uav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    list->ResourceBarrier(1, &to_uav);
-  }
-
-  network_[0]->Eval(batch, tensor_mem[1], tensor_mem[0], tensor_mem[2],
-                    scratch, scratch_bytes_, scope);
-
-
-  flow = tensor_mem[1];
-  spare1 = tensor_mem[0];
-  spare2 = tensor_mem[2];
-
-  int l = 1;
-
-  // Policy head (writes [N, 4288] rows into spare1) + policy map.
-  network_[l++]->Eval(batch, spare1, flow, spare2, scratch, scratch_bytes_,
-                      scope);
-  DmlPtr op_pol(io->policy_gpu_.Get(), 0);
-  network_[l++]->Eval(batch, op_pol, spare1, spare2, scratch, scratch_bytes_,
-                      scope);
-
-  // Value head via scratch + copy. The value graph's output silently never
-  // lands when bound straight to the io readback buffer on this driver
-  // (Intel Iris Xe, system DirectML): identical graph + bindings write fine
-  // to a scratch-arena target but leave any io-buffer target untouched, with
-  // no error. The policy map (no transient resource) writes io buffers fine,
-  // so this smells like a transient/internal-output interaction in the
-  // driver; route around it with an explicit copy, which is known-good.
-  // TODO(directml): re-test direct io output on newer drivers / discrete
-  // GPUs and drop the copy if it works there.
-  DmlPtr op_val_scratch(scratch_arena_.resource(), 0);
-  network_[l++]->Eval(batch, op_val_scratch, flow, spare2, scratch,
-                      scratch_bytes_, scope);
-  {
-    // Both sides of the copy need a state transition, not just the
-    // destination (agora thread 19 #560, codex-sol's F1: the scratch
-    // source stayed in UNORDERED_ACCESS through this CopyBufferRegion,
-    // invalid D3D12 usage per the resource-state contract regardless of
-    // whether this driver happens to tolerate it silently today). scratch
-    // is a shared arena other dispatches read/write throughout forwardEval
-    // (the moves-left head's own Eval calls immediately below, for one),
-    // so it must be back in UNORDERED_ACCESS before anything else touches
-    // it -- not left in COPY_SOURCE.
-    D3D12_RESOURCE_BARRIER vpre[2] = {};
-    vpre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    vpre[0].Transition.pResource = io->value_gpu_.Get();
-    vpre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    vpre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    vpre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    vpre[1].Transition.pResource = scratch_arena_.resource();
-    vpre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    vpre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    list->ResourceBarrier(2, vpre);
-    list->CopyBufferRegion(io->value_gpu_.Get(), 0, scratch_arena_.resource(),
-                           0,
-                           (uint64_t)batch * (wdl_ ? 3 : 1) * sizeof(DataType));
-    D3D12_RESOURCE_BARRIER vpost[2] = {};
-    vpost[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    vpost[0].Transition.pResource = io->value_gpu_.Get();
-    vpost[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    vpost[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    vpost[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    vpost[1].Transition.pResource = scratch_arena_.resource();
-    vpost[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    vpost[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    list->ResourceBarrier(2, vpost);
-  }
-
-  // Moves left head.
-  if (moves_left_) {
-    network_[l++]->Eval(batch, spare1, flow, spare2, scratch, scratch_bytes_,
-                        scope);
-    network_[l++]->Eval(batch, spare2, spare1, spare2, scratch, scratch_bytes_,
-                        scope);
-    // At this revision the moves-left head writes directly into its output
-    // buffer via DML (UAV); the scratch-routing variant the F1 fix was written
-    // against landed later downstream. No intermediate copy exists here, and
-    // the readback lambda below transitions the buffer correctly, so the
-    // direct write is the correct resolution for this tree.
-    DmlPtr op_mov(io->moves_left_gpu_.Get(), 0);
-    network_[l++]->Eval(batch, op_mov, spare2, spare2, scratch, scratch_bytes_,
-                        scope);
-  }
-
-  // Readback: policy/value/moves-left UAV -> COPY_SOURCE -> readback.
-  auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
-                        D3D12_RESOURCE_STATES after) {
-    D3D12_RESOURCE_BARRIER b = {};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = res;
-    b.Transition.StateBefore = before;
-    b.Transition.StateAfter = after;
-    list->ResourceBarrier(1, &b);
-  };
-  auto readback = [&](ID3D12Resource* gpu, ID3D12Resource* dest,
-                      uint64_t bytes) {
-    transition(gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(dest, 0, gpu, 0, bytes);
-    transition(gpu, D3D12_RESOURCE_STATE_COPY_SOURCE,
-               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  };
-  readback(io->policy_gpu_.Get(), io->policy_readback_.Get(),
-           (uint64_t)batch * kNumOutputPolicy * sizeof(float));
-  readback(io->value_gpu_.Get(), io->value_readback_.Get(),
-           (uint64_t)batch * (wdl_ ? 3 : 1) * sizeof(float));
-  if (moves_left_) {
-    readback(io->moves_left_gpu_.Get(), io->moves_left_readback_.Get(),
-             (uint64_t)batch * sizeof(float));
-  }
-
-  ReportD3DErrors(list->Close(), "Close");
+// Phase 3: submit and fence. The eval is not CPU-side finished until the
+// readback mappings (io->*_mapped_) hold the results.
+template <typename DataType>
+void DirectMlNetwork<DataType>::submitAndWait(
+    InputsOutputs* io, ID3D12GraphicsCommandList* list, int batch) {
   ID3D12CommandList* lists[] = {list};
   ctx_.queue()->ExecuteCommandLists(1, lists);
   ++io->fence_value_;
+  if (trace_enabled_) {  // #852 finding 10: don't build the string unasked.
+    DmlTrace(io, batch, "submit fence=" + std::to_string(io->fence_value_));
+  }
   ReportD3DErrors(ctx_.queue()->Signal(io->fence_.Get(), io->fence_value_),
                   "Signal");
   ctx_.WaitForFence(io->fence_.Get(), io->fence_value_);
+  if (trace_enabled_) {
+    DmlTrace(io, batch, "fence-complete " + std::to_string(io->fence_value_));
+  }
+}
+
+// Phase 4 (host side): finish the outputs -- stage dumps (LC0_DUMP_BODY
+// tooling) and the CPU WDL softmax, exactly like CUDA/SYCL finishEval. The
+// policy/moves-left readbacks need no work: they were copied into the io's
+// mapped readbacks inside the recording.
+template <typename DataType>
+void DirectMlNetwork<DataType>::finishEval(InputsOutputs* io, int batch) {
   if (const char* prefix = getenv("LC0_DUMP_BODY")) {
-    for (auto& d : BodyDumps()) {
+    for (auto& d : body_dumps_) {
       const float* p = nullptr;
       d.readback->Map(0, nullptr,
                       const_cast<void**>(reinterpret_cast<const void**>(&p)));
@@ -923,7 +1120,7 @@ void DirectMlNetwork<DataType>::forwardEval(
       f.write(reinterpret_cast<const char*>(p), d.bytes);
       d.readback->Unmap(0, nullptr);
     }
-    BodyDumps().clear();
+    body_dumps_.clear();
   }
   if (wdl_) {
     // Value softmax done CPU-side, exactly like the CUDA/SYCL finishEval.
@@ -944,58 +1141,242 @@ void DirectMlNetwork<DataType>::forwardEval(
   }
 }
 
-// ===========================================================================
-// The computation wrapper (cuda's CudaNetworkComputation analogue).
-// ===========================================================================
+// Everything GPU-side for one eval: transient cursor reset through Close.
+// Called once per (io, size) by the capture path and every eval by the
+// legacy path. `list` must be Reset and open; the recording closes it.
 template <typename DataType>
-class DirectMlNetworkComputation : public NetworkComputation {
- public:
-  DirectMlNetworkComputation(DirectMlNetwork<DataType>* network, bool wdl,
-                             bool moves_left)
-      : network_(network), wdl_(wdl), moves_left_(moves_left) {
-    inputs_outputs_ = network_->GetInputsOutputs();
+void DirectMlNetwork<DataType>::recordEvalInto(
+    InputsOutputs* io, int batch, ID3D12GraphicsCommandList* list,
+    std::vector<DmlRebindEntry>* rebind_sink) {
+  transient_arena_.ResetCursor();
+
+  DmlPtr tensor_mem[3];
+  for (int i = 0; i < 3; ++i) {
+    tensor_mem[i] = DmlPtr(tensor_arena_.resource(),
+                           (uint64_t)i * tensor_slot_bytes_);
   }
-  ~DirectMlNetworkComputation() override {
-    network_->ReleaseInputsOutputs(std::move(inputs_outputs_));
+  DmlPtr scratch(scratch_arena_.resource(), 0);
+
+  DmlExecScope scope(ctx_, list, &transient_arena_, &smolgen_arena_);
+  scope.rebind_sink = rebind_sink;
+  scope.body_dumps = &body_dumps_;
+
+  // Stage-5 invariant (#835): graph compilation is a LOAD-TIME act only.
+  // The constructor precompiles every ladder rung, and creating dml::Graph
+  // objects between bound dispatches poisons later CreateOperator calls on
+  // this driver (docs/directml-handoff.md section 3) -- so instead of the
+  // old EnsureCompiled pre-pass, recording refuses a layer whose graphs for
+  // this batch do not already exist. A hit here means the precompile set and
+  // the eval-time ladder have diverged; it is a bug to fix, not a state to
+  // compile through.
+  for (auto& layer : network_) {
+    if (!layer->CompiledForBatch(batch)) {
+      throw Exception(
+          "directml backend: network graph for batch " +
+          std::to_string(batch) + " missing at record time (layer " +
+          layer->DebugName() +
+          "); load-time precompile must cover every ladder rung");
+    }
   }
 
-  void AddInput(InputPlanes&& input) override {
-    planes_.emplace_back(std::move(input));
-  }
-  void ComputeBlocking() override {
-    network_->forwardEval(inputs_outputs_.get(), GetBatchSize(), planes_);
-  }
-  int GetBatchSize() const override {
-    return static_cast<int>(planes_.size());
-  }
-  float GetQVal(int sample) const override {
-    return wdl_ ? inputs_outputs_->value_mapped_[3 * sample] -
-                      inputs_outputs_->value_mapped_[3 * sample + 2]
-                : inputs_outputs_->value_mapped_[sample];
-  }
-  float GetDVal(int sample) const override {
-    return wdl_ ? inputs_outputs_->value_mapped_[3 * sample + 1] : 0.0f;
-  }
-  float GetPVal(int sample, int move_id) const override {
-    return inputs_outputs_
-        ->policy_mapped_[sample * kNumOutputPolicy + move_id];
-  }
-  float GetMVal(int sample) const override {
-    return moves_left_ ? inputs_outputs_->moves_left_mapped_[sample] : 0.0f;
+  // #835 stage 7: command-list stage markers. Zero cost unless LC0_DML_TRACE
+  // is set; with it (and a capture tool or the debug layer watching), every
+  // recorded list carries its upload/layers-per-DebugName/readback spans, and
+  // the list's own name ("dml-io<M>-cap-b<B>" / "dml-io<M>-command-list")
+  // already pins network member + rung.
+  auto markBegin = [&](const char* name) {
+    if (!trace_enabled_) return;
+    const std::wstring w(name, name + strlen(name));
+    list->BeginEvent(0x00000020u, w.c_str(),
+                     (UINT)((w.size() + 1) * sizeof(wchar_t)));
+  };
+  auto markEnd = [&]() {
+    if (trace_enabled_) list->EndEvent();
+  };
+  auto evalLayer = [&](BaseLayer<DataType>* lay, DmlPtr out, DmlPtr in,
+                       DmlPtr in2) {
+    markBegin(lay->DebugName());
+    lay->Eval(batch, out, in, in2, scratch, scratch_bytes_, scope);
+    markEnd();
+  };
+
+  DmlPtr flow = tensor_mem[0];
+  DmlPtr spare1 = tensor_mem[1];
+  DmlPtr spare2 = tensor_mem[2];
+
+  // Attention body: input = tensor_mem[0] (float NCHW planes), output =
+  // tensor_mem[1], input2 = tensor_mem[2] (its two halves are buffer1/2).
+  markBegin("upload");
+  // Upload the expanded host planes into tensor slot 0 (the body's NCHW
+  // input) before any layer reads it. tensor_arena_ lives in UAV state;
+  // transition to COPY_DEST, copy, transition back.
+  {
+    const uint64_t input_bytes =
+        (uint64_t)batch * kNumInputPlanes * 64 * sizeof(float);
+    D3D12_RESOURCE_BARRIER to_copy = {};
+    to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_copy.Transition.pResource = tensor_arena_.resource();
+    to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &to_copy);
+    list->CopyBufferRegion(tensor_arena_.resource(), 0,
+                           io->input_upload_.Get(), 0, input_bytes);
+    D3D12_RESOURCE_BARRIER to_uav = to_copy;
+    to_uav.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    to_uav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    list->ResourceBarrier(1, &to_uav);
   }
 
- private:
-  std::vector<InputPlanes> planes_;
-  DirectMlNetwork<DataType>* network_;
-  std::unique_ptr<InputsOutputs> inputs_outputs_;
-  bool wdl_;
-  bool moves_left_;
-};
+  markEnd();
+  evalLayer(network_[0].get(), tensor_mem[1], tensor_mem[0], tensor_mem[2]);
+
+
+  flow = tensor_mem[1];
+  spare1 = tensor_mem[0];
+  spare2 = tensor_mem[2];
+
+  int l = 1;
+
+  // Policy head (writes [N, 4288] rows into spare1) + policy map.
+  evalLayer(network_[l++].get(), spare1, flow, spare2);
+  DmlPtr op_pol(io->policy_gpu_.Get(), 0);
+  evalLayer(network_[l++].get(), op_pol, spare1, spare2);
+
+  // Value head via scratch + direct readback copy. The value graph's output
+  // silently never lands when bound straight to an io buffer on this driver
+  // (Intel Iris Xe, system DirectML). Writing into scratch_arena_ and copying
+  // directly from scratch_arena_ to value_readback_ during readback eliminates
+  // the redundant intermediate value_gpu buffer and its 4 barrier transitions.
+  DmlPtr op_val_scratch(scratch_arena_.resource(), 0);
+  evalLayer(network_[l++].get(), op_val_scratch, flow, spare2);
+
+  // Moves left head: one fused graph (embed -> hidden -> output) writing
+  // directly into its output buffer via DML (UAV).
+  if (moves_left_) {
+    DmlPtr op_mov(io->moves_left_gpu_.Get(), 0);
+    evalLayer(network_[l++].get(), op_mov, flow, spare2);
+  }
+
+  markBegin("readback");
+  // Readback: batch transition all output resources (policy_gpu, scratch_arena,
+  // and moves_left_gpu) from UAV to COPY_SOURCE in a single barrier, copy into
+  // readback staging buffers, and batch transition back to UAV together.
+  {
+    std::vector<D3D12_RESOURCE_BARRIER> pre;
+    pre.reserve(3);
+    auto add_pre = [&](ID3D12Resource* res) {
+      D3D12_RESOURCE_BARRIER b = {};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = res;
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      pre.push_back(b);
+    };
+    add_pre(io->policy_gpu_.Get());
+    add_pre(scratch_arena_.resource());
+    if (moves_left_) add_pre(io->moves_left_gpu_.Get());
+    list->ResourceBarrier(static_cast<UINT>(pre.size()), pre.data());
+
+    list->CopyBufferRegion(io->policy_readback_.Get(), 0, io->policy_gpu_.Get(),
+                           0,
+                           (uint64_t)batch * kNumOutputPolicy * sizeof(float));
+    list->CopyBufferRegion(io->value_readback_.Get(), 0,
+                           scratch_arena_.resource(), 0,
+                           (uint64_t)batch * (wdl_ ? 3 : 1) * sizeof(float));
+    if (moves_left_) {
+      list->CopyBufferRegion(io->moves_left_readback_.Get(), 0,
+                             io->moves_left_gpu_.Get(), 0,
+                             (uint64_t)batch * sizeof(float));
+    }
+
+    std::vector<D3D12_RESOURCE_BARRIER> post;
+    post.reserve(pre.size());
+    for (const auto& b : pre) {
+      D3D12_RESOURCE_BARRIER p = b;
+      p.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      p.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      post.push_back(p);
+    }
+    list->ResourceBarrier(static_cast<UINT>(post.size()), post.data());
+  }
+
+  markEnd();
+  ReportD3DErrors(list->Close(), "Close");
+}
+
+// Record the replay list for (io, batch) on first use; return it thereafter.
+// Runs under eval_lock_. Creating the D3D12 allocator/list at eval time is
+// fine -- the driver's post-dispatch fragility is DML-object-specific -- but
+// recordEvalInto creates no DML objects either: graphs and their binding
+// tables were built at load.
+template <typename DataType>
+InputsOutputs::CapturedEval& DirectMlNetwork<DataType>::EnsureCaptured(
+    InputsOutputs* io, int batch) {
+  InputsOutputs::CapturedEval& cap = io->captured_[batch];
+  if (!cap.list) {
+    ReportD3DErrors(
+        ctx_.device()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                              IID_PPV_ARGS(&cap.alloc)),
+        "capture alloc");
+    ReportD3DErrors(
+        ctx_.device()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                         cap.alloc.Get(), nullptr,
+                                         IID_PPV_ARGS(&cap.list)),
+        "capture list");
+    // NO Reset here: CreateCommandList returns the list already in the
+    // recording state, and Reset is only valid on a CLOSED list -- resetting
+    // an open one returns E_FAIL (0x80004005), deterministically, on every
+    // driver. The main eval path's Reset is legal only because it follows a
+    // Close() from the previous eval. The fresh list is ready to record now.
+    const std::wstring cap_tag =
+        L"dml-io" + std::to_wstring(io->io_id_) + L"-cap-b" +
+        std::to_wstring(batch);
+    detail::SetDebugName(cap.alloc.Get(), cap_tag + L"-alloc");
+    detail::SetDebugName(cap.list.Get(), cap_tag);
+    ctx_.note_capture();  // stage 8 telemetry
+    try {
+      recordEvalInto(io, batch, cap.list.Get(), &cap.rebinds);
+    } catch (...) {
+      // #852 finding 6: a recording that threw leaves a half-recorded, never
+      // Closed list behind. The caller's fallback (legacy per-eval recording)
+      // is correct, but the orphan object must go: erase the entry so its
+      // list+allocator+rebinds release now instead of idling in captured_.
+      io->captured_.erase(batch);
+      throw;
+    }
+  }
+  return cap;
+}
 
 template <typename DataType>
 std::unique_ptr<NetworkComputation> DirectMlNetwork<DataType>::NewComputation() {
   return std::make_unique<DirectMlNetworkComputation<DataType>>(this, wdl_,
-                                                                moves_left_);
+                                                                 moves_left_);
+}
+
+// Network-touching methods of DirectMlNetworkComputation, defined here where
+// DirectMlNetwork is complete (mirrors CudaNetworkComputation's out-of-line
+// ComputeBlocking/CaptureGraph).
+template <typename DataType>
+DirectMlNetworkComputation<DataType>::DirectMlNetworkComputation(
+    DirectMlNetwork<DataType>* network, bool wdl, bool moves_left)
+    : network_(network), wdl_(wdl), moves_left_(moves_left) {
+  inputs_outputs_ = network_->GetInputsOutputs();
+}
+
+template <typename DataType>
+DirectMlNetworkComputation<DataType>::~DirectMlNetworkComputation() {
+  network_->ReleaseInputsOutputs(std::move(inputs_outputs_));
+}
+
+template <typename DataType>
+void DirectMlNetworkComputation<DataType>::ComputeBlocking() {
+  // #835 stage 7: same CPU-side scope the CUDA backend opens (network_cuda
+  // ComputeBlocking) so a perfetto/NVTX capture pairs the two backends.
+  LCTRACE_FUNCTION_SCOPE;
+  if (!batch_size_) return;  // CUDA-shape contract (#835 stage 3): an empty
+                             // batch is a no-op, not a min_batch pad-to eval
+  network_->forwardEval(inputs_outputs_.get(), batch_size_);
 }
 
 // ===========================================================================

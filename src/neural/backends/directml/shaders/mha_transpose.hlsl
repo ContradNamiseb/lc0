@@ -22,48 +22,58 @@
 #endif
 
 cbuffer TransposeConstants : register(b0) {
-  uint mode;
   uint batch_size;  // N
   uint heads;       // H
   uint head_dim;    // D
+  uint pad0;
 };
 
-// agora thread 19 RR2/P2 step S3: in_buf is bound via a raw root
-// UAV descriptor now, not SRV -- every buffer this backend allocates stays
-// in D3D12_RESOURCE_STATE_UNORDERED_ACCESS throughout (no transition to a
-// shader-read-only state exists for it), so an SRV bind here was reading a
-// resource in the wrong declared state, the exact violation GBV's dispatch-0
-// error reports. RWStructuredBuffer is never written through in_buf; the
-// UAV declaration only matches the resource's actual, unchanging state.
-RWStructuredBuffer<INPUT_TYPE> in_buf : register(u0);
-RWStructuredBuffer<INPUT_TYPE> out_buf : register(u1);
+// agora thread 19 RR2/P2 step S3: all buffers are bound via raw root
+// UAV descriptors to match their D3D12_RESOURCE_STATE_UNORDERED_ACCESS state.
+// Split uses in_buf and out_buf0/1/2 (q, k, v). Merge uses in_buf and out_buf0.
+RWStructuredBuffer<INPUT_TYPE> in_buf   : register(u0);
+RWStructuredBuffer<INPUT_TYPE> out_buf0 : register(u1);
+RWStructuredBuffer<INPUT_TYPE> out_buf1 : register(u2);
+RWStructuredBuffer<INPUT_TYPE> out_buf2 : register(u3);
 
 [numthreads(64, 1, 1)]
-void MhaTranspose(uint3 tid : SV_GroupThreadID,
-                  uint3 gtid : SV_GroupID) {
+void MhaTransposeSplit(uint3 tid : SV_GroupThreadID,
+                       uint3 gtid : SV_GroupID) {
   const uint total = batch_size * heads * 64u * head_dim;
   const uint groups = (total + 63u) / 64u;
   if (gtid.x >= groups) return;
   const uint flat = gtid.x * 64u + tid.x;
   if (flat >= total) return;
 
-  if (mode == 0) {
-    // out flat = ((n*H + h)*64 + s)*D + d.
-    const uint d = flat % head_dim;
-    const uint s = (flat / head_dim) % 64u;
-    const uint h = (flat / (head_dim * 64u)) % heads;
-    const uint n = flat / (head_dim * 64u * heads);
-    out_buf[flat] = in_buf[(n * 64u + s) * (heads * head_dim) +
-                           h * head_dim + d];
-  } else {
-    // out flat = token-major (t, hd): t = n*64+s, hd = h*D+d.
-    const uint HD = heads * head_dim;
-    const uint hd = flat % HD;
-    const uint t = flat / HD;
-    const uint h = hd / head_dim;
-    const uint d = hd % head_dim;
-    const uint n = t / 64u;
-    const uint s = t % 64u;
-    out_buf[flat] = in_buf[((n * heads + h) * 64u + s) * head_dim + d];
-  }
+  const uint d = flat % head_dim;
+  const uint s = (flat / head_dim) % 64u;
+  const uint h = (flat / (head_dim * 64u)) % heads;
+  const uint n = flat / (head_dim * 64u * heads);
+
+  const uint t = n * 64u + s;
+  const uint HD = heads * head_dim;
+  const uint base = t * (3u * HD) + h * head_dim + d;
+
+  out_buf0[flat] = in_buf[base];
+  out_buf1[flat] = in_buf[base + HD];
+  out_buf2[flat] = in_buf[base + 2u * HD];
+}
+
+[numthreads(64, 1, 1)]
+void MhaTransposeMerge(uint3 tid : SV_GroupThreadID,
+                       uint3 gtid : SV_GroupID) {
+  const uint total = batch_size * heads * 64u * head_dim;
+  const uint groups = (total + 63u) / 64u;
+  if (gtid.x >= groups) return;
+  const uint flat = gtid.x * 64u + tid.x;
+  if (flat >= total) return;
+
+  const uint HD = heads * head_dim;
+  const uint hd = flat % HD;
+  const uint t = flat / HD;
+  const uint h = hd / head_dim;
+  const uint d = hd % head_dim;
+  const uint n = t / 64u;
+  const uint s = t % 64u;
+  out_buf0[flat] = in_buf[((n * heads + h) * 64u + s) * head_dim + d];
 }

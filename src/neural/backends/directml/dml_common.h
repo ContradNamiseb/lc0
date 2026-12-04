@@ -27,12 +27,17 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
+#include <atomic>
+#include <functional>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <string>
 #include <vector>
 
 #include <d3d12.h>
+#include <d3d12sdklayers.h>  // ID3D12Debug et al. (stage 8 opt-in diagnostics)
 #include <directml.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -44,7 +49,29 @@ namespace lczero {
 class OptionsDict;
 namespace directml_backend {
 
+struct BodyDump;  // defined in layers.h; carried by DmlExecScope (stage 7).
+
 using Microsoft::WRL::ComPtr;
+
+namespace detail {
+// #835 stage 4/7: best-effort debug naming for any D3D12 object (ID3D12Object
+// is the common base). Lives here so arenas and heaps can be named too, not
+// only the io buffers. Empty without the debug layer; priceless with.
+inline void SetDebugName(IUnknown* obj, std::wstring_view name) {
+  if (!obj) return;
+  ComPtr<ID3D12Object> object;
+  if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(&object))) && object) {
+    const std::wstring wide(name);
+    object->SetName(wide.c_str());
+  }
+}
+
+inline void SetDebugName(IUnknown* obj, const char* name) {
+  if (!obj || !name) return;
+  const std::string s(name);
+  SetDebugName(obj, std::wstring_view(std::wstring(s.begin(), s.end())));
+}
+}  // namespace detail
 
 constexpr int kNumInputPlanes = 112;
 constexpr int kNumOutputPolicy = 1858;
@@ -60,25 +87,47 @@ inline uint64_t AlignUp(uint64_t v, uint64_t a = kDmlAlignment) {
   return (v + a - 1) / a * a;
 }
 
+// Failure-snapshot hook: the active DmlDeviceContext installs a trampoline
+// during Init so every reported error also prints GPU identity + memory
+// snapshot (stage 8's DONE clause). Null before any device exists.
+inline std::function<void(HRESULT, const char*)>& DmlSnapshotHook() {
+  static std::function<void(HRESULT, const char*)> hook;
+  return hook;
+}
+
 // Prints and throws on a failed HRESULT, cuda_common.h's ReportCUDAErrors
-// equivalent for the D3D12/DirectML APIs.
-inline void ReportD3DErrors(HRESULT hr, const char* what) {
+// equivalent for the D3D12/DirectML APIs. #835 stage 8: the location is the
+// CALLER's, not this helper's -- routed through the macros below, which keep
+// every existing call site's spelling. On failure the active device context
+// (if one exists) appends a diagnostics snapshot: GPU identity, memory
+// budget/usage, arena high-water and descriptor-pool occupancy.
+inline void ReportD3DErrorsAt(HRESULT hr, const char* what,
+                              const char* file, int line) {
   if (FAILED(hr)) {
     CERR << "D3D12 error: " << what << " failed (hr=0x" << std::hex << hr
-         << std::dec << ", " << __FILE__ << ":" << __LINE__ << ")";
+         << std::dec << ", " << file << ":" << line << ")";
+    if (DmlSnapshotHook()) DmlSnapshotHook()(hr, what);
     throw Exception(std::string("D3D12 error in the directml backend: ") +
-                    what);
+                    what + " (at " + file + ":" + std::to_string(line) + ")");
   }
 }
 
-inline void ReportDmlErrors(HRESULT hr, const char* what) {
+inline void ReportDmlErrorsAt(HRESULT hr, const char* what, const char* file,
+                              int line) {
   if (FAILED(hr)) {
     CERR << "DirectML error: " << what << " failed (hr=0x" << std::hex << hr
-         << std::dec << ", " << __FILE__ << ":" << __LINE__ << ")";
+         << std::dec << ", " << file << ":" << line << ")";
+    if (DmlSnapshotHook()) DmlSnapshotHook()(hr, what);
     throw Exception(std::string("DirectML error in the directml backend: ") +
-                    what);
+                    what + " (at " + file + ":" + std::to_string(line) + ")");
   }
 }
+
+// (fully qualified so the macro works from any enclosing namespace)
+#define ReportD3DErrors(hr, what) \
+  ::lczero::directml_backend::ReportD3DErrorsAt((hr), (what), __FILE__, __LINE__)
+#define ReportDmlErrors(hr, what) \
+  ::lczero::directml_backend::ReportDmlErrorsAt((hr), (what), __FILE__, __LINE__)
 
 // A (resource, offset) pair -- the D3D12 equivalent of the raw device pointer
 // CUDA/SYCL layers exchange. Arithmetic stays inside one resource so that
@@ -116,6 +165,14 @@ struct DmlPtr {
 class DmlArena {
  public:
   DmlArena() = default;
+  // #835 stage-9 review (#852 finding 2): Create() self-registers for the
+  // diagnostics snapshot; without this the registry kept dangling pointers
+  // from every destroyed network (60+ create/destroy cycles per test binary)
+  // and DumpDiagnostics walked freed memory.
+  ~DmlArena() {
+    auto& reg = ArenaRegistry();
+    reg.erase(std::remove(reg.begin(), reg.end(), this), reg.end());
+  }
   DmlArena(const DmlArena&) = delete;
   DmlArena& operator=(const DmlArena&) = delete;
 
@@ -142,7 +199,22 @@ class DmlArena {
                     name);
     state_ = initial_state;
     name_ = name;
+    // #835 stage 7: the arena itself carries its name into the capture tool.
+    detail::SetDebugName(resource_.Get(),
+                         ("dml-arena-" + std::string(name)).c_str());
+    // #835 stage 8: arenas register so the diagnostics snapshot can list
+    // them without needing the owning network (created load-time, single
+    // threaded; never unmoved afterwards -- networks are heap-allocated).
+    ArenaRegistry().push_back(this);
   }
+
+  static std::vector<DmlArena*>& ArenaRegistry() {
+    static std::vector<DmlArena*> registry;
+    return registry;
+  }
+
+  uint64_t high_water() const { return high_water_; }
+  const char* name_for_diag() const { return name_; }
 
   DmlPtr Allocate(uint64_t bytes) {
     uint64_t aligned = AlignUp(bytes);
@@ -151,6 +223,9 @@ class DmlArena {
                       "' exhausted (" + std::to_string(bytes) +
                       " bytes requested)");
     }
+    // #835 stage 8: high-water telemetry for the error-path memory snapshot
+    // (arena mutation is already eval_lock_-serialized -- plain counters).
+    if (cursor_ + aligned > high_water_) high_water_ = cursor_ + aligned;
     DmlPtr p(resource_.Get(), cursor_);
     cursor_ += aligned;
     return p;
@@ -179,12 +254,16 @@ class DmlArena {
   uint64_t cursor_ = 0;
   D3D12_RESOURCE_STATES state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   const char* name_ = "unnamed";
+  uint64_t high_water_ = 0;  // stage 8 telemetry
 };
 
-// Shader-visible CBV/UAV/SRV heap with a bump allocator. Every DirectML
-// binding table grabs a contiguous run of descriptors from it; the whole pool
-// is reset once per batch, after the batch's fence wait guarantees the GPU is
-// done reading them.
+  // Shader-visible CBV/UAV/SRV heap with a bump allocator. Every DirectML
+  // binding table grabs a contiguous run of descriptors from it. #835 stage 8
+  // comment fix: the pool is NEVER reset -- tables are cached per compiled
+  // operator (DmlDeviceContext::tables_), so their slots stay permanently
+  // reserved; what resets once per eval is the TRANSIENT ARENA's cursor, not
+  // this heap (the earlier wording here contradicted DmlDescriptorPool's own
+  // NOTE below).
 class DmlDescriptorPool {
  public:
   void Create(ID3D12Device* device, uint32_t capacity) {
@@ -195,6 +274,7 @@ class DmlDescriptorPool {
     ReportD3DErrors(
         device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)),
         "CreateDescriptorHeap");
+    detail::SetDebugName(heap_.Get(), "dml-descriptor-heap");
     cpu_start_ = heap_->GetCPUDescriptorHandleForHeapStart();
     gpu_start_ = heap_->GetGPUDescriptorHandleForHeapStart();
     stride_ = device->GetDescriptorHandleIncrementSize(
@@ -221,6 +301,9 @@ class DmlDescriptorPool {
     h.ptr = gpu_start_.ptr + (cpu.ptr - cpu_start_.ptr);
     return h;
   }
+
+  uint32_t used() const { return cursor_; }
+  uint32_t capacity() const { return capacity_; }
 
   // NOTE: no Reset() -- binding tables are cached per compiled operator
   // (see DmlDeviceContext::tables_), so their descriptor slots stay
@@ -263,6 +346,25 @@ struct DmlCompiledOp {
   uint64_t transient_bytes = 0;
 };
 
+// The binding payload of one recorded DML dispatch -- everything
+// DispatchOperator writes into the shared per-op table. Compiled operators
+// now carry DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE, and a CAPTURED command
+// list may only be replayed after re-applying its owning io's entry list
+// (#839 routing gate: without this, the last-capturing io's output buffers
+// steal the replay's dispatch outputs; with VOLATILE, per-execution
+// re-binding is the documented contract). Raw pointers only: op lives in the
+// layer's compiled_ map, buffers in arenas or the io -- both outlive the
+// capture map that references them.
+struct DmlRebindEntry {
+  IDMLCompiledOperator* op = nullptr;
+  std::vector<DmlPtr> inputs;
+  std::vector<DmlBindingRef> meta;
+  std::vector<DmlPtr> outputs;
+  std::vector<uint64_t> output_bytes;
+  DmlPtr transient;
+  uint64_t transient_bytes = 0;
+};
+
 class DmlDeviceContext {
  public:
   DmlDeviceContext() = default;
@@ -293,6 +395,12 @@ class DmlDeviceContext {
   // rewritten (CPU-side, immediate) only after the previous batch's GPU
   // work has completed.
   IDMLBindingTable* GetOrCreateBindingTable(IDMLCompiledOperator* op);
+
+  // Re-apply a captured dispatch's bindings to its op's table. Required
+  // before executing any captured list under DML_EXECUTION_FLAG_DESCRIPTORS_
+  // VOLATILE semantics (see DmlRebindEntry); cheap CPU-side descriptor
+  // writes, serialized by eval_lock_ like the record path.
+  void RebindCaptured(const DmlRebindEntry& entry);
   IDMLDevice* dml_device() const { return dml_device_.Get(); }
 
   // DirectML compiles GEMMs and convolutions to vendor meta-commands by
@@ -301,6 +409,13 @@ class DmlDeviceContext {
   // compiles every graph with DML_EXECUTION_FLAG_DISABLE_META_COMMANDS to
   // measure the difference.
   bool meta_commands() const { return meta_commands_; }
+
+  // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
+  // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
+  // compute-unit count, so this is estimated in Init from the adapter
+  // description string -- the only adapter-class signal DXGI gives. Class
+  // medians, not specs; callers should clamp to their own batch window.
+  int EstimatedComputeUnits() const { return eu_estimate_; }
   IDMLCommandRecorder* recorder() const { return recorder_.Get(); }
   ID3D12CommandQueue* queue() const { return queue_.Get(); }
   DmlDescriptorPool& descriptors() { return descriptors_; }
@@ -327,11 +442,52 @@ class DmlDeviceContext {
                         const std::vector<uint64_t>& output_bytes,
                         DmlPtr transient, uint64_t transient_bytes);
 
-  // Blocks until value_ on the given fence; used once per batch.
+  ID3D12DescriptorHeap* descriptor_heap() const { return descriptors_.heap(); }
+  uint32_t descriptor_used() const { return descriptors_.used(); }
+  uint32_t descriptor_capacity() const { return descriptors_.capacity(); }
+  IDXGIAdapter1* adapter() const { return adapter_.Get(); }
+
+  // Blocks until value_ on the given fence; used once per batch. With the
+  // stage-8 diagnostics armed (LC0_DML_DEBUGLAYER/LC0_DML_DRED) the wait is
+  // bounded (30s) and a device-removal is checked and reported right after;
+  // the default release path stays an unbounded wait, untouched.
   void WaitForFence(ID3D12Fence* fence, uint64_t value);
 
+  // #835 stage 8 diagnostics.
+  static DmlDeviceContext* active() { return active_.load(); }
+  static std::vector<DmlDeviceContext*>& ContextRegistry() {
+    static std::vector<DmlDeviceContext*> registry;
+    return registry;
+  }
+  bool diagnostics_enabled() const { return diagnostics_enabled_; }
+  // One-line-per-object GPU/memory snapshot; also installed as the Report*
+  // failure hook so any reported error path carries it. Definition in
+  // layers.cc next to WaitForFence (only place with all the pieces).
+  void DumpDiagnostics(HRESULT hr, const char* what);
+  void note_committed(uint64_t bytes) {
+    committed_bytes_ += bytes;
+  }
+  uint64_t committed_bytes() const { return committed_bytes_.load(); }
+  void note_capture() { ++capture_count_; }
+  uint32_t capture_count() const { return capture_count_; }
+
+  // Set once in Init (before D3D12CreateDevice: debug layer + DRED settings
+  // are creation-time switches).
+  bool debug_layer_enabled_ = false;
+  bool dred_enabled_ = false;
+  bool diagnostics_enabled_ = false;
+  // #852 finding 5: the diagnostics-mode fence timeout, seconds via
+  // LC0_DML_FENCE_TIMEOUT_S (default 30). Validation overhead under the
+  // debug layer can legitimately stretch big-batch evals on a slow GPU.
+  DWORD fence_timeout_ms_ = 30000;
+
  private:
+  static inline std::atomic<DmlDeviceContext*> active_{nullptr};
+  std::atomic<uint64_t> committed_bytes_{0};
+  uint32_t capture_count_ = 0;  // (io,rung) captures created (stage 8)
+  ComPtr<ID3D12DeviceRemovedExtendedData2> dred_;  // when LC0_DML_DRED is set
   bool meta_commands_ = true;
+  int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;
   ComPtr<ID3D12Device> device_;
@@ -351,8 +507,9 @@ class DmlDeviceContext {
 };
 
 // RAII recorder for a command list plus the per-batch state hanging off it:
-// the transient bump allocator and the descriptor pool reset. Mirrors the
-// CUDA backend's forwardEval() running under the eval lock.
+// the transient bump allocator cursor reset (the DESCRIPTOR pool itself is
+// never reset -- tables are permanent). Mirrors the CUDA backend's
+// forwardEval() running under the eval lock.
 class DmlExecScope {
  public:
   DmlExecScope(DmlDeviceContext& ctx, ID3D12GraphicsCommandList* list,
@@ -360,10 +517,22 @@ class DmlExecScope {
       : ctx_(ctx),
         list_(list),
         transient_arena_(transient_arena),
-        smolgen_arena_(smolgen_arena) {}
+        smolgen_arena_(smolgen_arena) {
+    ID3D12DescriptorHeap* heap = ctx_.descriptor_heap();
+    list_->SetDescriptorHeaps(1, &heap);
+  }
 
   ID3D12GraphicsCommandList* list() const { return list_; }
   DmlDeviceContext& ctx() const { return ctx_; }
+
+  // During capture recording, DispatchOp appends each dispatch's rebind
+  // payload here so the captured list can be replayed after re-binding this
+  // io's pointers (see DmlRebindEntry). Null on every non-capture path.
+  std::vector<DmlRebindEntry>* rebind_sink = nullptr;
+  // #835 stage 7: LC0_DUMP_BODY stage dumps go to the OWNING network's
+  // vector, not a process-global -- two live networks can no longer mix
+  // their dumps (the old BodyDumps() static was the item's isolation ask).
+  std::vector<BodyDump>* body_dumps = nullptr;
 
   // Transient (DirectML-internal scratch) for one dispatch. Every dispatch
   // gets the SAME base region: consecutive dispatches are separated by a
