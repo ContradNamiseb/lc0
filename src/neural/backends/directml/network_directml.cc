@@ -79,10 +79,56 @@ class DirectMlNetworkComputation;
 template <typename DataType>
 class DirectMlNetwork;
 
+namespace {
+
+void ReportInfoQueueSummary(ID3D12Device* device) {
+  ComPtr<ID3D12InfoQueue> info_queue;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&info_queue)))) return;
+  const UINT64 count = info_queue->GetNumStoredMessages();
+  UINT64 errors = 0;
+  UINT64 corruptions = 0;
+  for (UINT64 i = 0; i < count; ++i) {
+    SIZE_T bytes = 0;
+    if (FAILED(info_queue->GetMessage(i, nullptr, &bytes))) continue;
+    std::vector<char> storage(bytes);
+    auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+    if (FAILED(info_queue->GetMessage(i, message, &bytes))) continue;
+    if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR) ++errors;
+    if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+      ++corruptions;
+    }
+  }
+  CERR << "directml: D3D12 info queue: " << count << " messages, " << errors
+       << " ERROR, " << corruptions << " CORRUPTION.";
+  UINT64 printed = 0;
+  for (UINT64 i = 0; i < count && printed < 10; ++i) {
+    SIZE_T bytes = 0;
+    if (FAILED(info_queue->GetMessage(i, nullptr, &bytes))) continue;
+    std::vector<char> storage(bytes);
+    auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+    if (FAILED(info_queue->GetMessage(i, message, &bytes))) continue;
+    if (message->Severity != D3D12_MESSAGE_SEVERITY_ERROR &&
+        message->Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+      continue;
+    }
+    CERR << "directml: D3D12 "
+         << (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
+                 ? "CORRUPTION"
+                 : "ERROR")
+         << ": " << (message->pDescription ? message->pDescription : "");
+    ++printed;
+  }
+}
+
+}  // namespace
+
 // ===========================================================================
 // Device bring-up (the network_cuda.cc showInfo/showDeviceInfo analogue).
 // ===========================================================================
 DmlDeviceContext::~DmlDeviceContext() {
+  if (debug_layer_enabled_ && device_.Get()) {
+    ReportInfoQueueSummary(device_.Get());
+  }
   // Stage 8: never leave a dangling registration behind -- the failure
   // snapshot dereferences active(), and it was exactly a stale one that
   // crashed the injected-failure test before this line existed. #852
@@ -241,10 +287,22 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                   "CreateCommandQueue");
   detail::SetDebugName(queue_.Get(), "lczero-dml-queue");
 
-  ReportDmlErrors(DMLCreateDevice(device_.Get(),
-                                  DML_CREATE_DEVICE_FLAG_NONE,
-                                  IID_PPV_ARGS(&dml_device_)),
-                  "DMLCreateDevice");
+  HRESULT dml_hr = E_FAIL;
+  if (debug_layer_enabled_) {
+    dml_hr = DMLCreateDevice(device_.Get(), DML_CREATE_DEVICE_FLAG_DEBUG,
+                             IID_PPV_ARGS(&dml_device_));
+    if (FAILED(dml_hr)) {
+      CERR << "directml: DML debug device unavailable (is DirectML.Debug.dll "
+              "installed?); falling back to the normal device.";
+      dml_device_.Reset();
+      dml_hr = DMLCreateDevice(device_.Get(), DML_CREATE_DEVICE_FLAG_NONE,
+                               IID_PPV_ARGS(&dml_device_));
+    }
+  } else {
+    dml_hr = DMLCreateDevice(device_.Get(), DML_CREATE_DEVICE_FLAG_NONE,
+                             IID_PPV_ARGS(&dml_device_));
+  }
+  ReportDmlErrors(dml_hr, "DMLCreateDevice");
   ReportDmlErrors(
       dml_device_->CreateCommandRecorder(IID_PPV_ARGS(&recorder_)),
       "CreateCommandRecorder");
@@ -855,13 +913,26 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   // each batch UP to the ladder.
   for (int b : BatchLadder()) {
     if (b < min_batch_size_ || b > max_batch_size_) continue;
-    DmlExecScope pre(ctx_, ctx_.upload_list(), &transient_arena_,
-                     &smolgen_arena_);
+    DmlExecScope pre(ctx_, nullptr, &transient_arena_, &smolgen_arena_);
     for (auto& layer : network_) layer->EnsureCompiled(b, pre);
   }
 
-
-
+  // Initialize every compiled operator exactly once, now that the batch
+  // ladder is complete and nothing further will be compiled. The upload list
+  // is closed here, so reset it before recording the initializer dispatch.
+  {
+    ReportD3DErrors(ctx_.upload_allocator()->Reset(), "Reset (init ops)");
+    ReportD3DErrors(ctx_.upload_list()->Reset(ctx_.upload_allocator(), nullptr),
+                    "Reset (init ops list)");
+    ctx_.InitializeCompiledOperators(ctx_.upload_list());
+    ReportD3DErrors(ctx_.upload_list()->Close(), "Close (init ops)");
+    ID3D12CommandList* lists[] = {ctx_.upload_list()};
+    ctx_.queue()->ExecuteCommandLists(1, lists);
+    const uint64_t fence_value = ctx_.NextUploadFenceValue();
+    ReportD3DErrors(ctx_.queue()->Signal(ctx_.fence(), fence_value),
+                    "Signal (init ops)");
+    ctx_.WaitForFence(ctx_.fence(), fence_value);
+  }
 
   // Pre-allocate the primary InputsOutputs and pre-record command lists across
   // the ladder at load time so the search loop sees zero recording latency.

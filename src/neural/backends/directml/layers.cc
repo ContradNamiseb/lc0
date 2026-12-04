@@ -891,8 +891,69 @@ IDMLBindingTable* DmlDeviceContext::GetOrCreateBindingTable(
       dml_device_->CreateBindingTable(&table_desc, IID_PPV_ARGS(&table)),
       "CreateBindingTable");
   IDMLBindingTable* raw = table.Get();
+  all_ops_.push_back(op);
   tables_.emplace(op, std::move(table));
   return raw;
+}
+
+void DmlDeviceContext::InitializeCompiledOperators(
+    ID3D12GraphicsCommandList* list) {
+  if (operators_initialized_ || all_ops_.empty()) return;
+
+  ReportDmlErrors(dml_device_->CreateOperatorInitializer(
+                      static_cast<UINT>(all_ops_.size()), all_ops_.data(),
+                      IID_PPV_ARGS(&init_initializer_)),
+                  "CreateOperatorInitializer");
+
+  const DML_BINDING_PROPERTIES props =
+      init_initializer_->GetBindingProperties();
+  if (props.PersistentResourceSize != 0) {
+    throw Exception(
+        "directml backend: operator initializer unexpectedly requires a "
+        "persistent resource (no individual compiled operator does)");
+  }
+
+  const uint32_t slots = std::max<uint32_t>(props.RequiredDescriptorCount, 1u);
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptors_.TakeCpu(slots);
+  DML_BINDING_TABLE_DESC table_desc = {};
+  table_desc.Dispatchable = init_initializer_.Get();
+  table_desc.CPUDescriptorHandle = cpu;
+  table_desc.GPUDescriptorHandle = descriptors_.CpuToGpu(cpu);
+  table_desc.SizeInDescriptors = slots;
+  ReportDmlErrors(
+      dml_device_->CreateBindingTable(&table_desc, IID_PPV_ARGS(&init_table_)),
+      "CreateBindingTable (operator initializer)");
+
+  std::vector<DML_BINDING_DESC> output_bindings(all_ops_.size());
+  for (auto& binding : output_bindings) {
+    binding.Type = DML_BINDING_TYPE_NONE;
+    binding.Desc = nullptr;
+  }
+  init_table_->BindOutputs(static_cast<UINT>(output_bindings.size()),
+                           output_bindings.data());
+
+  if (props.TemporaryResourceSize != 0) {
+    init_temp_resource_ = detail::CreateBuffer(
+        device_.Get(), props.TemporaryResourceSize, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "dml-init-temp",
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    note_committed(props.TemporaryResourceSize);
+    DML_BUFFER_BINDING temp_binding{init_temp_resource_.Get(), 0,
+                                    props.TemporaryResourceSize};
+    DML_BINDING_DESC temp_desc{DML_BINDING_TYPE_BUFFER, &temp_binding};
+    init_table_->BindTemporaryResource(&temp_desc);
+  }
+
+  ID3D12DescriptorHeap* heap = descriptors_.heap();
+  list->SetDescriptorHeaps(1, &heap);
+  recorder_->RecordDispatch(list, init_initializer_.Get(), init_table_.Get());
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+  list->ResourceBarrier(1, &barrier);
+
+  operators_initialized_ = true;
 }
 
 // Apply one dispatch's bindings to its op's table. Shared by the record

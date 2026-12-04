@@ -288,6 +288,7 @@ class DmlDescriptorPool {
     uint32_t first = cursor_;
     cursor_ += count;
     if (cursor_ > capacity_) {
+      cursor_ = first;
       throw Exception(
           "directml backend descriptor pool exhausted for this batch");
     }
@@ -453,6 +454,11 @@ class DmlDeviceContext {
   // the default release path stays an unbounded wait, untouched.
   void WaitForFence(ID3D12Fence* fence, uint64_t value);
 
+  // One-time initialization of every compiled operator through a single
+  // IDMLOperatorInitializer. DirectML requires this before the first real
+  // dispatch. Idempotent; records on `list`, and the caller executes/waits.
+  void InitializeCompiledOperators(ID3D12GraphicsCommandList* list);
+
   // #835 stage 8 diagnostics.
   static DmlDeviceContext* active() { return active_.load(); }
   static std::vector<DmlDeviceContext*>& ContextRegistry() {
@@ -503,6 +509,11 @@ class DmlDeviceContext {
   std::unordered_map<IDMLCompiledOperator*,
                      Microsoft::WRL::ComPtr<IDMLBindingTable>>
       tables_;
+  std::vector<IDMLCompiledOperator*> all_ops_;
+  bool operators_initialized_ = false;
+  ComPtr<ID3D12Resource> init_temp_resource_;
+  ComPtr<IDMLOperatorInitializer> init_initializer_;
+  ComPtr<IDMLBindingTable> init_table_;
   friend class DmlUploadScope;
 };
 
@@ -518,8 +529,10 @@ class DmlExecScope {
         list_(list),
         transient_arena_(transient_arena),
         smolgen_arena_(smolgen_arena) {
-    ID3D12DescriptorHeap* heap = ctx_.descriptor_heap();
-    list_->SetDescriptorHeaps(1, &heap);
+    if (list_) {
+      ID3D12DescriptorHeap* heap = ctx_.descriptor_heap();
+      list_->SetDescriptorHeaps(1, &heap);
+    }
   }
 
   ID3D12GraphicsCommandList* list() const { return list_; }
