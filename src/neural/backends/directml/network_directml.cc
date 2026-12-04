@@ -68,6 +68,7 @@
 #include "neural/network_legacy.h"
 #include "neural/tables/attention_policy_map.h"
 #include "neural/tables/policy_map.h"
+#include "utils/bititer.h"
 #include "utils/exception.h"
 #include "utils/logging.h"
 #include "utils/trace.h"
@@ -426,13 +427,7 @@ class DirectMlNetworkComputation : public NetworkComputation {
     for (const auto& plane : input) {
       if (c >= kNumInputPlanes) break;
       float* channel = dst + c * 64;
-      uint64_t mask = plane.mask;
-      while (mask) {
-        int bit = 63;
-        while (!(mask & (1ULL << bit))) --bit;
-        channel[bit] = plane.value;
-        mask &= ~(1ULL << bit);
-      }
+      for (int bit : IterateBits(plane.mask)) channel[bit] = plane.value;
       ++c;
     }
     ++batch_size_;
@@ -1216,14 +1211,32 @@ template <typename DataType>
 void DirectMlNetwork<DataType>::forwardEval(InputsOutputs* io, int batch) {
   DmlTrace(io, batch, "enter");
   batch = resolveLadderBatch(io, batch);
-  std::lock_guard<std::mutex> guard(eval_lock_);
-  DmlTrace(io, batch, "locked");
   std::chrono::steady_clock::time_point t0, t1, t2, t3;
   if (cpu_profile_enabled_) t0 = std::chrono::steady_clock::now();
-  ID3D12GraphicsCommandList* list = recordOrReplay(io, batch);
-  if (cpu_profile_enabled_) t1 = std::chrono::steady_clock::now();
-  submitAndWait(io, list, batch);
-  if (cpu_profile_enabled_) t2 = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> guard(eval_lock_);
+    DmlTrace(io, batch, "locked");
+    ID3D12GraphicsCommandList* list = recordOrReplay(io, batch);
+    if (cpu_profile_enabled_) t1 = std::chrono::steady_clock::now();
+    submitAndWait(io, list, batch);
+    if (cpu_profile_enabled_) t2 = std::chrono::steady_clock::now();
+    // The dump vector is shared by every eval; drain it under the lock so a
+    // concurrent recording cannot append into (or lose) this eval's dumps.
+    if (const char* prefix = getenv("LC0_DUMP_BODY")) {
+      for (auto& d : body_dumps_) {
+        const float* p = nullptr;
+        d.readback->Map(0, nullptr,
+                        const_cast<void**>(reinterpret_cast<const void**>(&p)));
+        std::ofstream f(std::string(prefix) + ".dml." + d.stage + ".bin",
+                        std::ios::binary);
+        f.write(reinterpret_cast<const char*>(p), d.bytes);
+        d.readback->Unmap(0, nullptr);
+      }
+      body_dumps_.clear();
+    }
+  }
+  // CPU WDL softmax / profile drain run without eval_lock_, so the next
+  // search thread can start recording while this one finishes.
   finishEval(io, batch);
   if (cpu_profile_enabled_) {
     t3 = std::chrono::steady_clock::now();
@@ -1320,18 +1333,6 @@ void DirectMlNetwork<DataType>::submitAndWait(
 // mapped readbacks inside the recording.
 template <typename DataType>
 void DirectMlNetwork<DataType>::finishEval(InputsOutputs* io, int batch) {
-  if (const char* prefix = getenv("LC0_DUMP_BODY")) {
-    for (auto& d : body_dumps_) {
-      const float* p = nullptr;
-      d.readback->Map(0, nullptr,
-                      const_cast<void**>(reinterpret_cast<const void**>(&p)));
-      std::ofstream f(std::string(prefix) + ".dml." + d.stage + ".bin",
-                      std::ios::binary);
-      f.write(reinterpret_cast<const char*>(p), d.bytes);
-      d.readback->Unmap(0, nullptr);
-    }
-    body_dumps_.clear();
-  }
   if (wdl_) {
     // Value softmax done CPU-side, exactly like the CUDA/SYCL finishEval.
     float* v = const_cast<float*>(io->value_mapped_);
