@@ -1746,6 +1746,136 @@ TEST(DirectMlKdaParity, MatchesBlasOnSmolgenMhaNetBatched) {
   CompareBackendsBatch(MakeSmolgenMhaNet(), 4);
 }
 
+// ---------------------------------------------------------------------------
+// Conv-tower (NETWORK_SE) fixtures: T74-like conv policy and T79-like
+// attention policy on an NCHW SE-ResNet body.
+// ---------------------------------------------------------------------------
+
+void FillConvBlock(pblczero::Weights::ConvBlock* block, int out_c, int in_c,
+                   int kernel, std::mt19937& rng) {
+  FillLayer(block->mutable_weights(),
+            RandomVec(rng, (size_t)out_c * in_c * kernel * kernel, 0.1f));
+  FillLayer(block->mutable_biases(), RandomVec(rng, out_c, 0.05f));
+}
+
+void FillSeResidual(pblczero::Weights* weights, int C, int se_k,
+                    std::mt19937& rng) {
+  auto* res = weights->add_residual();
+  FillConvBlock(res->mutable_conv1(), C, C, 3, rng);
+  FillConvBlock(res->mutable_conv2(), C, C, 3, rng);
+  auto* se = res->mutable_se();
+  FillLayer(se->mutable_w1(), RandomVec(rng, (size_t)se_k * C, 0.1f));
+  FillLayer(se->mutable_b1(), RandomVec(rng, se_k, 0.05f));
+  FillLayer(se->mutable_w2(), RandomVec(rng, (size_t)2 * C * se_k, 0.1f));
+  FillLayer(se->mutable_b2(), RandomVec(rng, 2 * C, 0.05f));
+}
+
+void FillConvValueAndMlh(pblczero::Weights* weights, int C, int val_c,
+                         int mlh_c, std::mt19937& rng) {
+  auto* vh = weights->mutable_value_heads()->mutable_winner();
+  FillConvBlock(vh->mutable_value(), val_c, C, 1, rng);
+  FillLayer(vh->mutable_ip1_val_w(),
+            RandomVec(rng, (size_t)val_c * 64 * val_c, 0.05f));
+  FillLayer(vh->mutable_ip1_val_b(), RandomVec(rng, val_c, 0.05f));
+  FillLayer(vh->mutable_ip2_val_w(), RandomVec(rng, (size_t)3 * val_c, 0.05f));
+  FillLayer(vh->mutable_ip2_val_b(), RandomVec(rng, 3, 0.05f));
+
+  auto* mlh = weights->mutable_moves_left();
+  FillConvBlock(mlh, mlh_c, C, 1, rng);
+  FillLayer(weights->mutable_ip1_mov_w(),
+            RandomVec(rng, (size_t)8 * 64 * mlh_c, 0.05f));
+  FillLayer(weights->mutable_ip1_mov_b(), RandomVec(rng, 8, 0.05f));
+  FillLayer(weights->mutable_ip2_mov_w(), RandomVec(rng, 8, 0.05f));
+  FillLayer(weights->mutable_ip2_mov_b(), RandomVec(rng, 1, 0.05f));
+}
+
+pblczero::Net MakeSeResNetConvPolicy() {
+  constexpr int C = 32;
+  constexpr int kBlocks = 2;
+  constexpr int kSeK = 8;
+  constexpr int kPolCh = 80;  // > 73 used, like T74
+  constexpr int kValC = 16;
+  constexpr int kMlhC = 8;
+  std::mt19937 rng(20261204);
+  pblczero::Net file;
+  auto* weights = file.mutable_weights();
+  auto* nf = file.mutable_format()->mutable_network_format();
+  using NF = pblczero::NetworkFormat;
+  nf->set_input(NF::INPUT_CLASSICAL_112_PLANE);
+  nf->set_network(NF::NETWORK_SE_WITH_HEADFORMAT);
+  nf->set_policy(NF::POLICY_CONVOLUTION);
+  nf->set_value(NF::VALUE_WDL);
+  nf->set_moves_left(NF::MOVES_LEFT_V1);
+  nf->set_input_embedding(NF::INPUT_EMBEDDING_NONE);
+  nf->set_default_activation(NF::DEFAULT_ACTIVATION_RELU);
+  nf->set_ffn_activation(NF::ACTIVATION_DEFAULT);
+  nf->set_smolgen_activation(NF::ACTIVATION_DEFAULT);
+
+  FillConvBlock(weights->mutable_input(), C, kInputPlanes, 3, rng);
+  for (int i = 0; i < kBlocks; ++i) {
+    FillSeResidual(weights, C, kSeK, rng);
+  }
+  auto* ph = weights->mutable_policy_heads()->mutable_vanilla();
+  FillConvBlock(ph->mutable_policy1(), C, C, 3, rng);
+  FillConvBlock(ph->mutable_policy(), kPolCh, C, 3, rng);
+  FillConvValueAndMlh(weights, C, kValC, kMlhC, rng);
+  return file;
+}
+
+pblczero::Net MakeMishSeResNetAttnPolicy() {
+  constexpr int C = 32;
+  constexpr int kBlocks = 2;
+  constexpr int kSeK = 8;
+  constexpr int kPolEmb = 32;
+  constexpr int kPolD = 32;
+  constexpr int kValC = 16;
+  constexpr int kMlhC = 8;
+  std::mt19937 rng(20261205);
+  pblczero::Net file;
+  auto* weights = file.mutable_weights();
+  auto* nf = file.mutable_format()->mutable_network_format();
+  using NF = pblczero::NetworkFormat;
+  nf->set_input(NF::INPUT_CLASSICAL_112_PLANE);
+  nf->set_network(NF::NETWORK_SE_WITH_HEADFORMAT);
+  nf->set_policy(NF::POLICY_ATTENTION);
+  nf->set_value(NF::VALUE_WDL);
+  nf->set_moves_left(NF::MOVES_LEFT_V1);
+  nf->set_input_embedding(NF::INPUT_EMBEDDING_NONE);
+  nf->set_default_activation(NF::DEFAULT_ACTIVATION_MISH);
+  nf->set_ffn_activation(NF::ACTIVATION_DEFAULT);
+  nf->set_smolgen_activation(NF::ACTIVATION_DEFAULT);
+
+  FillConvBlock(weights->mutable_input(), C, kInputPlanes, 3, rng);
+  for (int i = 0; i < kBlocks; ++i) {
+    FillSeResidual(weights, C, kSeK, rng);
+  }
+
+  auto* ph = weights->mutable_policy_heads();
+  FillLayer(ph->mutable_ip_pol_w(), RandomVec(rng, (size_t)kPolEmb * C, 0.1f));
+  FillLayer(ph->mutable_ip_pol_b(), RandomVec(rng, kPolEmb, 0.05f));
+  auto* vanilla = ph->mutable_vanilla();
+  FillLayer(vanilla->mutable_ip2_pol_w(),
+            RandomVec(rng, (size_t)kPolD * kPolEmb, 0.1f));
+  FillLayer(vanilla->mutable_ip2_pol_b(), RandomVec(rng, kPolD, 0.05f));
+  FillLayer(vanilla->mutable_ip3_pol_w(),
+            RandomVec(rng, (size_t)kPolD * kPolEmb, 0.1f));
+  FillLayer(vanilla->mutable_ip3_pol_b(), RandomVec(rng, kPolD, 0.05f));
+  FillLayer(vanilla->mutable_ip4_pol_w(),
+            RandomVec(rng, (size_t)4 * kPolD, 0.1f));
+  FillConvValueAndMlh(weights, C, kValC, kMlhC, rng);
+  return file;
+}
+
+TEST(DirectMlKdaParity, MatchesBlasOnSeResNetConvPolicy) {
+  CompareBackends(MakeSeResNetConvPolicy());
+  CompareBackendsBatch(MakeSeResNetConvPolicy(), 4);
+}
+
+TEST(DirectMlKdaParity, MatchesBlasOnMishSeResNetAttnPolicy) {
+  CompareBackends(MakeMishSeResNetAttnPolicy());
+  CompareBackendsBatch(MakeMishSeResNetAttnPolicy(), 4);
+}
+
 // PE_DENSE input-embedding net (no encoders): the real trained nets use
 // INPUT_EMBEDDING_PE_DENSE, a body branch the earlier synthetic nets never
 // exercised.

@@ -476,6 +476,8 @@ dml::Expression ActivationExpr(ActivationFunction act, dml::Expression x) {
       return x * dml::ActivationSigmoid(x);
     case ACTIVATION_RELU_2:
       return dml::ActivationRelu(x) * dml::ActivationRelu(x);
+    case ACTIVATION_SELU:
+      return dml::ActivationScaledElu(x, 1.67326324f, 1.05070098f);
     default:
       throw Exception(
           "directml backend: activation not supported in graphs");
@@ -1777,8 +1779,9 @@ template <typename DataType>
 void PolicyMapLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (compiled_.count(N)) return;
   GraphFactory<DataType> g(scope.ctx());
-  auto x = g.Input({1, 1, static_cast<uint32_t>(N),
-                    static_cast<uint32_t>(used_size_)});
+  const uint32_t input_size = static_cast<uint32_t>(
+      this->input_->GetC() * this->input_->GetH() * this->input_->GetW());
+  auto x = g.Input({1, 1, static_cast<uint32_t>(N), input_size});
   auto indices = g.WeightU32(
       indices_, {1, 1, 1, static_cast<uint32_t>(kNumOutputPolicy)});
   dml::Expression y = dml::Gather(x, indices, 3, 1);
@@ -1802,6 +1805,173 @@ void PolicyMapLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                          RequireCompiled(compiled_, N, DebugName()),
                          input, input2, scratch,
                          {output});
+}
+
+// ===========================================================================
+// ConvLayer / ResidualBlock (NCHW SE-ResNet body)
+// ===========================================================================
+
+template <typename DataType>
+static dml::Expression ConvExpr(dml::Expression x, dml::Expression w,
+                                dml::Optional<dml::Expression> b, int pad,
+                                dml::FusedActivation fused) {
+  const uint32_t strides[2] = {1, 1};
+  const uint32_t dilations[2] = {1, 1};
+  const uint32_t padding[2] = {static_cast<uint32_t>(pad),
+                               static_cast<uint32_t>(pad)};
+  return dml::Convolution(x, w, b, DML_CONVOLUTION_MODE_CROSS_CORRELATION,
+                          DML_CONVOLUTION_DIRECTION_FORWARD,
+                          dml::Span<const uint32_t>(strides, 2),
+                          dml::Span<const uint32_t>(dilations, 2),
+                          dml::Span<const uint32_t>(padding, 2),
+                          dml::Span<const uint32_t>(padding, 2),
+                          dml::Span<const uint32_t>(), 1, fused);
+}
+
+template <typename DataType>
+ConvLayer<DataType>::ConvLayer(BaseLayer<DataType>* ip, int C, int H, int W,
+                               int kernel_size, bool bias,
+                               ActivationFunction activation,
+                               const std::vector<float>& weights,
+                               const std::vector<float>& biases,
+                               DmlWeightUploader& uploader)
+    : BaseLayer<DataType>(C, H, W, ip),
+      kernel_size_(kernel_size),
+      use_bias_(bias),
+      act_(activation) {
+  weights_ = uploader.Add(weights);
+  if (use_bias_) biases_ = uploader.Add(biases);
+}
+
+template <typename DataType>
+void ConvLayer<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
+  if (compiled_.count(N)) return;
+  const size_t elem = sizeof(DataType);
+  const uint32_t input_c = static_cast<uint32_t>(
+      this->input_ ? this->input_->GetC() : kNumInputPlanes);
+  GraphFactory<DataType> g(scope.ctx());
+  dml::Expression x;
+  if (!this->input_ && std::is_same<DataType, DmlHalf>::value) {
+    x = g.InputF32({static_cast<uint32_t>(N), input_c, 8, 8});
+    x = dml::Cast(x, DML_TENSOR_DATA_TYPE_FLOAT16);
+  } else {
+    x = g.Input({static_cast<uint32_t>(N), input_c, 8, 8});
+  }
+  auto w = g.Weight(weights_, {(uint32_t)this->C, input_c,
+                               (uint32_t)kernel_size_, (uint32_t)kernel_size_});
+  dml::Optional<dml::Expression> b = dml::NullOpt;
+  if (use_bias_) {
+    b = g.Weight(biases_, {1, (uint32_t)this->C, 1, 1});
+  }
+  const dml::FusedActivation fused = act_ == ACTIVATION_RELU
+                                         ? dml::FusedActivation::Relu()
+                                         : dml::FusedActivation::None();
+  dml::Expression y =
+      ConvExpr<DataType>(x, w, b, kernel_size_ == 3 ? 1 : 0, fused);
+  if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
+      act_ != ACTIVATION_DEFAULT) {
+    y = ActivationExpr<DataType>(act_, y);
+  }
+  compiled_.emplace(N, g.Compile({y}, {(uint64_t)N * this->C * 64 * elem}));
+}
+
+template <typename DataType>
+void ConvLayer<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
+                               DmlPtr input2, DmlPtr scratch,
+                               size_t scratch_size, DmlExecScope& scope) {
+  DispatchOp<DataType>(scope, RequireCompiled(compiled_, N, DebugName()), input,
+                       input2, scratch, {output});
+}
+
+template <typename DataType>
+ResidualBlock<DataType>::ResidualBlock(
+    BaseLayer<DataType>* ip, int C, const MultiHeadWeights::Residual& weights,
+    int se_k, ActivationFunction activation, DmlWeightUploader& uploader)
+    : BaseLayer<DataType>(C, 8, 8, ip),
+      has_se_(weights.has_se),
+      se_k_(se_k),
+      act_(activation) {
+  conv1_w_ = uploader.Add(weights.conv1.weights);
+  conv1_b_ = uploader.Add(weights.conv1.biases);
+  conv2_w_ = uploader.Add(weights.conv2.weights);
+  conv2_b_ = uploader.Add(weights.conv2.biases);
+  if (has_se_) {
+    se_w1_ = uploader.Add(weights.se.w1);
+    se_b1_ = uploader.Add(weights.se.b1);
+    se_w2_ = uploader.Add(weights.se.w2);
+    se_b2_ = uploader.Add(weights.se.b2);
+  }
+}
+
+template <typename DataType>
+void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
+  if (compiled_.count(N)) return;
+  const uint32_t C = static_cast<uint32_t>(this->C);
+  const size_t elem = sizeof(DataType);
+  GraphFactory<DataType> g(scope.ctx());
+  auto x = g.Input({static_cast<uint32_t>(N), C, 8, 8});
+  auto w1 = g.Weight(conv1_w_, {C, C, 3, 3});
+  auto b1 = g.Weight(conv1_b_, {1, C, 1, 1});
+  const dml::FusedActivation fused = act_ == ACTIVATION_RELU
+                                         ? dml::FusedActivation::Relu()
+                                         : dml::FusedActivation::None();
+  dml::Expression h1 = ConvExpr<DataType>(x, w1, b1, 1, fused);
+  if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_NONE &&
+      act_ != ACTIVATION_DEFAULT) {
+    h1 = ActivationExpr<DataType>(act_, h1);
+  }
+  auto w2 = g.Weight(conv2_w_, {C, C, 3, 3});
+  auto b2 = g.Weight(conv2_b_, {1, C, 1, 1});
+  dml::Expression h2 =
+      ConvExpr<DataType>(h1, w2, b2, 1, dml::FusedActivation::None());
+  if (has_se_) {
+    const uint32_t axes[2] = {2, 3};
+    auto pool = dml::Reduce(h2, DML_REDUCE_FUNCTION_AVERAGE,
+                            dml::Span<const uint32_t>(axes, 2));
+    auto pool2d = GraphFactory<DataType>::ReinterpretView(
+        pool, {1, 1, static_cast<uint32_t>(N), C});
+    auto sw1 = g.Weight(se_w1_, {1, 1, (uint32_t)se_k_, C});
+    auto sb1 = g.WeightChannel(se_b1_, (uint32_t)N, (uint32_t)se_k_);
+    auto fc1 = dml::Gemm(pool2d, sw1, sb1, DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE);
+    fc1 = ActivationExpr<DataType>(act_, fc1);
+    auto sw2 = g.Weight(se_w2_, {1, 1, 2 * C, (uint32_t)se_k_});
+    auto sb2 = g.WeightChannel(se_b2_, (uint32_t)N, 2 * C);
+    auto fc2 = dml::Gemm(fc1, sw2, sb2, DML_MATRIX_TRANSFORM_NONE,
+                         DML_MATRIX_TRANSFORM_TRANSPOSE);
+    auto fc2_4d = GraphFactory<DataType>::ReinterpretView(
+        fc2, {static_cast<uint32_t>(N), 2 * C, 1, 1});
+    const uint32_t scale_off[4] = {0, 0, 0, 0};
+    const uint32_t scale_size[4] = {static_cast<uint32_t>(N), C, 1, 1};
+    const uint32_t shift_off[4] = {0, C, 0, 0};
+    const int32_t slice_stride[4] = {1, 1, 1, 1};
+    auto scale_raw = dml::Slice(fc2_4d, dml::Span<const uint32_t>(scale_off, 4),
+                                dml::Span<const uint32_t>(scale_size, 4),
+                                dml::Span<const int32_t>(slice_stride, 4));
+    auto shift_raw = dml::Slice(fc2_4d, dml::Span<const uint32_t>(shift_off, 4),
+                                dml::Span<const uint32_t>(scale_size, 4),
+                                dml::Span<const int32_t>(slice_stride, 4));
+    const uint32_t broadcast_strides[4] = {C, 1, 0, 0};
+    auto scale = GraphFactory<DataType>::ReinterpretView(
+        dml::ActivationSigmoid(scale_raw), {static_cast<uint32_t>(N), C, 8, 8},
+        {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
+         broadcast_strides[3]});
+    auto shift = GraphFactory<DataType>::ReinterpretView(
+        shift_raw, {static_cast<uint32_t>(N), C, 8, 8},
+        {broadcast_strides[0], broadcast_strides[1], broadcast_strides[2],
+         broadcast_strides[3]});
+    h2 = h2 * scale + shift;
+  }
+  auto out = ActivationExpr<DataType>(act_, h2 + x);
+  compiled_.emplace(N, g.Compile({out}, {(uint64_t)N * C * 64 * elem}));
+}
+
+template <typename DataType>
+void ResidualBlock<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
+                                   DmlPtr input2, DmlPtr scratch,
+                                   size_t scratch_size, DmlExecScope& scope) {
+  DispatchOp<DataType>(scope, RequireCompiled(compiled_, N, DebugName()), input,
+                       input2, scratch, {output});
 }
 
 // ===========================================================================
@@ -3182,13 +3352,26 @@ void AttentionPolicyHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (!compiled_.count(N)) {
     GraphFactory<DataType> g(scope.ctx());
     const int input_c = this->input_->GetC();
-    auto x = g.Input({1, 1, tokens, (uint32_t)input_c});
+    dml::Expression x;
+    if (attention_body_) {
+      x = g.Input({1, 1, tokens, (uint32_t)input_c});
+    } else {
+      // Conv-tower policy head (T79): input is NCHW [N, C, 8, 8]. View it as
+      // [N, C, 64, 1], reinterpret to NHWC [N, 64, C, 1] with strides, then
+      // flatten to [1, 1, N*64, C] for the token GEMM. Metadata only.
+      auto x_nchw =
+          g.Input({static_cast<uint32_t>(N), (uint32_t)input_c, 64u, 1u});
+      auto x_nhwc = dml::Identity(GraphFactory<DataType>::ReinterpretView(
+          x_nchw, {static_cast<uint32_t>(N), 64u, (uint32_t)input_c, 1u},
+          {(uint32_t)input_c * 64u, 1u, 64u, 1u}));
+      x = GraphFactory<DataType>::ReinterpretView(
+          x_nhwc, {1u, 1u, tokens, (uint32_t)input_c});
+    }
     auto w = g.Weight(ip_pol_w_,
                       {1, 1, (uint32_t)embedding_op_size_, (uint32_t)input_c});
     auto b = g.WeightChannel(ip_pol_b_, tokens, (uint32_t)embedding_op_size_);
-    dml::Expression y =
-        dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE);
+    dml::Expression y = dml::Gemm(x, w, b, DML_MATRIX_TRANSFORM_NONE,
+                                  DML_MATRIX_TRANSFORM_TRANSPOSE);
     y = ActivationExpr<DataType>(act_, y);
     compiled_.emplace(
         N, g.Compile({y}, {(uint64_t)tokens * embedding_op_size_ * elem}));
@@ -3305,15 +3488,23 @@ void AttentionPolicyHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
 template <typename DataType>
 ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
                                const MultiHeadWeights::ValueHead& weights,
-                               DmlWeightUploader& uploader, bool wdl,
-                               ActivationFunction act)
+                               DmlWeightUploader& uploader, bool attention_body,
+                               bool wdl, ActivationFunction act)
     : BaseLayer<DataType>(wdl ? 3 : 1, 1, 1, ip),
       value_hidden_size_(static_cast<int>(weights.ip1_val_b.size())),
+      attention_body_(attention_body),
       wdl_(wdl),
       act_(act) {
-  embedding_size_ = static_cast<int>(weights.ip_val_b.size());
-  ip_val_w_ = uploader.Add(weights.ip_val_w);
-  ip_val_b_ = uploader.Add(weights.ip_val_b);
+  if (attention_body_) {
+    embedding_size_ = static_cast<int>(weights.ip_val_b.size());
+    ip_val_w_ = uploader.Add(weights.ip_val_w);
+    ip_val_b_ = uploader.Add(weights.ip_val_b);
+  } else {
+    // Conv-tower value head: 1x1 conv replaces the ip_val token GEMM.
+    embedding_size_ = static_cast<int>(weights.value.biases.size());
+    conv_w_ = uploader.Add(weights.value.weights);
+    conv_b_ = uploader.Add(weights.value.biases);
+  }
   ip1_val_w_ = uploader.Add(weights.ip1_val_w);
   ip1_val_b_ = uploader.Add(weights.ip1_val_b);
   ip2_val_w_ = uploader.Add(weights.ip2_val_w);
@@ -3323,47 +3514,53 @@ ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
 template <typename DataType>
 void ValueHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (compiled_.count(N)) return;
-  {
-    const uint32_t tokens = N * 64;
-    const size_t elem = sizeof(DataType);
-    GraphFactory<DataType> g(scope.ctx());
-    auto x = g.Input({1, 1, tokens, (uint32_t)this->input_->GetC()});
-    auto w0 = g.Weight(ip_val_w_,
-                       {1, 1, (uint32_t)embedding_size_,
-                        (uint32_t)this->input_->GetC()});
+  const uint32_t tokens = N * 64;
+  const size_t elem = sizeof(DataType);
+  const uint32_t input_c = (uint32_t)this->input_->GetC();
+  GraphFactory<DataType> g(scope.ctx());
+  dml::Expression flat;
+  if (attention_body_) {
+    auto x = g.Input({1, 1, tokens, input_c});
+    auto w0 = g.Weight(ip_val_w_, {1, 1, (uint32_t)embedding_size_, input_c});
     auto b0 = g.WeightChannel(ip_val_b_, tokens, (uint32_t)embedding_size_);
-    dml::Expression emb =
-        dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE);
+    dml::Expression emb = dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
+                                    DML_MATRIX_TRANSFORM_TRANSPOSE);
     emb = ActivationExpr<DataType>(act_, emb);
-    // Flatten [N, embedding*64] for the hidden gemm.
-    dml::Expression flat =
-        GraphFactory<DataType>::ReinterpretView(emb, {1, 1, (uint32_t)N,
-                               (uint32_t)(64 * embedding_size_)});
-    auto w1 = g.Weight(ip1_val_w_,
-                       {1, 1, (uint32_t)value_hidden_size_,
-                        (uint32_t)(64 * embedding_size_)});
-    auto b1 = g.WeightChannel(ip1_val_b_, (uint32_t)N, (uint32_t)value_hidden_size_);
-    dml::Expression hidden =
-        dml::Gemm(flat, w1, b1, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE);
-    hidden = ActivationExpr<DataType>(act_, hidden);
-    auto w2 = g.Weight(ip2_val_w_,
-                       {1, 1, wdl_ ? 3u : 1u, (uint32_t)value_hidden_size_});
-    auto b2 = g.WeightChannel(ip2_val_b_, (uint32_t)N, wdl_ ? 3u : 1u);
-    dml::Expression y =
-        dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
-                  DML_MATRIX_TRANSFORM_TRANSPOSE);
-    if (!wdl_) y = dml::ActivationTanh(y);
-    if constexpr (std::is_same<DataType, DmlHalf>::value) {
-      // #852 finding 1: value_readback_ is float-sized and read as float;
-      // the fp16 GEMM output must be cast at this boundary or every Q/W/D
-      // is reinterpreted half bits.
-      y = dml::Cast(y, DML_TENSOR_DATA_TYPE_FLOAT32);
-    }
-    compiled_.emplace(
-        N, g.Compile({y}, {(uint64_t)N * (wdl_ ? 3 : 1) * sizeof(float)}));
+    flat = GraphFactory<DataType>::ReinterpretView(
+        emb, {1, 1, (uint32_t)N, (uint32_t)(64 * embedding_size_)});
+  } else {
+    // Conv tower: 1x1 conv on NCHW, then flatten [N, Cval, 8, 8] into
+    // [N, 64*Cval] for ip1_val (no NHWC transpose; same as BLAS/SYCL).
+    auto x = g.Input({(uint32_t)N, input_c, 8, 8});
+    auto w0 = g.Weight(conv_w_, {(uint32_t)embedding_size_, input_c, 1, 1});
+    auto b0 = g.Weight(conv_b_, {1, (uint32_t)embedding_size_, 1, 1});
+    dml::Expression emb =
+        ConvExpr<DataType>(x, w0, b0, 0, dml::FusedActivation::None());
+    emb = ActivationExpr<DataType>(act_, emb);
+    flat = GraphFactory<DataType>::ReinterpretView(
+        emb, {1, 1, (uint32_t)N, (uint32_t)(64 * embedding_size_)});
   }
+  auto w1 = g.Weight(ip1_val_w_, {1, 1, (uint32_t)value_hidden_size_,
+                                  (uint32_t)(64 * embedding_size_)});
+  auto b1 =
+      g.WeightChannel(ip1_val_b_, (uint32_t)N, (uint32_t)value_hidden_size_);
+  dml::Expression hidden = dml::Gemm(flat, w1, b1, DML_MATRIX_TRANSFORM_NONE,
+                                     DML_MATRIX_TRANSFORM_TRANSPOSE);
+  hidden = ActivationExpr<DataType>(act_, hidden);
+  auto w2 = g.Weight(ip2_val_w_,
+                     {1, 1, wdl_ ? 3u : 1u, (uint32_t)value_hidden_size_});
+  auto b2 = g.WeightChannel(ip2_val_b_, (uint32_t)N, wdl_ ? 3u : 1u);
+  dml::Expression y = dml::Gemm(hidden, w2, b2, DML_MATRIX_TRANSFORM_NONE,
+                                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  if (!wdl_) y = dml::ActivationTanh(y);
+  if constexpr (std::is_same<DataType, DmlHalf>::value) {
+    // #852 finding 1: value_readback_ is float-sized and read as float;
+    // the fp16 GEMM output must be cast at this boundary or every Q/W/D
+    // is reinterpreted half bits.
+    y = dml::Cast(y, DML_TENSOR_DATA_TYPE_FLOAT32);
+  }
+  compiled_.emplace(
+      N, g.Compile({y}, {(uint64_t)N * (wdl_ ? 3 : 1) * sizeof(float)}));
 }
 
 template <typename DataType>
@@ -3384,16 +3581,25 @@ void ValueHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2
 
 template <typename DataType>
 MovesLeftHead<DataType>::MovesLeftHead(
-    BaseLayer<DataType>* ip, const std::vector<float>& ip_mov_w,
+    BaseLayer<DataType>* ip, const MultiHeadWeights::ConvBlock& conv,
+    bool attention_body, const std::vector<float>& ip_mov_w,
     const std::vector<float>& ip_mov_b, const std::vector<float>& ip1_mov_w,
     const std::vector<float>& ip1_mov_b, const std::vector<float>& ip2_mov_w,
     const std::vector<float>& ip2_mov_b, DmlWeightUploader& uploader,
     ActivationFunction act)
-    : BaseLayer<DataType>(1, 1, 1, ip), act_(act) {
-  embedding_size_ = static_cast<int>(ip_mov_b.size());
+    : BaseLayer<DataType>(1, 1, 1, ip),
+      attention_body_(attention_body),
+      act_(act) {
+  if (attention_body_) {
+    embedding_size_ = static_cast<int>(ip_mov_b.size());
+    w0_ = uploader.Add(ip_mov_w);
+    b0_ = uploader.Add(ip_mov_b);
+  } else {
+    embedding_size_ = static_cast<int>(conv.biases.size());
+    conv_w_ = uploader.Add(conv.weights);
+    conv_b_ = uploader.Add(conv.biases);
+  }
   hidden_size_ = static_cast<int>(ip1_mov_b.size());
-  w0_ = uploader.Add(ip_mov_w);
-  b0_ = uploader.Add(ip_mov_b);
   w1_ = uploader.Add(ip1_mov_w);
   b1_ = uploader.Add(ip1_mov_b);
   w2_ = uploader.Add(ip2_mov_w);
@@ -3403,22 +3609,36 @@ MovesLeftHead<DataType>::MovesLeftHead(
 template <typename DataType>
 void MovesLeftHead<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (compiled_.count(N)) return;
+  const uint32_t N32 = static_cast<uint32_t>(N);
   const uint32_t tokens = N * 64;
   const uint32_t d_model = this->input_->GetC();
   const uint32_t flat = static_cast<uint32_t>(embedding_size_) * 64;
   GraphFactory<DataType> g(scope.ctx());
-  auto x = g.Input({1, 1, tokens, d_model});
-  auto w0 = g.Weight(w0_, {1, 1, static_cast<uint32_t>(embedding_size_),
-                           d_model});
-  auto b0 = g.WeightChannel(b0_, tokens,
-                            static_cast<uint32_t>(embedding_size_));
-  dml::Expression emb =
-      dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
-                DML_MATRIX_TRANSFORM_TRANSPOSE);
-  emb = ActivationExpr<DataType>(act_, emb);
-  // [N*64, Cmov] -> [N, Cmov*64]: same bytes, same order, metadata only.
-  dml::Expression flat_emb = GraphFactory<DataType>::ReinterpretView(
-      emb, {1, 1, static_cast<uint32_t>(N), flat});
+  dml::Expression flat_emb;
+  if (attention_body_) {
+    auto x = g.Input({1, 1, tokens, d_model});
+    auto w0 =
+        g.Weight(w0_, {1, 1, static_cast<uint32_t>(embedding_size_), d_model});
+    auto b0 =
+        g.WeightChannel(b0_, tokens, static_cast<uint32_t>(embedding_size_));
+    dml::Expression emb = dml::Gemm(x, w0, b0, DML_MATRIX_TRANSFORM_NONE,
+                                    DML_MATRIX_TRANSFORM_TRANSPOSE);
+    emb = ActivationExpr<DataType>(act_, emb);
+    // [N*64, Cmov] -> [N, Cmov*64]: same bytes, same order, metadata only.
+    flat_emb = GraphFactory<DataType>::ReinterpretView(emb, {1, 1, N32, flat});
+  } else {
+    // Conv tower: 1x1 conv on NCHW, then the C-major [N, Cmov, 8, 8] output
+    // is flattened to [N, 64*Cmov] for ip1_mov (no NHWC transpose).
+    auto x = g.Input({N32, d_model, 8, 8});
+    auto w0 = g.Weight(conv_w_,
+                       {static_cast<uint32_t>(embedding_size_), d_model, 1, 1});
+    auto b0 =
+        g.Weight(conv_b_, {1, static_cast<uint32_t>(embedding_size_), 1, 1});
+    dml::Expression emb =
+        ConvExpr<DataType>(x, w0, b0, 0, dml::FusedActivation::None());
+    emb = ActivationExpr<DataType>(act_, emb);
+    flat_emb = GraphFactory<DataType>::ReinterpretView(emb, {1, 1, N32, flat});
+  }
   auto w1 = g.Weight(w1_, {1, 1, static_cast<uint32_t>(hidden_size_), flat});
   auto b1 = g.WeightChannel(b1_, static_cast<uint32_t>(N),
                             static_cast<uint32_t>(hidden_size_));
@@ -3458,6 +3678,10 @@ template class EmbeddingLayer<float>;
 template class EmbeddingLayer<DmlHalf>;
 template class PolicyMapLayer<float>;
 template class PolicyMapLayer<DmlHalf>;
+template class ConvLayer<float>;
+template class ConvLayer<DmlHalf>;
+template class ResidualBlock<float>;
+template class ResidualBlock<DmlHalf>;
 template class AttentionBody<float>;
 template class AttentionBody<DmlHalf>;
 template class EncoderBlock<float>;

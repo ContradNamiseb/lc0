@@ -67,6 +67,7 @@
 #include "neural/network.h"
 #include "neural/network_legacy.h"
 #include "neural/tables/attention_policy_map.h"
+#include "neural/tables/policy_map.h"
 #include "utils/exception.h"
 #include "utils/logging.h"
 #include "utils/trace.h"
@@ -500,6 +501,10 @@ class DirectMlNetwork : public Network {
   bool wdl_ = false;
   bool moves_left_ = false;
   bool attn_body_ = false;
+  bool conv_policy_ = false;
+  bool attn_policy_ = false;
+  int num_blocks_ = 0;
+  int num_filters_ = 0;
   int max_batch_size_ = 256;
   int min_batch_size_ = 4;
   // CUDA-graph analogue: record one command list per (io, batch size) and
@@ -548,16 +553,38 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   attn_body_ = nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT ||
                nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT ||
                nf.network() == NF::NETWORK_KDA_HYBRID_WITH_MULTIHEADFORMAT;
-  if (!attn_body_) {
+  const bool conv_body =
+      nf.network() == NF::NETWORK_CLASSICAL_WITH_HEADFORMAT ||
+      nf.network() == NF::NETWORK_SE_WITH_HEADFORMAT;
+  if (!attn_body_ && !conv_body) {
     throw Exception(
         "Network format " + NF::NetworkStructure_Name(nf.network()) +
-        " is not supported by the directml backend (attention-body and "
-        "KDA-hybrid nets only; conv towers are not implemented).");
+        " is not supported by the directml backend (attention/KDA bodies and "
+        "classical/SE conv towers only).");
   }
-  if (nf.policy() != NF::POLICY_ATTENTION) {
+  conv_policy_ = nf.policy() == NF::POLICY_CONVOLUTION;
+  attn_policy_ = nf.policy() == NF::POLICY_ATTENTION;
+  if (!attn_policy_ && !conv_policy_) {
     throw Exception("Policy format " + NF::PolicyFormat_Name(nf.policy()) +
                     " is not supported by the directml backend "
-                    "(POLICY_ATTENTION only).");
+                    "(POLICY_ATTENTION or POLICY_CONVOLUTION only).");
+  }
+  if (conv_policy_ && attn_body_) {
+    throw Exception(
+        "directml backend: POLICY_CONVOLUTION on an attention body is not "
+        "supported.");
+  }
+  num_blocks_ = static_cast<int>(weights_.residual.size());
+  num_filters_ = static_cast<int>(weights_.input.biases.size());
+  if (attn_body_ && num_blocks_ > 0) {
+    throw Exception(
+        "directml backend: attention bodies with residual conv blocks are not "
+        "supported.");
+  }
+  if (!attn_body_ && num_blocks_ == 0) {
+    throw Exception(
+        "directml backend: a conv tower without residual blocks is not "
+        "supported.");
   }
 
   max_batch_size_ = std::min(1024, std::max(1, options.GetOrDefault<int>(
@@ -584,11 +611,6 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
 
   ctx_.Init(options);
 
-
-  if (!weights_.residual.empty()) {
-    throw Exception(
-        "The directml backend does not support residual conv blocks yet.");
-  }
 
   constexpr bool fp16 = std::is_same<DataType, DmlHalf>::value;
   if (fp16 && !options.GetOrDefault<bool>("allow_broken_fp16", false)) {
@@ -727,12 +749,19 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   // Tensor slots: at least the largest layer output, the raw input, and
   // half the scratch each (buffer1/buffer2 live in the input2 slot, like
   // the SYCL backend's tensor_mem_[3] rotation).
-  uint64_t max_layer_bytes = max_tokens * 64 * elem;  // raw NCHW input size
-  // (layer outputs are all <= tokens*max(embed, pol_map); compute exactly)
+  uint64_t max_layer_bytes =
+      (uint64_t)max_batch_size_ * kNumInputPlanes * 64 * sizeof(float);
+  // (layer outputs are all <= tokens*max(embed, filters, pol_map); compute
+  // exactly. Conv policy conv2 writes pol_ch*64 per sample; body outputs are
+  // num_filters_*64 per sample. The attention policy map needs 4288 rows.)
   const uint64_t emb = weights_.ip_emb_b.size();
-  max_layer_bytes =
-      std::max(max_layer_bytes, max_tokens * std::max<uint64_t>(emb, 4288) * elem);
-  tensor_slot_bytes_ = std::max(max_layer_bytes, scratch_bytes_);
+  const uint64_t pol_ch =
+      conv_policy_ ? (uint64_t)policy_head.policy.biases.size() : 0;
+  const uint64_t max_channels =
+      std::max({emb, (uint64_t)4288, (uint64_t)num_filters_, pol_ch});
+  max_layer_bytes = std::max(
+      {max_layer_bytes, max_tokens * max_channels * elem, scratch_bytes_});
+  tensor_slot_bytes_ = max_layer_bytes;
 
   // Belt-and-braces on the policy encoder carve-up, in exact bytes.
   //
@@ -842,34 +871,60 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
 
   // Build the topology, in execution order (network_cuda.cc's "2. Build the
   // network, and copy the weights to GPU memory").
-  {
+  if (!attn_body_) {
+    auto input_conv = std::make_unique<ConvLayer<DataType>>(
+        nullptr, num_filters_, 8, 8, 3, true, act, weights_.input.weights,
+        weights_.input.biases, uploader);
+    network_.emplace_back(std::move(input_conv));
+    for (const auto& res : weights_.residual) {
+      const int se_k =
+          res.has_se ? static_cast<int>(res.se.w1.size() / num_filters_) : 0;
+      auto block = std::make_unique<ResidualBlock<DataType>>(
+          getLastLayer(), num_filters_, res, se_k, act, uploader);
+      network_.emplace_back(std::move(block));
+    }
+    encoder_last_ = getLastLayer();
+  } else {
     auto body = std::make_unique<AttentionBody<DataType>>(
         weights_, uploader, activations, 0, kNumInputPlanes, max_batch_size_,
         is_pe_dense, kda_directions, ctx_, fp16);
     network_.emplace_back(std::move(body));
     encoder_last_ = getLastLayer();
   }
-  {
+  if (attn_policy_) {
     auto head = std::make_unique<AttentionPolicyHead<DataType>>(
-        getLastLayer(), policy_head, uploader, true, act, max_batch_size_,
+        getLastLayer(), policy_head, uploader, attn_body_, act, max_batch_size_,
         ctx_, fp16, kda_directions);
     network_.emplace_back(std::move(head));
     auto policymap = std::make_unique<PolicyMapLayer<DataType>>(
         getLastLayer(), 64 * 64 + 8 * 24, true, kAttnPolicyMap, uploader);
     network_.emplace_back(std::move(policymap));
+  } else {
+    auto policy1 = std::make_unique<ConvLayer<DataType>>(
+        getLastLayer(), num_filters_, 8, 8, 3, true, act,
+        policy_head.policy1.weights, policy_head.policy1.biases, uploader);
+    network_.emplace_back(std::move(policy1));
+    const int pol_ch = static_cast<int>(policy_head.policy.biases.size());
+    auto policy2 = std::make_unique<ConvLayer<DataType>>(
+        getLastLayer(), pol_ch, 8, 8, 3, true, ACTIVATION_NONE,
+        policy_head.policy.weights, policy_head.policy.biases, uploader);
+    network_.emplace_back(std::move(policy2));
+    auto policymap = std::make_unique<PolicyMapLayer<DataType>>(
+        getLastLayer(), 73 * 8 * 8, false, kConvPolicyMap, uploader);
+    network_.emplace_back(std::move(policymap));
   }
   {
     auto head = std::make_unique<ValueHead<DataType>>(
-        encoder_last_, value_head, uploader, wdl_, act);
+        encoder_last_, value_head, uploader, attn_body_, wdl_, act);
     network_.emplace_back(std::move(head));
   }
   if (moves_left_) {
     // One graph for the whole chain; as three layers it was three dispatches
     // per eval, and batch-1 eval time is dispatch-latency-bound.
     auto mlh = std::make_unique<MovesLeftHead<DataType>>(
-        encoder_last_, weights_.ip_mov_w, weights_.ip_mov_b,
-        weights_.ip1_mov_w, weights_.ip1_mov_b, weights_.ip2_mov_w,
-        weights_.ip2_mov_b, uploader, act);
+        encoder_last_, weights_.moves_left, attn_body_, weights_.ip_mov_w,
+        weights_.ip_mov_b, weights_.ip1_mov_w, weights_.ip1_mov_b,
+        weights_.ip2_mov_w, weights_.ip2_mov_b, uploader, act);
     network_.emplace_back(std::move(mlh));
   }
 
@@ -925,7 +980,6 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
                     "Signal (clear)");
     ctx_.WaitForFence(ctx_.fence(), fence_value);
   }
-
 
   // Pre-compile every layer for a ladder of batch sizes NOW, at load: this
   // driver fails all DML operator creation with bogus errors once
@@ -1351,8 +1405,6 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   DmlPtr spare1 = tensor_mem[1];
   DmlPtr spare2 = tensor_mem[2];
 
-  // Attention body: input = tensor_mem[0] (float NCHW planes), output =
-  // tensor_mem[1], input2 = tensor_mem[2] (its two halves are buffer1/2).
   ProfileStage("start", scope);
   markBegin("upload");
   // Upload the expanded host planes into tensor slot 0 (the body's NCHW
@@ -1367,8 +1419,8 @@ void DirectMlNetwork<DataType>::recordEvalInto(
     to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
     list->ResourceBarrier(1, &to_copy);
-    list->CopyBufferRegion(tensor_arena_.resource(), 0,
-                           io->input_upload_.Get(), 0, input_bytes);
+    list->CopyBufferRegion(tensor_arena_.resource(), 0, io->input_upload_.Get(),
+                           0, input_bytes);
     D3D12_RESOURCE_BARRIER to_uav = to_copy;
     to_uav.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     to_uav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -1377,21 +1429,45 @@ void DirectMlNetwork<DataType>::recordEvalInto(
 
   markEnd();
   ProfileStage("upload", scope);
-  evalLayer(network_[0].get(), tensor_mem[1], tensor_mem[0], tensor_mem[2]);
+  int l = 0;
+  if (!attn_body_) {
+    // Conv tower: input conv then SE residual blocks, rotating two of the
+    // three tensor slots. tensor_mem[0] holds the raw NCHW input.
+    evalLayer(network_[l++].get(), tensor_mem[1], tensor_mem[0], tensor_mem[2]);
+    ProfileStage("conv_input", scope);
+    flow = tensor_mem[1];
+    spare1 = tensor_mem[2];
+    spare2 = tensor_mem[0];
+    for (int b = 0; b < num_blocks_; ++b) {
+      evalLayer(network_[l++].get(), spare1, flow, spare2);
+      std::swap(flow, spare1);
+      ProfileStage("res_block", scope);
+    }
+  } else {
+    // Attention body: input = tensor_mem[0] (float NCHW planes), output =
+    // tensor_mem[1], input2 = tensor_mem[2] (its two halves are buffer1/2).
+    evalLayer(network_[l++].get(), tensor_mem[1], tensor_mem[0], tensor_mem[2]);
+    flow = tensor_mem[1];
+    spare1 = tensor_mem[0];
+    spare2 = tensor_mem[2];
+  }
 
-
-  flow = tensor_mem[1];
-  spare1 = tensor_mem[0];
-  spare2 = tensor_mem[2];
-
-  int l = 1;
-
-  // Policy head (writes [N, 4288] rows into spare1) + policy map.
-  evalLayer(network_[l++].get(), spare1, flow, spare2);
-  ProfileStage("policy_head", scope);
+  // Policy head. Attention: one head graph writing [N, 4288] into spare1,
+  // then the policy map. Conv: policy1 -> spare1, policy2 -> spare2, then the
+  // policy map.
   DmlPtr op_pol(io->policy_gpu_.Get(), 0);
-  evalLayer(network_[l++].get(), op_pol, spare1, spare2);
-  ProfileStage("policy_map", scope);
+  if (attn_policy_) {
+    evalLayer(network_[l++].get(), spare1, flow, spare2);
+    ProfileStage("policy_head", scope);
+    evalLayer(network_[l++].get(), op_pol, spare1, spare2);
+    ProfileStage("policy_map", scope);
+  } else {
+    evalLayer(network_[l++].get(), spare1, flow, spare2);
+    evalLayer(network_[l++].get(), spare2, spare1, spare1);
+    ProfileStage("policy_head", scope);
+    evalLayer(network_[l++].get(), op_pol, spare2, spare1);
+    ProfileStage("policy_map", scope);
+  }
 
   // Value head via scratch + direct readback copy. The value graph's output
   // silently never lands when bound straight to an io buffer on this driver
@@ -1558,6 +1634,8 @@ std::unique_ptr<Network> MakeDirectMlNetwork(
     case NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT:
     case NF::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT:
     case NF::NETWORK_KDA_HYBRID_WITH_MULTIHEADFORMAT:
+    case NF::NETWORK_CLASSICAL_WITH_HEADFORMAT:
+    case NF::NETWORK_SE_WITH_HEADFORMAT:
       break;
     default:
       throw Exception("Network format " +

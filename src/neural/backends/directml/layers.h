@@ -347,6 +347,58 @@ class PolicyMapLayer : public BaseLayer<DataType> {
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
 
+// NCHW 3x3 (pad 1) or 1x1 (pad 0) convolution with bias, the CUDA/SYCL
+// ConvLayer equivalent. Input is [N, Cin, 8, 8], output [N, Cout, 8, 8];
+// weights are OIHW with BN pre-folded by MultiHeadWeights.
+template <typename DataType>
+class ConvLayer : public BaseLayer<DataType> {
+ public:
+  ConvLayer(BaseLayer<DataType>* ip, int C, int H, int W, int kernel_size,
+            bool bias, ActivationFunction activation,
+            const std::vector<float>& weights, const std::vector<float>& biases,
+            DmlWeightUploader& uploader);
+  void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
+            size_t scratch_size, DmlExecScope& scope) override;
+  void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "conv"; }
+  bool CompiledForBatch(int N) const override {
+    return compiled_.count(N) != 0;
+  }
+
+ private:
+  const int kernel_size_;
+  const bool use_bias_;
+  const ActivationFunction act_;
+  DmlPtr weights_;
+  DmlPtr biases_;
+  std::unordered_map<int, DmlCompiledOp> compiled_;
+};
+
+// One SE-ResNet block: conv1 + act, conv2, optional squeeze-excite, then
+// act(h2 + x). Mirrors the SYCL/CUDA ResidualBlock as one fused graph.
+template <typename DataType>
+class ResidualBlock : public BaseLayer<DataType> {
+ public:
+  ResidualBlock(BaseLayer<DataType>* ip, int C,
+                const MultiHeadWeights::Residual& weights, int se_k,
+                ActivationFunction activation, DmlWeightUploader& uploader);
+  void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
+            size_t scratch_size, DmlExecScope& scope) override;
+  void EnsureCompiled(int N, DmlExecScope& scope) override;
+  const char* DebugName() const override { return "res-block"; }
+  bool CompiledForBatch(int N) const override {
+    return compiled_.count(N) != 0;
+  }
+
+ private:
+  const bool has_se_;
+  const int se_k_;
+  const ActivationFunction act_;
+  DmlPtr conv1_w_, conv1_b_, conv2_w_, conv2_b_;
+  DmlPtr se_w1_, se_b1_, se_w2_, se_b2_;
+  std::unordered_map<int, DmlCompiledOp> compiled_;
+};
+
 // The attention-body "embedding stage": NHWC conversion + positional-encoding
 // concat (HLSL kernel, port of the SYCL preprocess kernel), the square
 // embedding GEMM (+LN for dense embeddings), input gating, and for PE_DENSE
@@ -587,17 +639,22 @@ template <typename DataType>
 class ValueHead : public BaseLayer<DataType> {
  public:
   ValueHead(BaseLayer<DataType>* ip, const MultiHeadWeights::ValueHead& weights,
-            DmlWeightUploader& uploader, bool wdl, ActivationFunction act);
+            DmlWeightUploader& uploader, bool attention_body, bool wdl,
+            ActivationFunction act);
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "value-head"; }
-  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
+  bool CompiledForBatch(int N) const override {
+    return compiled_.count(N) != 0;
+  }
 
  private:
   DmlPtr ip_val_w_, ip_val_b_, ip1_val_w_, ip1_val_b_, ip2_val_w_, ip2_val_b_;
+  DmlPtr conv_w_, conv_b_;
   int embedding_size_;
   int value_hidden_size_;
+  bool attention_body_;
   bool wdl_;
   ActivationFunction act_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
@@ -617,6 +674,7 @@ template <typename DataType>
 class MovesLeftHead : public BaseLayer<DataType> {
  public:
   MovesLeftHead(BaseLayer<DataType>* ip,
+                const MultiHeadWeights::ConvBlock& conv, bool attention_body,
                 const std::vector<float>& ip_mov_w,
                 const std::vector<float>& ip_mov_b,
                 const std::vector<float>& ip1_mov_w,
@@ -628,12 +686,16 @@ class MovesLeftHead : public BaseLayer<DataType> {
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "moves-left-head"; }
-  bool CompiledForBatch(int N) const override { return compiled_.count(N) != 0; }
+  bool CompiledForBatch(int N) const override {
+    return compiled_.count(N) != 0;
+  }
 
  private:
   DmlPtr w0_, b0_, w1_, b1_, w2_, b2_;
+  DmlPtr conv_w_, conv_b_;
   int embedding_size_;
   int hidden_size_;
+  bool attention_body_;
   ActivationFunction act_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
