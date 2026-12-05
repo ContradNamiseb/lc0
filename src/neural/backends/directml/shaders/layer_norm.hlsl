@@ -124,6 +124,26 @@ float ln_compute(uint base, uint c) {
 }
 
 float ln_group_sum(float v, uint lane) {
+#if __SHADER_TARGET_MAJOR >= 6
+  // SM6 path: reduce inside each wave first, then combine the per-wave sums
+  // through groupshared memory. Two barriers instead of the tree's 2*log2(N)
+  // (the tree costs 14 per row here; two reductions per row).
+  const uint wave_size = WaveGetLaneCount();
+  const uint lane_in_wave = WaveGetLaneIndex();
+  const uint wave = lane / wave_size;
+  const uint wave_count = (LN_GROUP_SIZE + wave_size - 1u) / wave_size;
+  const float wave_sum = WaveActiveSum(v);
+  if (lane_in_wave == 0u) ln_partial[wave] = wave_sum;
+  GroupMemoryBarrierWithGroupSync();
+  float total = 0.0f;
+  if (wave == 0u) {
+    total = lane_in_wave < wave_count ? ln_partial[lane_in_wave] : 0.0f;
+    total = WaveActiveSum(total);
+  }
+  if (lane == 0u) ln_partial[0] = total;
+  GroupMemoryBarrierWithGroupSync();
+  return ln_partial[0];
+#else
   ln_partial[lane] = v;
   GroupMemoryBarrierWithGroupSync();
   [unroll]
@@ -136,6 +156,7 @@ float ln_group_sum(float v, uint lane) {
   // be done reading before any lane writes again.
   GroupMemoryBarrierWithGroupSync();
   return total;
+#endif
 }
 
 [numthreads(LN_GROUP_SIZE, 1, 1)]

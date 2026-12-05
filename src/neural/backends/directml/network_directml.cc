@@ -152,6 +152,7 @@ DmlDeviceContext::~DmlDeviceContext() {
 }
 
 void DmlDeviceContext::Init(const OptionsDict& options) {
+  SetDirectMlShaderModel(options.GetOrDefault<int>("shader_model", 5));
   const int gpu_id = options.GetOrDefault<int>("gpu", 0);
   meta_commands_ = options.GetOrDefault<bool>("meta_commands", true);
   const int pack_int = options.GetOrDefault<int>("pack_weights", -1);

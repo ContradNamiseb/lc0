@@ -50,6 +50,11 @@ namespace lczero {
 class OptionsDict;
 namespace directml_backend {
 
+// Selects the HLSL compiler for the hand-written kernels: 6 requests DXC
+// (cs_6_0, wave intrinsics) and falls back to FXC when dxcompiler.dll is not
+// present; anything else uses FXC cs_5_1. Defined in layers.cc.
+void SetDirectMlShaderModel(int model);
+
 struct BodyDump;  // defined in layers.h; carried by DmlExecScope (stage 7).
 
 using Microsoft::WRL::ComPtr;

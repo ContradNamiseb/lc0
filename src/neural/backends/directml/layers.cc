@@ -34,7 +34,9 @@
 // every translation unit agreeing on which DML structs exist.
 #include <DirectMLX.h>
 #include <d3dcompiler.h>
+#include <dxcapi.h>
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -654,6 +656,116 @@ namespace {
 constexpr size_t kMaxShaderCacheEntries = 64;
 constexpr char kShaderTarget[] = "cs_5_1";
 
+// DXC ships with the Windows SDK / DirectX toolchain, not with every
+// end-user machine, so it is loaded dynamically and its absence is a
+// fallback, never a construction failure.
+constexpr CLSID kDxcCompilerClsid = {
+    0x73e22d93, 0xe6ce, 0x47f3,
+    {0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0}};
+constexpr CLSID kDxcUtilsClsid = {
+    0x6245d6af, 0x66e0, 0x48fd,
+    {0x80, 0xb4, 0x4d, 0x27, 0x17, 0x96, 0x74, 0x8c}};
+
+DxcCreateInstanceProc DxcCreateInstanceFn() {
+  static DxcCreateInstanceProc fn = [] {
+    HMODULE module = LoadLibraryW(L"dxcompiler.dll");
+    if (!module) return static_cast<DxcCreateInstanceProc>(nullptr);
+    return reinterpret_cast<DxcCreateInstanceProc>(
+        GetProcAddress(module, "DxcCreateInstance"));
+  }();
+  return fn;
+}
+
+bool DxcAvailable() { return DxcCreateInstanceFn() != nullptr; }
+
+std::wstring ToWide(const std::string& text) {
+  return std::wstring(text.begin(), text.end());
+}
+
+// Compiles one entry point to DXIL (cs_6_0). Returns null and fills
+// `error` on failure; the caller falls back to FXC.
+ComPtr<ID3DBlob> CompileWithDxc(
+    const char* source, size_t source_len, const char* filename,
+    const char* entry_point, bool debug,
+    const std::vector<std::pair<std::string, std::string>>& macros,
+    std::string* error) {
+  DxcCreateInstanceProc create = DxcCreateInstanceFn();
+  if (!create) {
+    *error = "dxcompiler.dll is not available";
+    return nullptr;
+  }
+  ComPtr<IDxcUtils> utils;
+  if (FAILED(create(kDxcUtilsClsid, __uuidof(IDxcUtils),
+                    reinterpret_cast<void**>(utils.GetAddressOf())))) {
+    *error = "DxcCreateInstance(IDxcUtils) failed";
+    return nullptr;
+  }
+  ComPtr<IDxcBlobEncoding> source_blob;
+  if (FAILED(utils->CreateBlob(source, static_cast<UINT32>(source_len),
+                               DXC_CP_UTF8, source_blob.GetAddressOf()))) {
+    *error = "IDxcUtils::CreateBlob failed";
+    return nullptr;
+  }
+  DxcBuffer buffer = {};
+  buffer.Ptr = source_blob->GetBufferPointer();
+  buffer.Size = source_blob->GetBufferSize();
+  buffer.Encoding = DXC_CP_UTF8;
+
+  std::vector<std::wstring> arg_storage = {
+      L"-T", L"cs_6_0", L"-E", ToWide(entry_point), L"-HV", L"2018"};
+  arg_storage.push_back(debug ? L"-Od" : L"-O3");
+  for (const auto& m : macros) {
+    std::wstring def = L"-D" + ToWide(m.first) + L"=" + ToWide(m.second);
+    arg_storage.push_back(std::move(def));
+  }
+  std::vector<LPCWSTR> args;
+  args.reserve(arg_storage.size());
+  for (const auto& arg : arg_storage) args.push_back(arg.c_str());
+
+  ComPtr<IDxcCompiler3> compiler;
+  if (FAILED(create(kDxcCompilerClsid, __uuidof(IDxcCompiler3),
+                    reinterpret_cast<void**>(compiler.GetAddressOf())))) {
+    *error = "DxcCreateInstance(IDxcCompiler3) failed";
+    return nullptr;
+  }
+  ComPtr<IDxcResult> result;
+  const HRESULT hr = compiler->Compile(
+      &buffer, args.data(), static_cast<UINT32>(args.size()), nullptr,
+      __uuidof(IDxcResult), reinterpret_cast<void**>(result.GetAddressOf()));
+  if (FAILED(hr) || !result) {
+    *error = "IDxcCompiler3::Compile failed";
+    return nullptr;
+  }
+  HRESULT status = E_FAIL;
+  result->GetStatus(&status);
+  if (FAILED(status)) {
+    ComPtr<IDxcBlobUtf8> errors;
+    result->GetOutput(DXC_OUT_ERRORS, __uuidof(IDxcBlobUtf8),
+                      reinterpret_cast<void**>(errors.GetAddressOf()), nullptr);
+    if (errors) {
+      error->assign(errors->GetStringPointer(), errors->GetStringLength());
+    } else {
+      *error = "DXC compilation failed";
+    }
+    return nullptr;
+  }
+  ComPtr<IDxcBlob> dxil;
+  if (FAILED(result->GetResult(dxil.GetAddressOf())) || !dxil) {
+    *error = "IDxcResult::GetResult failed";
+    return nullptr;
+  }
+  // The rest of the backend (and the shader cache) speaks ID3DBlob; the
+  // DXIL container is just bytes to D3D12, so copy it once at load.
+  ComPtr<ID3DBlob> blob;
+  if (FAILED(D3DCreateBlob(dxil->GetBufferSize(), blob.GetAddressOf()))) {
+    *error = "D3DCreateBlob failed";
+    return nullptr;
+  }
+  std::memcpy(blob->GetBufferPointer(), dxil->GetBufferPointer(),
+              dxil->GetBufferSize());
+  return blob;
+}
+
 // One compilation, shared by every caller that asks for the same key while it
 // runs. A wave of callers costs exactly one D3DCompile whether it succeeds or
 // fails, and every one of them sees that attempt's outcome.
@@ -762,6 +874,14 @@ void ResetForTesting() {
 
 }  // namespace shader_cache
 
+// Shader Model selection for the hand-written kernels. Process-global
+// because CompileHlsl is a free function; the backend runs one device per
+// process in practice. 6 uses DXC (SM6 wave intrinsics in layer_norm.hlsl)
+// and falls back to FXC when dxcompiler.dll is unavailable.
+std::atomic<int> g_shader_model{5};
+
+void SetDirectMlShaderModel(int model) { g_shader_model.store(model); }
+
 // Compiles an HLSL compute shader, memoising the result. FXC dominates backend
 // startup: the KDA recurrence shader is specialised on key_dim/value_dim and
 // unrolls a 64-step scan, making it by far the most expensive compile, and a
@@ -793,9 +913,17 @@ ComPtr<ID3DBlob> CompileHlsl(
   flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 #endif
 
+  const bool debug_build =
+#ifndef NDEBUG
+      true;
+#else
+      false;
+#endif
+  const bool use_dxc = g_shader_model.load() >= 6 && DxcAvailable();
+  const char* target = use_dxc ? "cs_6_0" : kShaderTarget;
   const std::string key =
-      shader_cache::MakeKey(source, source_len, filename, entry_point,
-                            kShaderTarget, flags, effective_macros);
+      shader_cache::MakeKey(source, source_len, filename, entry_point, target,
+                            flags, effective_macros);
 
   // Resolve under the global lock, then release it. A compile never runs while
   // this lock is held, so distinct keys compile concurrently.
@@ -855,11 +983,30 @@ ComPtr<ID3DBlob> CompileHlsl(
   }
   // FXC caps at shader model 5.1 where `half` is min16float; genuine 16-bit
   // storage would need DXC (cs_6_2 + -enable-16bit-types), same caveat as
-  // kda_recurrence.hlsl.
+  // kda_recurrence.hlsl. shader_model=6 asks DXC for cs_6_0 (the SM6 wave
+  // path in layer_norm.hlsl) and falls back to FXC when dxcompiler.dll or
+  // dxil.dll is missing, so an end-user machine without the toolchain still
+  // runs.
   ComPtr<ID3DBlob> shader, errors;
-  HRESULT hr = D3DCompile(source, source_len, filename, macros.data(),
-                          nullptr /* no shader #includes */, entry_point,
-                          kShaderTarget, flags, 0, &shader, &errors);
+  HRESULT hr = E_FAIL;
+  std::string dxc_error;
+  if (use_dxc) {
+    shader = CompileWithDxc(source, source_len, filename, entry_point,
+                            debug_build, effective_macros, &dxc_error);
+    hr = shader ? S_OK : E_FAIL;
+    if (!shader) {
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true)) {
+        CERR << "directml: DXC compile of " << filename
+             << " failed, falling back to FXC: " << dxc_error;
+      }
+    }
+  }
+  if (!shader) {
+    hr = D3DCompile(source, source_len, filename, macros.data(),
+                    nullptr /* no shader #includes */, entry_point,
+                    kShaderTarget, flags, 0, &shader, &errors);
+  }
   const bool failed = FAILED(hr);
   std::string message;
   if (failed) {
@@ -869,6 +1016,8 @@ ComPtr<ID3DBlob> CompileHlsl(
     if (errors) {
       message.append(static_cast<const char*>(errors->GetBufferPointer()),
                      errors->GetBufferSize());
+    } else if (!dxc_error.empty()) {
+      message += dxc_error;
     } else {
       message += "HRESULT 0x" + std::to_string(static_cast<uint32_t>(hr));
     }
