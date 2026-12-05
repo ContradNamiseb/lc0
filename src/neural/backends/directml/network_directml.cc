@@ -169,6 +169,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                    ? (conv_nhwc_int != 0)
                    : options.GetOrDefault<bool>("conv_nhwc", false);
   res_chain_ = options.GetOrDefault<int>("res_chain", 1);
+  const int head_overlap_int = options.GetOrDefault<int>("head_overlap", -1);
+  head_overlap_ = head_overlap_int >= 0
+                      ? (head_overlap_int != 0)
+                      : options.GetOrDefault<bool>("head_overlap", true);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -530,7 +534,13 @@ class DirectMlNetwork : public Network {
   DmlArena weight_arena_;
   DmlArena tensor_arena_;    // three rotating slots, sub-allocated
   DmlArena scratch_arena_;   // layer scratch (KDA q/k/v, policy wq/wk...)
-  DmlArena transient_arena_; // per-dispatch DirectML internal scratch
+  // Per-dispatch DirectML internal scratch. The single arena serves the
+  // default global-barrier mode; head_overlap replaces it with the ring below,
+  // created after the batch ladder so each slot can be sized from the largest
+  // compiled operator temporary.
+  DmlArena transient_arena_;
+  std::vector<std::unique_ptr<DmlArena>> transient_ring_own_;
+  std::vector<DmlArena*> transient_ring_;
 
   std::vector<std::unique_ptr<BaseLayer<DataType>>> network_;
   BaseLayer<DataType>* encoder_last_ = nullptr;
@@ -874,8 +884,12 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   scratch_arena_.Create(ctx_.device(), scratch_bytes_ * 2, "scratch");
   // 256MB transient: the MHA attention graph's [B=N*H,64,64] scores +
   // softmax temporaries reach ~2*B*4096*4 bytes (134MB at max batch with 16
-  // heads); 64MB would throw arena-exhausted on large batches.
-  transient_arena_.Create(ctx_.device(), 256 * 1024 * 1024, "transient");
+  // heads); 64MB would throw arena-exhausted on large batches. The ring mode
+  // creates its slots later (see the ladder precompile), sized from the
+  // operators actually compiled.
+  if (!ctx_.head_overlap()) {
+    transient_arena_.Create(ctx_.device(), 256 * 1024 * 1024, "transient");
+  }
 
   DmlWeightUploader uploader(&weight_arena_);
 
@@ -1030,6 +1044,29 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
     if (b < min_batch_size_ || b > max_batch_size_) continue;
     DmlExecScope pre(ctx_, nullptr, &transient_arena_, &smolgen_arena_);
     for (auto& layer : network_) layer->EnsureCompiled(b, pre);
+  }
+
+  // head_overlap=1: independent scratch resources for the three dispatches
+  // recorded back to back without barriers (policy map, value, moves left).
+  // Sizing must wait for the ladder above because it is the max
+  // TemporaryResourceSize over every compiled rung.
+  if (ctx_.head_overlap()) {
+    static constexpr const char* kSlotNames[3] = {
+        "transient-slot-0", "transient-slot-1", "transient-slot-2"};
+    const uint64_t slot_bytes =
+        AlignUp(std::max<uint64_t>(ctx_.MaxTransientBytes(), 256));
+    for (int i = 0; i < 3; ++i) {
+      auto arena = std::make_unique<DmlArena>();
+      arena->Create(ctx_.device(), slot_bytes, kSlotNames[i]);
+      ctx_.note_committed(slot_bytes);
+      transient_ring_own_.push_back(std::move(arena));
+    }
+    for (auto& arena : transient_ring_own_) {
+      transient_ring_.push_back(arena.get());
+    }
+    if (std::getenv("LC0_DML_MEM")) {
+      CERR << "directml: transient ring slots=3 slot_bytes=" << slot_bytes;
+    }
   }
 
   // Initialize every compiled operator exactly once, now that the batch
@@ -1404,7 +1441,8 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   }
   DmlPtr scratch(scratch_arena_.resource(), 0);
 
-  DmlExecScope scope(ctx_, list, &transient_arena_, &smolgen_arena_);
+  DmlExecScope scope(ctx_, list, &transient_arena_, &smolgen_arena_,
+                     ctx_.head_overlap() ? &transient_ring_ : nullptr);
   scope.rebind_sink = rebind_sink;
   scope.body_dumps = &body_dumps_;
   scope.profile_marks = ctx_.profile_heap() ? profile_marks : nullptr;
@@ -1503,15 +1541,23 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   // then the policy map. Conv: policy1 -> spare1, policy2 -> spare2, then the
   // policy map.
   DmlPtr op_pol(io->policy_gpu_.Get(), 0);
+  // head_overlap: the policy map, value and moves-left dispatches are
+  // mutually independent -- they read the shared body output and write
+  // disjoint buffers -- so they share no UAV hazard and may overlap. The
+  // policy head itself still needs its per-dispatch barriers (in the conv
+  // path policy2 reads what policy1 just wrote), so suppression starts only
+  // at the gathered policy map, and one barrier follows the group.
   if (attn_policy_) {
     evalLayer(network_[l++].get(), spare1, flow, spare2);
     ProfileStage("policy_head", scope);
+    if (ctx_.head_overlap()) scope.suppress_barrier = true;
     evalLayer(network_[l++].get(), op_pol, spare1, spare2);
     ProfileStage("policy_map", scope);
   } else {
     evalLayer(network_[l++].get(), spare1, flow, spare2);
     evalLayer(network_[l++].get(), spare2, spare1, spare1);
     ProfileStage("policy_head", scope);
+    if (ctx_.head_overlap()) scope.suppress_barrier = true;
     evalLayer(network_[l++].get(), op_pol, spare2, spare1);
     ProfileStage("policy_map", scope);
   }
@@ -1531,6 +1577,17 @@ void DirectMlNetwork<DataType>::recordEvalInto(
     DmlPtr op_mov(io->moves_left_gpu_.Get(), 0);
     evalLayer(network_[l++].get(), op_mov, flow, spare2);
     ProfileStage("movesleft_head", scope);
+  }
+
+  if (ctx_.head_overlap()) {
+    scope.suppress_barrier = false;
+    // One barrier for the whole independent group. The readback below then
+    // transitions the three outputs out of UAV, so nothing later can observe
+    // a half-written head.
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    list->ResourceBarrier(1, &barrier);
   }
 
   markBegin("readback");

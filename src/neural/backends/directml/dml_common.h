@@ -356,6 +356,7 @@ struct DmlRegisteredOp {
   IDMLCompiledOperator* op = nullptr;
   std::vector<DmlBindingRef> bindings;
   uint64_t persistent_bytes = 0;
+  uint64_t transient_bytes = 0;
 };
 
 // The binding payload of one recorded DML dispatch -- everything
@@ -436,6 +437,13 @@ class DmlDeviceContext {
   // Residual blocks per compiled graph: 1 = current behaviour, k>1 = chunk
   // of up to k, <=0 = chain the whole tower.
   int res_chain() const { return res_chain_; }
+  // `head_overlap` (default on) records the three independent tail dispatches
+  // (policy map, value, moves left) back to back with no UAV barrier between
+  // them and one barrier after, each on its own transient scratch slot.
+  // Everything else keeps the global barrier. The tail writes disjoint
+  // buffers and only reads the shared body output, so no inter-dispatch
+  // hazard exists. head_overlap=false restores the fully serial recording.
+  bool head_overlap() const { return head_overlap_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -460,14 +468,17 @@ class DmlDeviceContext {
   // (with per-binding byte sizes from the compiled graph metadata),
   // outputs, and transient scratch, then records the dispatch followed by a
   // global UAV barrier (conservative, but the layers here are strictly
-  // sequential). Defined in layers.cc next to the graph builders.
+  // sequential). `emit_barrier=false` is used only for the head_overlap tail
+  // group, whose owning recording emits one barrier after the group. Defined
+  // in layers.cc next to the graph builders.
   void DispatchOperator(ID3D12GraphicsCommandList* list,
                         IDMLCompiledOperator* op,
                         const std::vector<DmlPtr>& inputs,
                         const std::vector<DmlBindingRef>& meta,
                         const std::vector<DmlPtr>& outputs,
                         const std::vector<uint64_t>& output_bytes,
-                        DmlPtr transient, uint64_t transient_bytes);
+                        DmlPtr transient, uint64_t transient_bytes,
+                        bool emit_barrier = true);
 
   ID3D12DescriptorHeap* descriptor_heap() const { return descriptors_.heap(); }
   uint32_t descriptor_used() const { return descriptors_.used(); }
@@ -491,7 +502,12 @@ class DmlDeviceContext {
   // batched initializer; also creates/caches its execution binding table.
   void RegisterCompiledOp(IDMLCompiledOperator* op,
                           const std::vector<DmlBindingRef>& bindings,
-                          uint64_t persistent_bytes);
+                          uint64_t persistent_bytes, uint64_t transient_bytes);
+
+  // Largest TemporaryResourceSize over every registered op; used to size the
+  // rotating head_overlap transient slots. Valid after every layer compiled
+  // its batch ladder.
+  uint64_t MaxTransientBytes() const;
 
   // Drops the one-time initializer's temporary resources after the caller's
   // init fence wait. Keeps operators_initialized_ true.
@@ -539,6 +555,7 @@ class DmlDeviceContext {
   bool fused_mha_ = false;
   bool fuse_act_ = true;
   bool conv_nhwc_ = false;
+  bool head_overlap_ = true;
   int res_chain_ = 1;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
@@ -583,11 +600,13 @@ class DmlDeviceContext {
 class DmlExecScope {
  public:
   DmlExecScope(DmlDeviceContext& ctx, ID3D12GraphicsCommandList* list,
-               DmlArena* transient_arena, DmlArena* smolgen_arena)
+               DmlArena* transient_arena, DmlArena* smolgen_arena,
+               const std::vector<DmlArena*>* transient_ring = nullptr)
       : ctx_(ctx),
         list_(list),
         transient_arena_(transient_arena),
-        smolgen_arena_(smolgen_arena) {
+        smolgen_arena_(smolgen_arena),
+        transient_ring_(transient_ring) {
     if (list_) {
       ID3D12DescriptorHeap* heap = ctx_.descriptor_heap();
       list_->SetDescriptorHeaps(1, &heap);
@@ -609,12 +628,19 @@ class DmlExecScope {
   // list. Points at the io's persistent capture/record vector, so replay
   // keeps the labels without re-recording.
   std::vector<std::string>* profile_marks = nullptr;
+  // head_overlap=1 suppresses the per-dispatch UAV barrier for the independent
+  // tail group; the owning recording emits one barrier after the group.
+  bool suppress_barrier = false;
 
-  // Transient (DirectML-internal scratch) for one dispatch. Every dispatch
-  // gets the SAME base region: consecutive dispatches are separated by a
-  // global UAV barrier (DispatchOperator), so the region may be legally
-  // reused, and DirectML graphs' transient requirements here reach ~100MB
-  // -- bump-allocating per dispatch exhausts the arena within one batch.
+  // Transient (DirectML-internal scratch) for one dispatch. In the default
+  // global-barrier mode every dispatch gets the SAME base region: consecutive
+  // dispatches are separated by a global UAV barrier (DispatchOperator), so
+  // the region may be legally reused, and DirectML graphs' transient
+  // requirements here reach ~100MB -- bump-allocating per dispatch exhausts
+  // the arena within one batch. With `head_overlap=1` the caller supplies a
+  // ring of independent scratch resources and each dispatch takes the next
+  // one round-robin, so the three barrier-free tail dispatches share no
+  // scratch.
   // Base of the region for the Smolgen-generated attention bias. The bias
   // must survive from the Smolgen graph dispatch to the attention dispatch,
   // so it cannot come from TakeTransient: that hands every caller the same
@@ -625,14 +651,17 @@ class DmlExecScope {
   DmlPtr SmolgenBase() const { return DmlPtr(smolgen_arena_->resource(), 0); }
 
   DmlPtr TakeTransient(uint64_t bytes) {
-    if (bytes > transient_arena_->size()) {
+    DmlArena* arena = transient_arena_;
+    if (transient_ring_ && !transient_ring_->empty()) {
+      arena = (*transient_ring_)[ring_cursor_++ % transient_ring_->size()];
+    }
+    if (bytes > arena->size()) {
       throw Exception(
           "directml backend: transient arena smaller (" +
-          std::to_string(transient_arena_->size()) +
-          " bytes) than a dispatch requires (" + std::to_string(bytes) +
-          " bytes)");
+          std::to_string(arena->size()) + " bytes) than a dispatch requires (" +
+          std::to_string(bytes) + " bytes)");
     }
-    return DmlPtr(transient_arena_->resource(), 0);
+    return DmlPtr(arena->resource(), 0);
   }
 
  private:
@@ -640,6 +669,8 @@ class DmlExecScope {
   ID3D12GraphicsCommandList* list_;
   DmlArena* transient_arena_;
   DmlArena* smolgen_arena_;
+  const std::vector<DmlArena*>* transient_ring_ = nullptr;
+  size_t ring_cursor_ = 0;
 };
 
 inline void ProfileStage(std::string_view stage, DmlExecScope& scope) {

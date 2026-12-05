@@ -347,7 +347,8 @@ class GraphFactory {
     // fails DML object creation with bogus errors once dispatches have
     // been recorded (see docs/directml-handoff.md section 3), so every
     // table must exist before the first RecordDispatch.
-    ctx_.RegisterCompiledOp(out.op.Get(), out.bindings, out.persistent_bytes);
+    ctx_.RegisterCompiledOp(out.op.Get(), out.bindings, out.persistent_bytes,
+                            out.transient_bytes);
     return out;
   }
 
@@ -612,7 +613,7 @@ void DispatchOp(DmlExecScope& scope, DmlCompiledOp& op, DmlPtr input,
   if (op.transient_bytes) transient = scope.TakeTransient(op.transient_bytes);
   scope.ctx().DispatchOperator(scope.list(), op.op.Get(), ptrs, op.bindings,
                                outputs, op.output_bytes, transient,
-                               op.transient_bytes);
+                               op.transient_bytes, !scope.suppress_barrier);
   if (scope.rebind_sink) {
     // Capture recording: remember exactly what this io bound, so replaying
     // the list can re-apply it (DmlRebindEntry).
@@ -945,12 +946,20 @@ IDMLBindingTable* DmlDeviceContext::GetOrCreateBindingTable(
 
 void DmlDeviceContext::RegisterCompiledOp(
     IDMLCompiledOperator* op, const std::vector<DmlBindingRef>& bindings,
-    uint64_t persistent_bytes) {
+    uint64_t persistent_bytes, uint64_t transient_bytes) {
   for (const auto& registered : registered_ops_) {
     if (registered.op == op) return;
   }
   GetOrCreateBindingTable(op);
-  registered_ops_.push_back({op, bindings, persistent_bytes});
+  registered_ops_.push_back({op, bindings, persistent_bytes, transient_bytes});
+}
+
+uint64_t DmlDeviceContext::MaxTransientBytes() const {
+  uint64_t max_bytes = 0;
+  for (const auto& registered : registered_ops_) {
+    max_bytes = std::max(max_bytes, registered.transient_bytes);
+  }
+  return max_bytes;
 }
 
 void DmlDeviceContext::InitializeCompiledOperators(
@@ -1233,7 +1242,7 @@ void DmlDeviceContext::DispatchOperator(
     const std::vector<DmlPtr>& inputs, const std::vector<DmlBindingRef>& meta,
     const std::vector<DmlPtr>& outputs,
     const std::vector<uint64_t>& output_bytes, DmlPtr transient,
-    uint64_t transient_bytes) {
+    uint64_t transient_bytes, bool emit_barrier) {
   IDMLBindingTable* table = GetOrCreateBindingTable(op);  // created at build
   DmlPtr persistent;
   uint64_t persistent_bytes = 0;
@@ -1246,6 +1255,7 @@ void DmlDeviceContext::DispatchOperator(
                 transient_bytes, persistent, persistent_bytes);
 
   recorder_->RecordDispatch(list, op, table);
+  if (!emit_barrier) return;  // head_overlap tail group
 
   // A global UAV barrier between dispatches: layers are strictly sequential
   // so this is correct, if conservative.
