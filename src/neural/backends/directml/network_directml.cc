@@ -163,6 +163,12 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   fused_mha_ = fused_mha_int >= 0
                    ? (fused_mha_int != 0)
                    : options.GetOrDefault<bool>("fused_mha", false);
+  const int smolgen_transposed_int =
+      options.GetOrDefault<int>("smolgen_transposed", -1);
+  smolgen_transposed_ =
+      smolgen_transposed_int >= 0
+          ? (smolgen_transposed_int != 0)
+          : options.GetOrDefault<bool>("smolgen_transposed", false);
   const int fuse_act_int = options.GetOrDefault<int>("fuse_act", -1);
   fuse_act_ = fuse_act_int >= 0 ? (fuse_act_int != 0)
                                 : options.GetOrDefault<bool>("fuse_act", true);

@@ -437,6 +437,10 @@ class DmlDeviceContext {
   // When true, MHA uses DML_OPERATOR_MULTIHEAD_ATTENTION1 and skips the
   // head-split/merge shader passes (opt-in; requires DML_FEATURE_LEVEL_6_3).
   bool fused_mha() const { return fused_mha_; }
+  // When true, the shared Smolgen bias table is uploaded already transposed
+  // to [gen, 4096] so the final small-M Gemm runs with TRANSFORM_NONE
+  // instead of reading the [4096, gen] table through TRANSFORM_TRANSPOSE.
+  bool smolgen_transposed() const { return smolgen_transposed_; }
   // When true, supported activations are fused into the producing
   // Gemm/Conv/Add node instead of being separate elementwise dispatches.
   bool fuse_act() const { return fuse_act_; }
@@ -571,6 +575,7 @@ class DmlDeviceContext {
   bool meta_commands_ = true;
   bool pack_weights_ = false;
   bool fused_mha_ = false;
+  bool smolgen_transposed_ = false;
   bool fuse_act_ = true;
   bool conv_nhwc_ = false;
   bool head_overlap_ = true;

@@ -2524,7 +2524,24 @@ AttentionBody<DataType>::AttentionBody(
   DmlPtr smolgen_global;
   int smolgen_global_size = 0;
   if (weights.has_smolgen) {
-    smolgen_global = uploader.Add(weights.smolgen_w);
+    constexpr size_t kSmolBiasRows = 64 * 64;
+    const size_t table_elems = weights.smolgen_w.size();
+    if (ctx.smolgen_transposed() && table_elems % kSmolBiasRows == 0) {
+      // The generated-bias Gemm consumes the table as [gen, 4096]. Upload it
+      // already transposed so the Gemm can run with TRANSFORM_NONE and read
+      // each 4096-wide row contiguously instead of transposing on the fly.
+      const size_t gen = table_elems / kSmolBiasRows;
+      std::vector<float> transposed(table_elems);
+      for (size_t j = 0; j < kSmolBiasRows; ++j) {
+        for (size_t k = 0; k < gen; ++k) {
+          transposed[k * kSmolBiasRows + j] =
+              weights.smolgen_w[j * gen + k];
+        }
+      }
+      smolgen_global = uploader.Add(transposed);
+    } else {
+      smolgen_global = uploader.Add(weights.smolgen_w);
+    }
     smolgen_global_size = 64 * 64;
   }
   for (const auto& enc : weights.encoder) {
@@ -3517,11 +3534,20 @@ void EncoderBlock<DataType>::BuildSmolgen(int N, DmlExecScope& scope) {
 
   dml::Expression d2_heads =
       GraphFactory<DataType>::ReinterpretView(out2, {1, 1, N32 * H, gen});
-  auto table =
-      g.Weight(smolgen_global_, {1, 1, (uint32_t)smolgen_global_size_, gen});
-  dml::Expression bias_e =
-      dml::Gemm(d2_heads, table, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
-                DML_MATRIX_TRANSFORM_TRANSPOSE);
+  dml::Expression bias_e = [&] {
+    if (scope.ctx().smolgen_transposed()) {
+      // The uploader stored the table as [gen, 4096]; read it row-major.
+      auto table = g.Weight(
+          smolgen_global_, {1, 1, gen, (uint32_t)smolgen_global_size_});
+      return dml::Gemm(d2_heads, table, dml::NullOpt,
+                       DML_MATRIX_TRANSFORM_NONE, DML_MATRIX_TRANSFORM_NONE);
+    }
+    // Legacy layout: [4096, gen], consumed through a transposed B operand.
+    auto table =
+        g.Weight(smolgen_global_, {1, 1, (uint32_t)smolgen_global_size_, gen});
+    return dml::Gemm(d2_heads, table, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                     DML_MATRIX_TRANSFORM_TRANSPOSE);
+  }();
   mha_smolgen_compiled_.emplace(
       N, g.Compile({bias_e}, {(uint64_t)N * H * smolgen_global_size_ *
                               sizeof(DataType)}));
