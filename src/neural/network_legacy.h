@@ -30,7 +30,9 @@ struct BaseWeights {
 
   using Vec = std::vector<float>;
   struct ConvBlock {
-    explicit ConvBlock(const pblczero::Weights::ConvBlock& block);
+    explicit ConvBlock(const pblczero::Weights::ConvBlock& block,
+                       const pblczero::Weights::Int8Site* site = nullptr,
+                       const char* name = "conv");
 
     Vec weights;
     Vec biases;
@@ -38,6 +40,14 @@ struct BaseWeights {
     Vec bn_betas;
     Vec bn_means;
     Vec bn_stddivs;
+
+    // Optional W8A8 static INT8 payloads, populated when the weight scales
+    // and the activation calibration site are present and valid.
+    bool has_int8 = false;
+    std::vector<int8_t> weights_i8;
+    Vec w_scales;
+    float act_scale = 0.0f;
+    uint8_t act_zp = 0;
   };
 
   struct SEunit {
@@ -49,7 +59,10 @@ struct BaseWeights {
   };
 
   struct Residual {
-    explicit Residual(const pblczero::Weights::Residual& residual);
+    explicit Residual(const pblczero::Weights::Residual& residual,
+                      const pblczero::Weights::Int8Site* conv1_site = nullptr,
+                      const pblczero::Weights::Int8Site* conv2_site = nullptr,
+                      int block_idx = -1);
     ConvBlock conv1;
     ConvBlock conv2;
     SEunit se;
