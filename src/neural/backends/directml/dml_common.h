@@ -25,6 +25,7 @@
 // cudaMalloc arenas), and execution runs on one command queue guarded by a
 // mutex, like the SYCL backend's in-order queue.
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
@@ -400,14 +401,17 @@ class DmlDeviceContext {
   ID3D12Device* device() const { return device_.Get(); }
 
   // Cached binding table for a compiled operator. This driver degrades
-  // under repeated CreateBindingTable calls (mis-floating
-  // DXGI_ERROR_DEVICE_REMOVED / E_INVALIDARG after ~6-8 creations; see
-  // docs/directml-handoff.md section 3), so each compiled operator gets
-  // exactly one table, created on first dispatch and rebound afterwards.
-  // Safe because batches are fence-serialized: a table's descriptors are
-  // rewritten (CPU-side, immediate) only after the previous batch's GPU
-  // work has completed.
+  // under CreateBindingTable calls made after dispatches have been recorded
+  // (mis-floating DXGI_ERROR_DEVICE_REMOVED / E_INVALIDARG; see
+  // docs/directml-handoff.md section 3), so each compiled operator gets two
+  // tables, both created at build time, and rebind happens per dispatch.
+  // Two tables let one eval's descriptors stay immutable while the next eval
+  // rebinds the other slot (pipeline=true). `active_table_slot_` selects the
+  // pair member; it is set under eval_lock_ before any rebind/record, so only
+  // one thread at a time writes tables.
   IDMLBindingTable* GetOrCreateBindingTable(IDMLCompiledOperator* op);
+  void set_active_table_slot(int slot) { active_table_slot_ = slot; }
+  int active_table_slot() const { return active_table_slot_; }
 
   // Re-apply a captured dispatch's bindings to its op's table. Required
   // before executing any captured list under DML_EXECUTION_FLAG_DESCRIPTORS_
@@ -444,6 +448,11 @@ class DmlDeviceContext {
   // buffers and only reads the shared body output, so no inter-dispatch
   // hazard exists. head_overlap=false restores the fully serial recording.
   bool head_overlap() const { return head_overlap_; }
+  // `pipeline` (default on) lets a second eval record and submit while the
+  // previous one is still on the GPU, using the other binding-table slot and
+  // waiting on its own fence outside eval_lock_. pipeline=false restores the
+  // fully serial submit+wait path.
+  bool pipeline() const { return pipeline_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -490,6 +499,10 @@ class DmlDeviceContext {
   // bounded (30s) and a device-removal is checked and reported right after;
   // the default release path stays an unbounded wait, untouched.
   void WaitForFence(ID3D12Fence* fence, uint64_t value);
+  // Same wait on a caller-owned event. Used by pipeline=true: each
+  // InputsOutputs has its own event, because SetEventOnCompletion on the
+  // shared context event would retarget a concurrent waiter to another fence.
+  void WaitForFence(ID3D12Fence* fence, uint64_t value, HANDLE event_handle);
 
   // One-time initialization of every compiled operator. DirectML requires
   // this before the first real dispatch. Operators are split into plain and
@@ -556,6 +569,7 @@ class DmlDeviceContext {
   bool fuse_act_ = true;
   bool conv_nhwc_ = false;
   bool head_overlap_ = true;
+  bool pipeline_ = true;
   int res_chain_ = 1;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
@@ -571,8 +585,9 @@ class DmlDeviceContext {
   ComPtr<ID3D12GraphicsCommandList> upload_list_;
   DmlDescriptorPool descriptors_;
   std::unordered_map<IDMLCompiledOperator*,
-                     Microsoft::WRL::ComPtr<IDMLBindingTable>>
+                     std::array<Microsoft::WRL::ComPtr<IDMLBindingTable>, 2>>
       tables_;
+  int active_table_slot_ = 0;
   std::vector<IDMLCompiledOperator*> all_ops_;
   bool operators_initialized_ = false;
   // One initializer dispatch. Plain operators (no persistent resource) and

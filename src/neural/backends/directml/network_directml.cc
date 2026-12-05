@@ -52,6 +52,7 @@
 #include <mutex>
 #include <sstream>
 #include <chrono>
+#include <condition_variable>
 #include <cwctype>
 #include <utility>
 
@@ -173,6 +174,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   head_overlap_ = head_overlap_int >= 0
                       ? (head_overlap_int != 0)
                       : options.GetOrDefault<bool>("head_overlap", true);
+  const int pipeline_int = options.GetOrDefault<int>("pipeline", -1);
+  pipeline_ = pipeline_int >= 0
+                  ? (pipeline_int != 0)
+                  : options.GetOrDefault<bool>("pipeline", true);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -378,7 +383,9 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   // (one per compiled operator, one per ladder batch size). A big net --
   // 10 encoders, 6 graphs each, 8 ladder sizes, ~10 descriptors per table
   // -- needs tens of thousands; 64K slots (~4-8MB heap) covers it.
-  descriptors_.Create(device_.Get(), 65536);
+  // Two binding tables per compiled operator (pipeline=true keeps one
+  // immutable while the other is rebound), so double the previous 64K.
+  descriptors_.Create(device_.Get(), 131072);
 
   // One-shot command list for weight upload at load.
   ReportD3DErrors(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -500,9 +507,15 @@ class DirectMlNetwork : public Network {
   // #835 stage 5: pure extraction, identical order and behaviour.
   int resolveLadderBatch(InputsOutputs* io, int batch);
   ID3D12GraphicsCommandList* recordOrReplay(InputsOutputs* io, int batch);
-  void submitAndWait(InputsOutputs* io, ID3D12GraphicsCommandList* list,
-                     int batch);
+  // Split submit/wait so pipeline=true can release eval_lock_ between them and
+  // let the next eval record/rebind while this one runs on the GPU.
+  void submitEval(InputsOutputs* io, ID3D12GraphicsCommandList* list, int batch);
+  void waitEval(InputsOutputs* io, int batch);
   void finishEval(InputsOutputs* io, int batch);
+  // Only two evals may be in flight (one per binding-table slot). An io owns a
+  // fixed slot; a second io sharing it waits here, not on eval_lock_.
+  void AcquireTableSlot(int slot);
+  void ReleaseTableSlot(int slot);
   // The GPU-side recording for one eval (everything from the transient-cursor
   // reset through Close), split out so it can run once at capture time and be
   // replayed thereafter instead of re-recorded every eval. `list` must be
@@ -566,6 +579,14 @@ class DirectMlNetwork : public Network {
   uint64_t tensor_slot_bytes_ = 0;
 
   std::mutex eval_lock_;
+  // Microseconds spent in the capture replay's VOLATILE rebind loop on the
+  // last eval, reported by LC0_DML_CPU_PROFILE. Guarded by eval_lock_.
+  uint64_t last_rebind_us_ = 0;
+  // pipeline=true: two evals may be in flight, one per binding-table slot.
+  // The slot stays busy until that eval's fence wait completes.
+  std::mutex slot_mutex_;
+  std::condition_variable slot_cv_;
+  bool slot_busy_[2] = {false, false};
   // #835 stage 7: per-network LC0_DUMP_BODY sink (no process-global registry
   // -- two networks cannot mix dumps) and the correlation trace.
   std::vector<BodyDump> body_dumps_;
@@ -882,14 +903,11 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
 
   tensor_arena_.Create(ctx_.device(), tensor_arena_bytes, "tensors");
   scratch_arena_.Create(ctx_.device(), scratch_bytes_ * 2, "scratch");
-  // 256MB transient: the MHA attention graph's [B=N*H,64,64] scores +
-  // softmax temporaries reach ~2*B*4096*4 bytes (134MB at max batch with 16
-  // heads); 64MB would throw arena-exhausted on large batches. The ring mode
-  // creates its slots later (see the ladder precompile), sized from the
-  // operators actually compiled.
-  if (!ctx_.head_overlap()) {
-    transient_arena_.Create(ctx_.device(), 256 * 1024 * 1024, "transient");
-  }
+  // The transient arena is created after the batch ladder below, sized from
+  // the operators actually compiled (head_overlap uses a three-slot ring
+  // instead). It used to be a fixed 256MB, sized for the MHA attention
+  // graph's [B=N*H,64,64] scores + softmax temporaries (~134MB at max batch
+  // with 16 heads).
 
   DmlWeightUploader uploader(&weight_arena_);
 
@@ -1046,26 +1064,31 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
     for (auto& layer : network_) layer->EnsureCompiled(b, pre);
   }
 
-  // head_overlap=1: independent scratch resources for the three dispatches
-  // recorded back to back without barriers (policy map, value, moves left).
-  // Sizing must wait for the ladder above because it is the max
+  // Transient sizing must wait for the ladder above: it is the max
   // TemporaryResourceSize over every compiled rung.
+  const uint64_t max_transient =
+      AlignUp(std::max<uint64_t>(ctx_.MaxTransientBytes(), 256));
   if (ctx_.head_overlap()) {
+    // Independent scratch resources for the three dispatches recorded back to
+    // back without barriers (policy map, value, moves left).
     static constexpr const char* kSlotNames[3] = {
         "transient-slot-0", "transient-slot-1", "transient-slot-2"};
-    const uint64_t slot_bytes =
-        AlignUp(std::max<uint64_t>(ctx_.MaxTransientBytes(), 256));
     for (int i = 0; i < 3; ++i) {
       auto arena = std::make_unique<DmlArena>();
-      arena->Create(ctx_.device(), slot_bytes, kSlotNames[i]);
-      ctx_.note_committed(slot_bytes);
+      arena->Create(ctx_.device(), max_transient, kSlotNames[i]);
+      ctx_.note_committed(max_transient);
       transient_ring_own_.push_back(std::move(arena));
     }
     for (auto& arena : transient_ring_own_) {
       transient_ring_.push_back(arena.get());
     }
     if (std::getenv("LC0_DML_MEM")) {
-      CERR << "directml: transient ring slots=3 slot_bytes=" << slot_bytes;
+      CERR << "directml: transient ring slots=3 slot_bytes=" << max_transient;
+    }
+  } else {
+    transient_arena_.Create(ctx_.device(), max_transient, "transient");
+    if (std::getenv("LC0_DML_MEM")) {
+      CERR << "directml: transient arena bytes=" << max_transient;
     }
   }
 
@@ -1091,6 +1114,8 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   // the ladder at load time so the search loop sees zero recording latency.
   auto io = GetInputsOutputs();
   if (capture_enabled_) {
+    // Every captured list's commands reference this io's binding-table slot.
+    ctx_.set_active_table_slot(io->table_slot_);
     for (int b : BatchLadder()) {
       if (b < min_batch_size_ || b > max_batch_size_) continue;
       try {
@@ -1248,45 +1273,101 @@ template <typename DataType>
 void DirectMlNetwork<DataType>::forwardEval(InputsOutputs* io, int batch) {
   DmlTrace(io, batch, "enter");
   batch = resolveLadderBatch(io, batch);
-  std::chrono::steady_clock::time_point t0, t1, t2, t3;
+  // The profile query heap and the LC0_DUMP_BODY sink are shared by every
+  // eval, so two in-flight evals would interleave their marks/dumps. Keep
+  // those debug tools on the serial path.
+  const bool pipelined = ctx_.pipeline() && !ctx_.profile_heap() &&
+                         std::getenv("LC0_DUMP_BODY") == nullptr;
+  const int slot = io->table_slot_;
+  struct SlotGuard {
+    SlotGuard(DirectMlNetwork* net_in, int slot_in, bool held_in)
+        : net(net_in), slot(slot_in), held(held_in) {}
+    ~SlotGuard() {
+      if (held) net->ReleaseTableSlot(slot);
+    }
+    DirectMlNetwork* net;
+    int slot;
+    bool held;
+  } slot_guard(this, slot, pipelined);
+
+  std::chrono::steady_clock::time_point t0, t1, t2, t3, t4;
   if (cpu_profile_enabled_) t0 = std::chrono::steady_clock::now();
+  if (pipelined) AcquireTableSlot(slot);
+
   {
     std::lock_guard<std::mutex> guard(eval_lock_);
     DmlTrace(io, batch, "locked");
+    ctx_.set_active_table_slot(slot);
     ID3D12GraphicsCommandList* list = recordOrReplay(io, batch);
     if (cpu_profile_enabled_) t1 = std::chrono::steady_clock::now();
-    submitAndWait(io, list, batch);
+    submitEval(io, list, batch);
     if (cpu_profile_enabled_) t2 = std::chrono::steady_clock::now();
-    // The dump vector is shared by every eval; drain it under the lock so a
-    // concurrent recording cannot append into (or lose) this eval's dumps.
-    if (const char* prefix = getenv("LC0_DUMP_BODY")) {
-      for (auto& d : body_dumps_) {
-        const float* p = nullptr;
-        d.readback->Map(0, nullptr,
-                        const_cast<void**>(reinterpret_cast<const void**>(&p)));
-        std::ofstream f(std::string(prefix) + ".dml." + d.stage + ".bin",
-                        std::ios::binary);
-        f.write(reinterpret_cast<const char*>(p), d.bytes);
-        d.readback->Unmap(0, nullptr);
-      }
-      body_dumps_.clear();
-    }
+    // Non-pipelined keeps the historical fence wait under the lock: the next
+    // eval may not rebind the shared tables until this GPU work is done.
+    if (!pipelined) waitEval(io, batch);
+    if (cpu_profile_enabled_) t3 = std::chrono::steady_clock::now();
   }
+  if (pipelined) {
+    // Wait outside the lock: the next eval can already be recording/rebinding
+    // the other table slot. This waits on the io's own event, never the
+    // context's shared upload/init event.
+    waitEval(io, batch);
+    if (cpu_profile_enabled_) t3 = std::chrono::steady_clock::now();
+  }
+
+  // The dump vector is shared by every eval; drain it under the lock so a
+  // concurrent recording cannot append into (or lose) this eval's dumps.
+  if (const char* prefix = getenv("LC0_DUMP_BODY")) {
+    std::lock_guard<std::mutex> guard(eval_lock_);
+    for (auto& d : body_dumps_) {
+      const float* p = nullptr;
+      d.readback->Map(0, nullptr,
+                      const_cast<void**>(reinterpret_cast<const void**>(&p)));
+      std::ofstream f(std::string(prefix) + ".dml." + d.stage + ".bin",
+                      std::ios::binary);
+      f.write(reinterpret_cast<const char*>(p), d.bytes);
+      d.readback->Unmap(0, nullptr);
+    }
+    body_dumps_.clear();
+  }
+
+  if (pipelined) {
+    slot_guard.held = false;
+    ReleaseTableSlot(slot);
+  }
+
   // CPU WDL softmax / profile drain run without eval_lock_, so the next
   // search thread can start recording while this one finishes.
   finishEval(io, batch);
   if (cpu_profile_enabled_) {
-    t3 = std::chrono::steady_clock::now();
+    t4 = std::chrono::steady_clock::now();
     const auto us = [](auto start, auto end) {
       return std::chrono::duration_cast<std::chrono::microseconds>(end - start)
           .count();
     };
     CERR << "LC0_DML_CPU_PROFILE batch=" << batch
          << " record_or_replay_us=" << us(t0, t1)
-         << " submit_and_wait_us=" << us(t1, t2)
-         << " finish_eval_us=" << us(t2, t3) << " total_us=" << us(t0, t3);
+         << " rebind_us=" << last_rebind_us_
+         << " submit_us=" << us(t1, t2) << " wait_us=" << us(t2, t3)
+         << " finish_eval_us=" << us(t3, t4) << " total_us=" << us(t0, t4);
   }
   DmlTrace(io, batch, "done");
+}
+
+template <typename DataType>
+void DirectMlNetwork<DataType>::AcquireTableSlot(int slot) {
+  std::unique_lock<std::mutex> lock(slot_mutex_);
+  slot_cv_.wait(lock, [&] { return !slot_busy_[slot]; });
+  slot_busy_[slot] = true;
+}
+
+template <typename DataType>
+void DirectMlNetwork<DataType>::ReleaseTableSlot(int slot) {
+  {
+    std::lock_guard<std::mutex> lock(slot_mutex_);
+    slot_busy_[slot] = false;
+  }
+  slot_cv_.notify_all();
 }
 
 // Phase 2: produce a closed-but-unsubmitted command list for this (io, rung)
@@ -1296,6 +1377,9 @@ void DirectMlNetwork<DataType>::forwardEval(InputsOutputs* io, int batch) {
 template <typename DataType>
 ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
     InputsOutputs* io, int batch) {
+  // This io's lists are only ever recorded/replayed against its own table
+  // pair member; eval_lock_ (or single-threaded load) makes setting it safe.
+  ctx_.set_active_table_slot(io->table_slot_);
   // Capture/replay: on the capture path the list for this (io, batch) is
   // recorded once (lazily, first eval at this size) and every later eval is
   // ExecuteCommandLists of the same recording plus the VOLATILE rebind loop
@@ -1321,7 +1405,16 @@ ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
       // #852 finding 7, comment honesty: replay skips re-RECORDING and the
       // bounds work (~1ms/eval), but the rebind loop below is host-side work
       // it still pays -- microseconds, not milliseconds, but not zero.
+      const auto rebind_start =
+          cpu_profile_enabled_ ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point();
       for (const auto& rb : cap.rebinds) ctx_.RebindCaptured(rb);
+      if (cpu_profile_enabled_) {
+        last_rebind_us_ =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - rebind_start)
+                .count();
+      }
       list = cap.list.Get();
       DmlTrace(io, batch, "replay");
     } catch (const Exception& e) {
@@ -1338,6 +1431,7 @@ ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
         "Reset command list");
     list = io->command_list_.Get();
     DmlTrace(io, batch, "record");
+    last_rebind_us_ = 0;
     io->record_profile_marks_.clear();
     recordEvalInto(io, batch, list, nullptr, &io->record_profile_marks_);
     io->active_profile_marks_ = &io->record_profile_marks_;
@@ -1348,7 +1442,7 @@ ID3D12GraphicsCommandList* DirectMlNetwork<DataType>::recordOrReplay(
 // Phase 3: submit and fence. The eval is not CPU-side finished until the
 // readback mappings (io->*_mapped_) hold the results.
 template <typename DataType>
-void DirectMlNetwork<DataType>::submitAndWait(
+void DirectMlNetwork<DataType>::submitEval(
     InputsOutputs* io, ID3D12GraphicsCommandList* list, int batch) {
   ID3D12CommandList* lists[] = {list};
   ctx_.queue()->ExecuteCommandLists(1, lists);
@@ -1358,7 +1452,13 @@ void DirectMlNetwork<DataType>::submitAndWait(
   }
   ReportD3DErrors(ctx_.queue()->Signal(io->fence_.Get(), io->fence_value_),
                   "Signal");
-  ctx_.WaitForFence(io->fence_.Get(), io->fence_value_);
+}
+
+template <typename DataType>
+void DirectMlNetwork<DataType>::waitEval(InputsOutputs* io, int batch) {
+  // The io's own event: the context's event is shared with upload/init waits
+  // and cannot serve two concurrent eval waits.
+  ctx_.WaitForFence(io->fence_.Get(), io->fence_value_, io->fence_event_);
   if (trace_enabled_) {
     DmlTrace(io, batch, "fence-complete " + std::to_string(io->fence_value_));
   }
@@ -1491,6 +1591,16 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   DmlPtr spare2 = tensor_mem[2];
 
   ProfileStage("start", scope);
+  if (ctx_.pipeline()) {
+    // pipeline=true can submit this list while the previous eval's list is
+    // still in flight. Order all of that eval's UAV work before anything
+    // here, so the shared scratch ring and activation arenas are never
+    // rewritten under a running dispatch.
+    D3D12_RESOURCE_BARRIER start_barrier = {};
+    start_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    start_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    list->ResourceBarrier(1, &start_barrier);
+  }
   markBegin("upload");
   // Upload the expanded host planes into tensor slot 0 (the body's NCHW
   // input) before any layer reads it. tensor_arena_ lives in UAV state;

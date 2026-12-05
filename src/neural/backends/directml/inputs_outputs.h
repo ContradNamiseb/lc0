@@ -112,7 +112,10 @@ struct InputsOutputs {
   // that safe.
   InputsOutputs(ID3D12Device* device, int max_batch_size, bool wdl,
                 bool moves_left, int io_id, bool profile_enabled = false)
-      : has_wdl_(wdl), has_mlh_(moves_left), io_id_(io_id) {
+      : table_slot_(io_id % 2),
+        has_wdl_(wdl),
+        has_mlh_(moves_left),
+        io_id_(io_id) {
     // Function-try-block: a throw mid-construction runs the destructor of
     // NOTHING (no destructor on a partially-constructed object), but this
     // catch does run before members unwind -- so mappings made before the
@@ -135,6 +138,14 @@ struct InputsOutputs {
     ReportD3DErrors(
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)),
         "io CreateFence");
+    // Per-io wait event. The context's single upload/init event cannot be
+    // shared by two concurrent waits: SetEventOnCompletion would retarget it
+    // to the other fence and one waiter would return before its own work
+    // finished. pipeline=true relies on two evals waiting concurrently.
+    fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fence_event_) {
+      throw Exception("directml backend: io CreateEvent failed");
+    }
     const std::wstring pfx = L"dml-io" + std::to_wstring(io_id_) + L"-";
     detail::SetDebugName(command_allocator_.Get(), pfx + L"allocator");
     detail::SetDebugName(command_list_.Get(), pfx + L"command-list");
@@ -228,6 +239,10 @@ struct InputsOutputs {
       if (value_mapped_) value_readback_->Unmap(0, nullptr);
       if (moves_left_mapped_) moves_left_readback_->Unmap(0, nullptr);
       if (profile_mapped_) profile_readback_->Unmap(0, nullptr);
+      // The destructor never runs on a partially-constructed object; this
+      // catch is the only place that can close the wait event.
+      if (fence_event_) CloseHandle(fence_event_);
+      fence_event_ = nullptr;
       input_mapped_ = nullptr;
       policy_mapped_ = nullptr;
       value_mapped_ = nullptr;
@@ -246,6 +261,7 @@ struct InputsOutputs {
     if (value_mapped_) value_readback_->Unmap(0, nullptr);
     if (moves_left_mapped_) moves_left_readback_->Unmap(0, nullptr);
     if (profile_mapped_) profile_readback_->Unmap(0, nullptr);
+    if (fence_event_) CloseHandle(fence_event_);
   }
 
   // Per-position command recording: one allocator/list pair per
@@ -256,7 +272,12 @@ struct InputsOutputs {
   ComPtr<ID3D12CommandAllocator> command_allocator_;
   ComPtr<ID3D12GraphicsCommandList> command_list_;
   ComPtr<ID3D12Fence> fence_;
+  HANDLE fence_event_ = nullptr;
   uint64_t fence_value_ = 0;
+  // Binding-table slot for this io (see DmlDeviceContext::tables_). Fixed for
+  // the io's lifetime so every captured list it records/replays uses the same
+  // table pair member.
+  const int table_slot_;
 
   // CUDA-graph-style capture/replay (directml backend): one pre-recorded
   // command list per batch size this io has evaluated. Everything a list

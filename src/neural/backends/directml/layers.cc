@@ -918,7 +918,7 @@ DmlHalf::operator float() const { return F16BitsToF32(bits); }
 IDMLBindingTable* DmlDeviceContext::GetOrCreateBindingTable(
     IDMLCompiledOperator* op) {
   auto it = tables_.find(op);
-  if (it != tables_.end()) return it->second.Get();
+  if (it != tables_.end()) return it->second[active_table_slot_].Get();
 
   // The table must cover the dispatchable's RequiredDescriptorCount, which
   // includes DML-internal intermediates (e.g. the KDA projection graph
@@ -928,20 +928,21 @@ IDMLBindingTable* DmlDeviceContext::GetOrCreateBindingTable(
   const uint32_t slots =
       std::max<uint32_t>(op->GetBindingProperties().RequiredDescriptorCount,
                          1u);
-  D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptors_.TakeCpu(slots);
-  DML_BINDING_TABLE_DESC table_desc = {};
-  table_desc.Dispatchable = op;
-  table_desc.CPUDescriptorHandle = cpu;
-  table_desc.GPUDescriptorHandle = descriptors_.CpuToGpu(cpu);
-  table_desc.SizeInDescriptors = slots;
-  ComPtr<IDMLBindingTable> table;
-  ReportDmlErrors(
-      dml_device_->CreateBindingTable(&table_desc, IID_PPV_ARGS(&table)),
-      "CreateBindingTable");
-  IDMLBindingTable* raw = table.Get();
+  std::array<ComPtr<IDMLBindingTable>, 2> pair;
+  for (auto& table : pair) {
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptors_.TakeCpu(slots);
+    DML_BINDING_TABLE_DESC table_desc = {};
+    table_desc.Dispatchable = op;
+    table_desc.CPUDescriptorHandle = cpu;
+    table_desc.GPUDescriptorHandle = descriptors_.CpuToGpu(cpu);
+    table_desc.SizeInDescriptors = slots;
+    ReportDmlErrors(
+        dml_device_->CreateBindingTable(&table_desc, IID_PPV_ARGS(&table)),
+        "CreateBindingTable");
+  }
   all_ops_.push_back(op);
-  tables_.emplace(op, std::move(table));
-  return raw;
+  auto inserted = tables_.emplace(op, std::move(pair));
+  return inserted.first->second[active_table_slot_].Get();
 }
 
 void DmlDeviceContext::RegisterCompiledOp(
@@ -1353,18 +1354,23 @@ void DmlDeviceContext::DumpDiagnostics(HRESULT hr, const char* what) {
 }
 
 void DmlDeviceContext::WaitForFence(ID3D12Fence* fence, uint64_t value) {
+  WaitForFence(fence, value, fence_event_);
+}
+
+void DmlDeviceContext::WaitForFence(ID3D12Fence* fence, uint64_t value,
+                                    HANDLE event_handle) {
   if (fence->GetCompletedValue() >= value) return;
-  ReportD3DErrors(fence->SetEventOnCompletion(value, fence_event_),
+  ReportD3DErrors(fence->SetEventOnCompletion(value, event_handle),
                   "SetEventOnCompletion");
   // #835 stage 8: with the debug layer/DRED armed (LC0_DML_DEBUGLAYER /
   // LC0_DML_DRED) a hang or silent device-removal is REPORTED (bounded
   // 30s wait, reason + snapshot, throw) instead of being waited away
   // forever. Release runs keep the original unbounded wait untouched.
   if (!diagnostics_enabled_) {
-    WaitForSingleObject(fence_event_, INFINITE);
+    WaitForSingleObject(event_handle, INFINITE);
     return;
   }
-  const DWORD result = WaitForSingleObject(fence_event_, fence_timeout_ms_);
+  const DWORD result = WaitForSingleObject(event_handle, fence_timeout_ms_);
   if (result == WAIT_TIMEOUT) {
     DumpDiagnostics(DXGI_ERROR_DEVICE_HUNG, "fence wait timeout");
     throw Exception("directml backend: fence wait exceeded " +
