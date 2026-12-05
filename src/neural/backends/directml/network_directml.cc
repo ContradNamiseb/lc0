@@ -887,8 +887,14 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   // tight upper bound on the float data (the hand-written per-field
   // estimate missed real-net arrays: smolgen, the unselected value/policy
   // heads, preprocess layers -- and exhausted the arena on real nets).
+  // INT8 nets decode one byte per weight to a float at upload, so their
+  // decoded footprint is about 4x the serialized INT8 bytes; the old 2x
+  // bound exhausted the arena on the W8A8 T79 net (1327104 bytes over).
+  const uint64_t weight_multiplier =
+      file.weights().has_int8_calibration() ? 6 : 2;
   const uint64_t weight_arena_bytes =
-      (uint64_t)file.weights().OutputAsString().size() * 2 + (16 << 20);
+      (uint64_t)file.weights().OutputAsString().size() * weight_multiplier +
+      (16 << 20);
   weight_arena_.Create(ctx_.device(), weight_arena_bytes, "weights",
                        D3D12_RESOURCE_STATE_COPY_DEST);
 
