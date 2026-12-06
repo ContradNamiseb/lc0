@@ -17,18 +17,20 @@
 // one dispatch and (for the common case) one read of the input.
 //
 // One thread group per token row; the row is cached in groupshared memory so
-// passes 2 and 3 do not re-read global memory. Rows wider than
-// LN_MAX_CHANNELS fall back to recomputing t from global memory, which is the
-// same arithmetic -- the branch is uniform across the group.
+// passes 2 and 3 do not re-read global memory. Channels are processed four
+// at a time: every shipped width here is a multiple of four, and the float4
+// streams halve the instruction count and use 16-byte transactions on this
+// bandwidth-bound kernel. Rows wider than LN_MAX_CHANNELS fall back to
+// recomputing t from global memory.
 
-#ifndef INPUT_TYPE
-#define INPUT_TYPE float
+#ifndef INPUT_TYPE4
+#define INPUT_TYPE4 float4
 #endif
 
 #define LN_GROUP_SIZE 64
-// 2048 floats = 8KB of the 64KB shared local memory, so eight groups per
-// subslice still fit. Embedding widths in shipped nets are 128..1024.
-#define LN_MAX_CHANNELS 2048
+// 1024 floats = 4KB of the 64KB shared local memory. Every shipped MHA
+// embedding is 256; the wider fallback stays correct for >1024 channels.
+#define LN_MAX_CHANNELS 1024
 
 #define LN_FLAG_HAS_BIAS 1u
 #define LN_FLAG_HAS_SKIP 2u
@@ -55,31 +57,20 @@ cbuffer LayerNormConstants : register(b0) {
   uint pad1;
 };
 
-// agora thread 19 #696 Stream A1: all 5 inputs moved from raw SRV root
-// descriptors to raw UAV root descriptors, matching RR2/P2's fix for the 5
-// other hand-written kernels -- every buffer in this backend stays in
-// D3D12_RESOURCE_STATE_UNORDERED_ACCESS throughout (no shader-read-only
-// transition exists), so an SRV root descriptor here has the same
-// incompatible-resource-state hazard P2 closed elsewhere. This kernel had
-// zero call sites at the time (dead code since 5c7622c fused its LayerNorms
-// via LayerNormExpr), so the hazard was latent rather than live, but the
-// class is kept as a reusable dispatch-only wrapper, and a dead trap left
-// for the next caller to (re)trip is still a trap. Register numbers shift
-// since ShaderRegister numbering restarts per SRV/UAV group -- output_buf
-// moves from u0 to u5 accordingly.
-RWStructuredBuffer<INPUT_TYPE> input_buf : register(u0);
+// All buffers stay in D3D12_RESOURCE_STATE_UNORDERED_ACCESS throughout this
+// backend, so every input is a raw UAV root descriptor, not an SRV.
+RWStructuredBuffer<INPUT_TYPE4> input_buf : register(u0);
 // bias/skip are always bound to a valid resource; when the corresponding
 // LN_FLAG_ bit is clear they are aliases of input_buf and never read. A null
-// root descriptor removes the device on this driver (see the PE_DENSE
-// preprocess crash in docs/directml-handoff.md), so absence is a flag, not a
-// null.
-RWStructuredBuffer<INPUT_TYPE> bias_buf : register(u1);
-RWStructuredBuffer<INPUT_TYPE> skip_buf : register(u2);
-RWStructuredBuffer<INPUT_TYPE> gamma_buf : register(u3);
-RWStructuredBuffer<INPUT_TYPE> beta_buf : register(u4);
-RWStructuredBuffer<INPUT_TYPE> output_buf : register(u5);
+// root descriptor removes the device on this driver, so absence is a flag,
+// not a null.
+RWStructuredBuffer<INPUT_TYPE4> bias_buf : register(u1);
+RWStructuredBuffer<INPUT_TYPE4> skip_buf : register(u2);
+RWStructuredBuffer<INPUT_TYPE4> gamma_buf : register(u3);
+RWStructuredBuffer<INPUT_TYPE4> beta_buf : register(u4);
+RWStructuredBuffer<INPUT_TYPE4> output_buf : register(u5);
 
-groupshared float ln_row[LN_MAX_CHANNELS];
+groupshared float4 ln_row4[LN_MAX_CHANNELS / 4];
 groupshared float ln_partial[LN_GROUP_SIZE];
 
 float ln_activate(float x, uint act) {
@@ -113,13 +104,22 @@ float ln_activate(float x, uint act) {
   }
 }
 
+float4 ln_activate4(float4 x, uint act) {
+  return float4(ln_activate(x.x, act), ln_activate(x.y, act),
+                ln_activate(x.z, act), ln_activate(x.w, act));
+}
+
 // t as defined above, recomputed from global memory (the > LN_MAX_CHANNELS
 // path).
-float ln_compute(uint base, uint c) {
-  float v = (float)input_buf[base + c];
-  if ((flags & LN_FLAG_HAS_BIAS) != 0u) v += (float)bias_buf[c];
-  v = ln_activate(v, activation) * alpha;
-  if ((flags & LN_FLAG_HAS_SKIP) != 0u) v += (float)skip_buf[base + c];
+float4 ln_compute4(uint base4, uint c4) {
+  float4 v = (float4)input_buf[base4 + c4];
+  if ((flags & LN_FLAG_HAS_BIAS) != 0u) {
+    v += (float4)bias_buf[c4];
+  }
+  v = ln_activate4(v, activation) * alpha;
+  if ((flags & LN_FLAG_HAS_SKIP) != 0u) {
+    v += (float4)skip_buf[base4 + c4];
+  }
   return v;
 }
 
@@ -167,15 +167,16 @@ void LayerNorm(uint3 gtid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   if (row >= rows) return;
 
   const uint lane = tid.x;
-  const uint base = row * channels;
+  const uint c4_count = channels >> 2;
+  const uint base4 = row * c4_count;
   const bool cached = channels <= LN_MAX_CHANNELS;
 
   // 1. mean of t
   float s = 0.0f;
-  for (uint c = lane; c < channels; c += LN_GROUP_SIZE) {
-    float v = ln_compute(base, c);
-    if (cached) ln_row[c] = v;
-    s += v;
+  for (uint c4 = lane; c4 < c4_count; c4 += LN_GROUP_SIZE) {
+    const float4 v = ln_compute4(base4, c4);
+    if (cached) ln_row4[c4] = v;
+    s += v.x + v.y + v.z + v.w;
   }
   if (cached) GroupMemoryBarrierWithGroupSync();
   s = ln_group_sum(s, lane);
@@ -183,9 +184,10 @@ void LayerNorm(uint3 gtid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
   // 2. variance of t
   float sq = 0.0f;
-  for (uint c2 = lane; c2 < channels; c2 += LN_GROUP_SIZE) {
-    float d = (cached ? ln_row[c2] : ln_compute(base, c2)) - mean;
-    sq += d * d;
+  for (uint c4 = lane; c4 < c4_count; c4 += LN_GROUP_SIZE) {
+    const float4 v =
+        (cached ? ln_row4[c4] : ln_compute4(base4, c4)) - mean;
+    sq += dot(v, v);
   }
   sq = ln_group_sum(sq, lane);
   // 1/sqrt rather than rsqrt(): rsqrt is an approximation on some drivers and
@@ -193,9 +195,11 @@ void LayerNorm(uint3 gtid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   const float inv_std = 1.0f / sqrt(sq / (float)channels + eps);
 
   // 3. normalize, scale, shift
-  for (uint c3 = lane; c3 < channels; c3 += LN_GROUP_SIZE) {
-    float t = cached ? ln_row[c3] : ln_compute(base, c3);
-    float y = (t - mean) * inv_std * (float)gamma_buf[c3] + (float)beta_buf[c3];
-    output_buf[base + c3] = (INPUT_TYPE)y;
+  for (uint c4 = lane; c4 < c4_count; c4 += LN_GROUP_SIZE) {
+    const float4 t = cached ? ln_row4[c4] : ln_compute4(base4, c4);
+    const float4 g = (float4)gamma_buf[c4];
+    const float4 b = (float4)beta_buf[c4];
+    const float4 y = (t - mean) * inv_std * g + b;
+    output_buf[base4 + c4] = (INPUT_TYPE4)y;
   }
 }

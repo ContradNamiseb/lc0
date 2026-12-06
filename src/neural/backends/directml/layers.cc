@@ -896,8 +896,9 @@ ComPtr<ID3DBlob> CompileHlsl(
   // The effective macro list, built once and used for BOTH the key and the
   // compile, so the key cannot drift from what was actually compiled.
   std::vector<std::pair<std::string, std::string>> effective_macros;
-  effective_macros.reserve(extra_defines.size() + 1);
+  effective_macros.reserve(extra_defines.size() + 2);
   effective_macros.emplace_back("INPUT_TYPE", fp16 ? "half" : "float");
+  effective_macros.emplace_back("INPUT_TYPE4", fp16 ? "half4" : "float4");
   for (const auto& d : extra_defines) effective_macros.push_back(d);
 
   // Owned storage: D3D_SHADER_MACRO holds bare pointers into whatever the
@@ -1918,6 +1919,10 @@ void LayerNormLayer::Record(ID3D12GraphicsCommandList* command_list,
                             const Params& params, DmlPtr input, DmlPtr bias,
                             DmlPtr skip, DmlPtr gammas, DmlPtr betas,
                             DmlPtr output) {
+  if ((params.channels & 3u) != 0u) {
+    throw Exception("directml LayerNormLayer requires channels % 4 == 0, got " +
+                    std::to_string(params.channels));
+  }
   LayerNormConstants constants{};
   constants.rows = params.rows;
   constants.channels = params.channels;
