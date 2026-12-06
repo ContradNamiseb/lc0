@@ -2414,12 +2414,14 @@ void ResidualBlock<DataType>::MaybeInitSeTail(int C,
                                               ActivationFunction activation,
                                               DmlDeviceContext& ctx) {
   if constexpr (std::is_same<DataType, float>::value) {
-    // T79 only: C=192 Mish SE blocks. T74 (C=128 ReLU) and the small-batch
-    // rungs stay on the DML graph; see P3a where the kernel lost there.
+    // T79 C=192 Mish keeps the N>=8 kernel. T74 C=128 ReLU wins at
+    // B=32/64 but is unstable at B=8, so its kernel starts at N>=32.
     if (ctx.fused_se() && blocks_.size() == 1 && blocks_[0].has_se &&
         blocks_[0].se_k > 0 && !ctx.conv_nhwc() &&
-        activation == ACTIVATION_MISH && C == 192) {
+        ((activation == ACTIVATION_MISH && C == 192) ||
+         (activation == ACTIVATION_RELU && C == 128))) {
       fused_se_ = true;
+      fused_se_min_batch_ = (C == 128) ? 32 : 8;
       se_tail_ = std::make_unique<SeTailLayer>(
           ctx.device(), static_cast<uint32_t>(C),
           static_cast<uint32_t>(blocks_[0].se_k), activation, false);
@@ -2493,7 +2495,7 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
   }
   dml::Expression cur = x;
-  const bool use_fused = fused_se_ && N >= 8;
+  const bool use_fused = fused_se_ && N >= fused_se_min_batch_;
   if (use_fused) {
     cur = AppendResidualBlockExpr<DataType>(g, cur, static_cast<uint32_t>(N), C,
                                             blocks_[0], act_, fuse_act, nhwc,
@@ -2511,7 +2513,7 @@ template <typename DataType>
 void ResidualBlock<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                    DmlPtr input2, DmlPtr scratch,
                                    size_t scratch_size, DmlExecScope& scope) {
-  if (fused_se_ && N >= 8) {
+  if (fused_se_ && N >= fused_se_min_batch_) {
     // Split after conv2: the graph writes h2 into the spare tensor slot,
     // then the fused SE/residual kernel consumes h2 + skip and writes the
     // block output.

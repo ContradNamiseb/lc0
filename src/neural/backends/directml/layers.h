@@ -418,6 +418,7 @@ class ResidualBlock : public BaseLayer<DataType> {
   std::vector<BlockWeights> blocks_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
   bool fused_se_ = false;
+  int fused_se_min_batch_ = 8;
   std::unique_ptr<SeTailLayer> se_tail_;
 };
 
