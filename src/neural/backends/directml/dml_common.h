@@ -462,6 +462,9 @@ class DmlDeviceContext {
   // waiting on its own fence outside eval_lock_. pipeline=false restores the
   // fully serial submit+wait path.
   bool pipeline() const { return pipeline_; }
+  // `fused_se` (default on) replaces the SE/residual/activation DML tail on
+  // qualifying Mish residual blocks (C=192, N>=8) with shaders/se_tail.hlsl.
+  bool fused_se() const { return fused_se_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -580,6 +583,7 @@ class DmlDeviceContext {
   bool conv_nhwc_ = false;
   bool head_overlap_ = true;
   bool pipeline_ = true;
+  bool fused_se_ = true;
   int res_chain_ = 1;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;

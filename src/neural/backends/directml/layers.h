@@ -379,6 +379,8 @@ class ConvLayer : public BaseLayer<DataType> {
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
 
+class SeTailLayer;
+
 // One SE-ResNet block: conv1 + act, conv2, optional squeeze-excite, then
 // act(h2 + x). Mirrors the SYCL/CUDA ResidualBlock as one fused graph.
 template <typename DataType>
@@ -395,11 +397,12 @@ class ResidualBlock : public BaseLayer<DataType> {
 
   ResidualBlock(BaseLayer<DataType>* ip, int C,
                 const MultiHeadWeights::Residual& weights, int se_k,
-                ActivationFunction activation, DmlWeightUploader& uploader);
+                ActivationFunction activation, DmlWeightUploader& uploader,
+                DmlDeviceContext& ctx);
   ResidualBlock(BaseLayer<DataType>* ip, int C,
                 const std::vector<MultiHeadWeights::Residual>& residuals,
                 size_t begin, size_t count, ActivationFunction activation,
-                DmlWeightUploader& uploader);
+                DmlWeightUploader& uploader, DmlDeviceContext& ctx);
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
@@ -409,9 +412,13 @@ class ResidualBlock : public BaseLayer<DataType> {
   }
 
  private:
+  void MaybeInitSeTail(int C, ActivationFunction activation,
+                       DmlDeviceContext& ctx);
   const ActivationFunction act_;
   std::vector<BlockWeights> blocks_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
+  bool fused_se_ = false;
+  std::unique_ptr<SeTailLayer> se_tail_;
 };
 
 // The attention-body "embedding stage": NHWC conversion + positional-encoding
@@ -787,6 +794,24 @@ class SmolgenBiasLayer {
   ComPtr<ID3D12RootSignature> root_signature_;
   ComPtr<ID3D12PipelineState> pso_;
   bool fp16_;
+};
+
+// Fused squeeze-excitation + residual + activation tail
+// (shaders/se_tail.hlsl). One dispatch per residual block replaces the
+// Reduce/Gemm/Gemm/Slice/Sigmoid/broadcast-mul-add/activation chain.
+class SeTailLayer {
+ public:
+  SeTailLayer(ID3D12Device* device, uint32_t channels, uint32_t se_filters,
+              ActivationFunction activation, bool fp16);
+
+  void Record(ID3D12GraphicsCommandList* command_list, uint32_t batch,
+              DmlPtr se_input, DmlPtr skip, DmlPtr w1, DmlPtr b1, DmlPtr w2,
+              DmlPtr b2, DmlPtr output);
+
+ private:
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> root_signature_;
+  ComPtr<ID3D12PipelineState> pso_;
 };
 
 // Fused layer normalization (shaders/layer_norm.hlsl):

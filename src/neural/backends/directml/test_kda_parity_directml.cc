@@ -3134,6 +3134,7 @@ TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
       {"layer_norm", "layer_norm_shader_source.h"},
       {"mha_transpose", "mha_transpose_shader_source.h"},
       {"policy_finalize", "policy_finalize_shader_source.h"},
+      {"se_tail", "se_tail_shader_source.h"},
       {"smolgen_bias", "smolgen_bias_shader_source.h"},
   };
   const std::string begin = "R\"HLSL(";

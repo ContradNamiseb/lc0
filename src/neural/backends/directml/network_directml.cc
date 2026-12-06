@@ -185,6 +185,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   pipeline_ = pipeline_int >= 0
                   ? (pipeline_int != 0)
                   : options.GetOrDefault<bool>("pipeline", true);
+  const int fused_se_int = options.GetOrDefault<int>("fused_se", -1);
+  fused_se_ = fused_se_int >= 0
+                  ? (fused_se_int != 0)
+                  : options.GetOrDefault<bool>("fused_se", true);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -962,7 +966,7 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
       const size_t count = std::min(chunk, total_res - i);
       auto block = std::make_unique<ResidualBlock<DataType>>(
           getLastLayer(), num_filters_, weights_.residual, i, count, act,
-          uploader);
+          uploader, ctx_);
       network_.emplace_back(std::move(block));
       ++num_res_layers_;
     }

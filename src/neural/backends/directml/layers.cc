@@ -60,6 +60,7 @@
 #include "neural/backends/directml/layer_norm_shader_source.h"
 #include "neural/backends/directml/mha_transpose_shader_source.h"
 #include "neural/backends/directml/policy_finalize_shader_source.h"
+#include "neural/backends/directml/se_tail_shader_source.h"
 #include "neural/backends/directml/smolgen_bias_shader_source.h"
 #include "neural/tables/attention_policy_map.h"
 #include "utils/exception.h"
@@ -1851,6 +1852,43 @@ void SmolgenBiasLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->ResourceBarrier(1, &barrier);
 }
 
+SeTailLayer::SeTailLayer(ID3D12Device* device, uint32_t channels,
+                         uint32_t se_filters, ActivationFunction activation,
+                         bool fp16)
+    : device_(device) {
+  std::vector<std::pair<std::string, std::string>> defines = {
+      {"CHANNELS_", std::to_string(channels)},
+      {"SE_FILTERS_", std::to_string(se_filters)}};
+  if (activation == ACTIVATION_MISH) {
+    defines.emplace_back("MISH_ACTIVATION", "1");
+  }
+  ComPtr<ID3DBlob> shader = CompileHlsl(
+      kSeTailShaderSource, sizeof(kSeTailShaderSource) - 1, "se_tail.hlsl",
+      "SeTail", fp16, defines);
+  root_signature_ = CreateShaderRootSignature(device_.Get(), 0, 0, 7);
+  pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
+}
+
+void SeTailLayer::Record(ID3D12GraphicsCommandList* command_list,
+                         uint32_t batch, DmlPtr se_input, DmlPtr skip,
+                         DmlPtr w1, DmlPtr b1, DmlPtr w2, DmlPtr b2,
+                         DmlPtr output) {
+  command_list->SetComputeRootSignature(root_signature_.Get());
+  command_list->SetPipelineState(pso_.Get());
+  command_list->SetComputeRootUnorderedAccessView(0, se_input.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(1, skip.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, w1.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, b1.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, w2.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(5, b2.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(6, output.GpuVA());
+  command_list->Dispatch(batch, 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
 struct LayerNormConstants {
   uint32_t rows;
   uint32_t channels;
@@ -2286,7 +2324,8 @@ template <typename DataType>
 static dml::Expression AppendResidualBlockExpr(
     GraphFactory<DataType>& g, dml::Expression x, uint32_t N, uint32_t C,
     const typename ResidualBlock<DataType>::BlockWeights& blk,
-    ActivationFunction act, bool fuse_act, bool nhwc) {
+    ActivationFunction act, bool fuse_act, bool nhwc,
+    bool stop_after_conv2 = false) {
   auto w1 = g.Weight(blk.conv1_w, {C, C, 3, 3});
   auto b1 = g.Weight(blk.conv1_b, {1, C, 1, 1});
   const dml::FusedActivation fused =
@@ -2304,6 +2343,7 @@ static dml::Expression AppendResidualBlockExpr(
   auto b2 = g.Weight(blk.conv2_b, {1, C, 1, 1});
   dml::Expression h2 =
       ConvExpr<DataType>(h1, w2, b2, 1, dml::FusedActivation::None());
+  if (stop_after_conv2) return h2;
   if (blk.has_se) {
     // SE's reduce/slices/fc are dense small tensors; drop back to Default
     // for them, then restore NHWC for the broadcast multiply and the
@@ -2370,9 +2410,28 @@ static dml::Expression AppendResidualBlockExpr(
 }
 
 template <typename DataType>
+void ResidualBlock<DataType>::MaybeInitSeTail(int C,
+                                              ActivationFunction activation,
+                                              DmlDeviceContext& ctx) {
+  if constexpr (std::is_same<DataType, float>::value) {
+    // T79 only: C=192 Mish SE blocks. T74 (C=128 ReLU) and the small-batch
+    // rungs stay on the DML graph; see P3a where the kernel lost there.
+    if (ctx.fused_se() && blocks_.size() == 1 && blocks_[0].has_se &&
+        blocks_[0].se_k > 0 && !ctx.conv_nhwc() &&
+        activation == ACTIVATION_MISH && C == 192) {
+      fused_se_ = true;
+      se_tail_ = std::make_unique<SeTailLayer>(
+          ctx.device(), static_cast<uint32_t>(C),
+          static_cast<uint32_t>(blocks_[0].se_k), activation, false);
+    }
+  }
+}
+
+template <typename DataType>
 ResidualBlock<DataType>::ResidualBlock(
     BaseLayer<DataType>* ip, int C, const MultiHeadWeights::Residual& weights,
-    int se_k, ActivationFunction activation, DmlWeightUploader& uploader)
+    int se_k, ActivationFunction activation, DmlWeightUploader& uploader,
+    DmlDeviceContext& ctx)
     : BaseLayer<DataType>(C, 8, 8, ip), act_(activation) {
   BlockWeights blk;
   blk.has_se = weights.has_se;
@@ -2388,13 +2447,15 @@ ResidualBlock<DataType>::ResidualBlock(
     blk.se_b2 = uploader.Add(weights.se.b2);
   }
   blocks_.push_back(std::move(blk));
+  MaybeInitSeTail(C, activation, ctx);
 }
 
 template <typename DataType>
 ResidualBlock<DataType>::ResidualBlock(
     BaseLayer<DataType>* ip, int C,
     const std::vector<MultiHeadWeights::Residual>& residuals, size_t begin,
-    size_t count, ActivationFunction activation, DmlWeightUploader& uploader)
+    size_t count, ActivationFunction activation, DmlWeightUploader& uploader,
+    DmlDeviceContext& ctx)
     : BaseLayer<DataType>(C, 8, 8, ip), act_(activation) {
   blocks_.reserve(count);
   for (size_t i = begin; i < begin + count; ++i) {
@@ -2414,6 +2475,7 @@ ResidualBlock<DataType>::ResidualBlock(
     }
     blocks_.push_back(std::move(blk));
   }
+  MaybeInitSeTail(C, activation, ctx);
 }
 
 template <typename DataType>
@@ -2431,9 +2493,16 @@ void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     g.graph().SetTensorPolicy(dml::TensorPolicy::InterleavedChannel());
   }
   dml::Expression cur = x;
-  for (const auto& blk : blocks_) {
+  const bool use_fused = fused_se_ && N >= 8;
+  if (use_fused) {
     cur = AppendResidualBlockExpr<DataType>(g, cur, static_cast<uint32_t>(N), C,
-                                            blk, act_, fuse_act, nhwc);
+                                            blocks_[0], act_, fuse_act, nhwc,
+                                            true);
+  } else {
+    for (const auto& blk : blocks_) {
+      cur = AppendResidualBlockExpr<DataType>(g, cur, static_cast<uint32_t>(N),
+                                              C, blk, act_, fuse_act, nhwc);
+    }
   }
   compiled_.emplace(N, g.Compile({cur}, {(uint64_t)N * C * 64 * elem}));
 }
@@ -2442,6 +2511,17 @@ template <typename DataType>
 void ResidualBlock<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                    DmlPtr input2, DmlPtr scratch,
                                    size_t scratch_size, DmlExecScope& scope) {
+  if (fused_se_ && N >= 8) {
+    // Split after conv2: the graph writes h2 into the spare tensor slot,
+    // then the fused SE/residual kernel consumes h2 + skip and writes the
+    // block output.
+    DispatchOp<DataType>(scope, RequireCompiled(compiled_, N, DebugName()),
+                         input, DmlPtr(), scratch, {input2});
+    se_tail_->Record(scope.list(), static_cast<uint32_t>(N), input2, input,
+                     blocks_[0].se_w1, blocks_[0].se_b1, blocks_[0].se_w2,
+                     blocks_[0].se_b2, output);
+    return;
+  }
   DispatchOp<DataType>(scope, RequireCompiled(compiled_, N, DebugName()), input,
                        input2, scratch, {output});
 }
