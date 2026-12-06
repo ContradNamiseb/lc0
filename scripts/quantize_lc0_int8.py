@@ -38,7 +38,10 @@ import onnx
 from onnx import helper, numpy_helper, TensorProto
 import onnxruntime as ort
 import re
-import openvino as ov
+try:
+    import openvino as ov
+except ImportError:
+    ov = None
 
 
 def _load_move_table(enc_cc: str = None) -> tuple:
@@ -467,11 +470,24 @@ def apply_zero_op_smoothquant_for_transformer(model: onnx.ModelProto, X_cal: np.
     return m, folded
 
 
+def _robust_moments(arr: np.ndarray, is_conv: bool, trim: float = 0.05):
+    """Per-channel winsorized mean/std, resisting position outliers during FBC."""
+    if is_conv and arr.ndim == 4:
+        a = arr.transpose(1, 0, 2, 3).reshape(arr.shape[1], -1).astype(np.float64)
+    else:
+        a = arr.reshape(-1, arr.shape[-1]).T.astype(np.float64)
+    if trim > 0.0:
+        lo = np.percentile(a, 100.0 * trim, axis=1, keepdims=True)
+        hi = np.percentile(a, 100.0 * (1.0 - trim), axis=1, keepdims=True)
+        a = np.clip(a, lo, hi)
+    return np.mean(a, axis=1), np.std(a, axis=1)
+
+
 def find_mse_optimal_act_range(samples_flat: np.ndarray, symmetric: bool = False):
-    """Find MSE-optimal [lo, hi] quantization clip range via percentile grid search."""
+    """Find MSE-optimal [lo, hi] quantization clip range via dense percentile grid search."""
     if symmetric:
         a = np.abs(samples_flat)
-        cands = [float(np.percentile(a, p)) for p in (99.8, 99.9, 99.95, 99.98, 99.99, 99.995, 100.0)]
+        cands = [float(np.percentile(a, p)) for p in np.linspace(99.5, 100.0, 26)]
         best_err, best_hi = 1e30, cands[-1]
         for hi in set(cands):
             hi = max(hi, 1e-6)
@@ -483,8 +499,8 @@ def find_mse_optimal_act_range(samples_flat: np.ndarray, symmetric: bool = False
         return -best_hi, best_hi
 
     # Asymmetric uint8 [0, 255] with 0.0 guaranteed representable
-    lo_cands = sorted(set(min(0.0, float(np.percentile(samples_flat, p))) for p in (0.0, 0.005, 0.01, 0.02, 0.05, 0.1)))
-    hi_cands = sorted(set(max(0.0, float(np.percentile(samples_flat, p))) for p in (99.9, 99.95, 99.98, 99.99, 99.995, 100.0)))
+    lo_cands = sorted(set(min(0.0, float(np.percentile(samples_flat, p))) for p in np.linspace(0.0, 0.1, 21)))
+    hi_cands = sorted(set(max(0.0, float(np.percentile(samples_flat, p))) for p in np.linspace(99.5, 100.0, 26)))
     best_err = 1e30
     best_pair = (lo_cands[0], hi_cands[-1])
     for lo in lo_cands:
@@ -501,8 +517,8 @@ def find_mse_optimal_act_range(samples_flat: np.ndarray, symmetric: bool = False
     return best_pair
 
 
-def mse_optimal_per_channel_int8(W: np.ndarray, ch_axis: int):
-    """Per-output-channel symmetric INT8 with MSE clipping search."""
+def mse_optimal_per_channel_int8(W: np.ndarray, ch_axis: int, act_sq: np.ndarray = None):
+    """Per-output-channel symmetric INT8 with (optional activation-weighted) MSE clipping search."""
     if ch_axis == 0:
         C = W.shape[0]
         W_mat = W.reshape(C, -1)
@@ -510,13 +526,25 @@ def mse_optimal_per_channel_int8(W: np.ndarray, ch_axis: int):
         C = W.shape[1]
         W_mat = W.T.reshape(C, -1)
 
+    weight = None
+    if act_sq is not None:
+        s = np.asarray(act_sq, dtype=np.float64)
+        if s.ndim == 1 and np.all(np.isfinite(s)):
+            s = np.maximum(s, 0.0)
+            s = s / max(float(s.mean()), 1e-12)
+            if ch_axis == 0 and W.ndim == 4 and s.shape[0] == W.shape[1]:
+                weight = np.repeat(s, W.shape[2] * W.shape[3]).astype(np.float64)
+            elif ch_axis == 1 and W.ndim == 2 and s.shape[0] == W.shape[0]:
+                weight = s.astype(np.float64)
+
     amax = np.max(np.abs(W_mat), axis=1)
     best_sc = np.maximum(amax / 127.0, 1e-8).astype(np.float32)
     best_err = np.full(C, 1e30, dtype=np.float64)
     for mult in (0.90, 0.94, 0.97, 0.99, 1.00):
         sc = np.maximum((amax * mult) / 127.0, 1e-8).astype(np.float32)
         q = np.clip(np.round(W_mat / sc[:, None]), -127, 127) * sc[:, None]
-        err = np.mean((W_mat - q) ** 2, axis=1)
+        d = (W_mat - q) ** 2
+        err = np.mean(d * weight[None, :], axis=1) if weight is not None else np.mean(d, axis=1)
         better = err < best_err
         best_err[better] = err[better]
         best_sc[better] = sc[better]
@@ -528,7 +556,8 @@ def mse_optimal_per_channel_int8(W: np.ndarray, ch_axis: int):
 
 
 def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: np.ndarray,
-                            use_mse_clip: bool = True, run_fbc: bool = True, fbc_samples: int = 256):
+                            use_mse_clip: bool = True, run_fbc: bool = True, fbc_samples: int = 256,
+                            fbc_trim: float = 0.05):
     """Calibrate activations over full X_cal, insert QDQ nodes, and run Fast Bias Correction."""
     m = copy.deepcopy(base_model)
     init_map = {init.name: init for init in m.graph.initializer}
@@ -556,6 +585,8 @@ def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: n
     rng = np.random.default_rng(42)
     pools = {nm: [] for nm in unique_inputs}
     minmax = {nm: [1e30, -1e30] for nm in unique_inputs}
+    act_sq_sums = {nm: None for nm in unique_inputs}
+    act_sq_counts = {nm: 0 for nm in unique_inputs}
     bs = 64
     for s in range(0, X_cal.shape[0], bs):
         outs = sess.run(unique_inputs, {"/input/planes": X_cal[s : s + bs]})
@@ -569,8 +600,21 @@ def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: n
                 pools[nm].append(flat[idx].astype(np.float32))
             else:
                 pools[nm].append(flat.astype(np.float32))
+            if arr.ndim == 4:
+                arr64 = arr.astype(np.float64)
+                if act_sq_sums[nm] is None:
+                    act_sq_sums[nm] = np.zeros(arr.shape[1], dtype=np.float64)
+                act_sq_sums[nm] += np.sum(arr64 * arr64, axis=(0, 2, 3))
+                act_sq_counts[nm] += arr.shape[0] * arr.shape[2] * arr.shape[3]
+            elif arr.ndim >= 2:
+                arr64 = arr.reshape(-1, arr.shape[-1]).astype(np.float64)
+                if act_sq_sums[nm] is None:
+                    act_sq_sums[nm] = np.zeros(arr64.shape[1], dtype=np.float64)
+                act_sq_sums[nm] += np.sum(arr64 * arr64, axis=0)
+                act_sq_counts[nm] += arr64.shape[0]
 
     act_ranges = {}
+    act_second = {}
     for nm in unique_inputs:
         if use_mse_clip:
             sample_vec = np.concatenate(pools[nm], axis=0)
@@ -578,6 +622,9 @@ def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: n
         else:
             lo, hi = min(0.0, minmax[nm][0]), max(0.0, minmax[nm][1])
         act_ranges[nm] = (lo, hi)
+        sums = act_sq_sums[nm]
+        count = act_sq_counts[nm]
+        act_second[nm] = (sums / float(count)) if (sums is not None and count > 0) else None
 
     # Step 2: Insert QDQ nodes (per-tensor uint8 asym activations + per-channel symmetric int8 weights)
     new_nodes = []
@@ -617,7 +664,9 @@ def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: n
         new_nodes.append(helper.make_node("DequantizeLinear", [aq, asc, azp], [adq], name=pfx + "/a_dql"))
 
         ch_axis = 0 if node.op_type == "Conv" else 1
-        W_int8, w_scale = mse_optimal_per_channel_int8(W, ch_axis) if use_mse_clip else (
+        W_int8, w_scale = mse_optimal_per_channel_int8(
+            W, ch_axis, act_sq=act_second.get(inp_name)
+        ) if use_mse_clip else (
             np.clip(np.round(W / np.maximum(np.max(np.abs(W), axis=tuple(i for i in range(W.ndim) if i != ch_axis), keepdims=True) / 127.0, 1e-8)), -127, 127).astype(np.int8),
             np.maximum(np.max(np.abs(W), axis=tuple(i for i in range(W.ndim) if i != ch_axis)) / 127.0, 1e-8).astype(np.float32)
         )
@@ -663,13 +712,9 @@ def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: n
         ref_means = []
         ref_stds = []
         for arr, (_, _, is_conv) in zip(ref_outs, quantized_out_info):
-            if is_conv:
-                ref_means.append(np.mean(arr, axis=(0, 2, 3), dtype=np.float64))
-                ref_stds.append(np.std(arr, axis=(0, 2, 3), dtype=np.float64))
-            else:
-                flat_c = arr.reshape(-1, arr.shape[-1])
-                ref_means.append(np.mean(flat_c, axis=0, dtype=np.float64))
-                ref_stds.append(np.std(flat_c, axis=0, dtype=np.float64))
+            rmu, rsd = _robust_moments(arr, is_conv, trim=fbc_trim)
+            ref_means.append(rmu)
+            ref_stds.append(rsd)
         del ref_outs
 
         # Walk layer-by-layer updating bias = bias + (mean_fp32 - mean_quant)
@@ -682,7 +727,7 @@ def calibrate_and_build_qdq(base_model: onnx.ModelProto, targets: list, X_cal: n
             q_probe = copy.deepcopy(m)
             q_probe.graph.output.append(helper.make_tensor_value_info(tname, TensorProto.FLOAT, None))
             q_arr = run_ort_batched(q_probe.SerializeToString(), X_fbc, output_names=[tname], batch_size=64)[0]
-            q_mu = np.mean(q_arr, axis=(0, 2, 3), dtype=np.float64) if is_conv else np.mean(q_arr.reshape(-1, q_arr.shape[-1]), axis=0, dtype=np.float64)
+            q_mu, _ = _robust_moments(q_arr, is_conv, trim=fbc_trim)
             # P3: Relative per-channel FBC clamp scaled to channel std (handles tiny & large channels cleanly)
             lim = np.maximum(2.0 * ref_sd, 1e-3)
             delta = np.clip(ref_mu - q_mu, -lim, lim).astype(np.float32)
