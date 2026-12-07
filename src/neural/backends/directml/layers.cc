@@ -1640,7 +1640,7 @@ struct TransposeConstants {
   uint32_t batch_size;
   uint32_t heads;
   uint32_t head_dim;
-  uint32_t pad0;
+  uint32_t elem_bytes;
 };
 static_assert(sizeof(TransposeConstants) % 4 == 0);
 
@@ -1790,6 +1790,12 @@ MhaTransposeLayer::MhaTransposeLayer(ID3D12Device* device, bool fp16)
   split_pso_ = CreateComputePso(device_.Get(), split_root_signature_.Get(),
                                 split_shader.Get());
 
+  ComPtr<ID3DBlob> split_vec4_shader = CompileHlsl(
+      kMhaTransposeShaderSource, sizeof(kMhaTransposeShaderSource) - 1,
+      "mha_transpose.hlsl", "MhaTransposeSplit", fp16_, {{"VEC4_PATH", "1"}});
+  split_vec4_pso_ = CreateComputePso(device_.Get(), split_root_signature_.Get(),
+                                     split_vec4_shader.Get());
+
   ComPtr<ID3DBlob> merge_shader =
       CompileHlsl(kMhaTransposeShaderSource,
                   sizeof(kMhaTransposeShaderSource) - 1,
@@ -1798,28 +1804,45 @@ MhaTransposeLayer::MhaTransposeLayer(ID3D12Device* device, bool fp16)
       device_.Get(), sizeof(TransposeConstants) / 4, 0, 2);
   merge_pso_ = CreateComputePso(device_.Get(), merge_root_signature_.Get(),
                                 merge_shader.Get());
+
+  ComPtr<ID3DBlob> merge_vec4_shader = CompileHlsl(
+      kMhaTransposeShaderSource, sizeof(kMhaTransposeShaderSource) - 1,
+      "mha_transpose.hlsl", "MhaTransposeMerge", fp16_, {{"VEC4_PATH", "1"}});
+  merge_vec4_pso_ = CreateComputePso(device_.Get(), merge_root_signature_.Get(),
+                                     merge_vec4_shader.Get());
 }
 
 void MhaTransposeLayer::RecordSplit(ID3D12GraphicsCommandList* command_list,
                                     const Params& params, DmlPtr in_qkv,
                                     DmlPtr out_q, DmlPtr out_k, DmlPtr out_v) {
+  const uint32_t elem_bytes = fp16_ ? 2u : 4u;
+  const uint32_t head_bytes = params.head_dim * elem_bytes;
+  const bool use_vec4 = (head_bytes != 0u) && ((head_bytes & 15u) == 0u);
+
   TransposeConstants constants{};
   constants.batch_size = params.batch_size;
   constants.heads = params.heads;
   constants.head_dim = params.head_dim;
-  constants.pad0 = 0;
+  constants.elem_bytes = elem_bytes;
 
   command_list->SetComputeRootSignature(split_root_signature_.Get());
-  command_list->SetPipelineState(split_pso_.Get());
+  command_list->SetPipelineState(
+      use_vec4 ? split_vec4_pso_.Get() : split_pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(TransposeConstants) / 4,
                                              &constants, 0);
   command_list->SetComputeRootUnorderedAccessView(1, in_qkv.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(2, out_q.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(3, out_k.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(4, out_v.GpuVA());
-  const uint64_t total =
-      (uint64_t)params.batch_size * params.heads * 64 * params.head_dim;
-  command_list->Dispatch(static_cast<UINT>((total + 63) / 64), 1, 1);
+  if (use_vec4) {
+    const uint32_t head_chunks = head_bytes >> 4;
+    // head_total = 64 * head_chunks -> ceil(head_total / 64) == head_chunks.
+    command_list->Dispatch(head_chunks, params.heads, params.batch_size);
+  } else {
+    const uint64_t total =
+        (uint64_t)params.batch_size * params.heads * 64 * params.head_dim;
+    command_list->Dispatch(static_cast<UINT>((total + 63) / 64), 1, 1);
+  }
 
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1829,21 +1852,31 @@ void MhaTransposeLayer::RecordSplit(ID3D12GraphicsCommandList* command_list,
 void MhaTransposeLayer::RecordMerge(ID3D12GraphicsCommandList* command_list,
                                     const Params& params, DmlPtr in_ctx,
                                     DmlPtr out_merged) {
+  const uint32_t elem_bytes = fp16_ ? 2u : 4u;
+  const uint32_t head_bytes = params.head_dim * elem_bytes;
+  const bool use_vec4 = (head_bytes != 0u) && ((head_bytes & 15u) == 0u);
+
   TransposeConstants constants{};
   constants.batch_size = params.batch_size;
   constants.heads = params.heads;
   constants.head_dim = params.head_dim;
-  constants.pad0 = 0;
+  constants.elem_bytes = elem_bytes;
 
   command_list->SetComputeRootSignature(merge_root_signature_.Get());
-  command_list->SetPipelineState(merge_pso_.Get());
+  command_list->SetPipelineState(
+      use_vec4 ? merge_vec4_pso_.Get() : merge_pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(TransposeConstants) / 4,
                                              &constants, 0);
   command_list->SetComputeRootUnorderedAccessView(1, in_ctx.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(2, out_merged.GpuVA());
-  const uint64_t total =
-      (uint64_t)params.batch_size * params.heads * 64 * params.head_dim;
-  command_list->Dispatch(static_cast<UINT>((total + 63) / 64), 1, 1);
+  if (use_vec4) {
+    const uint32_t hd_chunks = params.heads * (head_bytes >> 4);
+    command_list->Dispatch((hd_chunks + 63u) / 64u, 64u, params.batch_size);
+  } else {
+    const uint64_t total =
+        (uint64_t)params.batch_size * params.heads * 64 * params.head_dim;
+    command_list->Dispatch(static_cast<UINT>((total + 63) / 64), 1, 1);
+  }
 
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

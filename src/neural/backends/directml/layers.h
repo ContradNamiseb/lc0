@@ -759,8 +759,10 @@ class MhaTransposeLayer {
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12RootSignature> split_root_signature_;
   ComPtr<ID3D12PipelineState> split_pso_;
+  ComPtr<ID3D12PipelineState> split_vec4_pso_;
   ComPtr<ID3D12RootSignature> merge_root_signature_;
   ComPtr<ID3D12PipelineState> merge_pso_;
+  ComPtr<ID3D12PipelineState> merge_vec4_pso_;
   bool fp16_;
 };
 
