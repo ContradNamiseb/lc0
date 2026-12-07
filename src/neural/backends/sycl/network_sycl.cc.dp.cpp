@@ -261,6 +261,8 @@ class SyclNetwork : public Network {
         options.GetOrDefault<bool>("int8_input_conv", true);
     const bool int8_ln_fusion_opt =
         options.GetOrDefault<bool>("int8_ln_fusion", true);
+    const bool esimd_dp4a_opt =
+        options.GetOrDefault<bool>("esimd_dp4a", false);
 
     if constexpr (kEnableInt8) {
       bool has_int8_encoder_weights = false;
@@ -453,9 +455,11 @@ class SyclNetwork : public Network {
               embed_int8_input_conv ? nullptr : getLastLayer(),
               weights.residual, kNumFilters, act, *sycl_queue_,
               embed_int8_input_conv ? &weights.input : nullptr,
-              plane109_scale);
-          CERR << "Using SYCL W8A8 INT8 residual tower (oneDNN DP4A convs + "
-                  "FP32 SE + FP16 input/heads)"
+              plane109_scale, esimd_dp4a_opt);
+          CERR << "Using SYCL W8A8 INT8 residual tower ("
+               << (esimd_dp4a_opt ? "ESIMD B16 DP4A + oneDNN small-B"
+                                  : "oneDNN DP4A convs")
+               << " + FP32 SE + FP16 input/heads)"
                << (embed_int8_input_conv ? " + SQ109 input conv."
                                          : ".");
           network_.emplace_back(std::move(tower));

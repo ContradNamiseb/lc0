@@ -49,6 +49,9 @@
 
 #include "sycl_common.h"
 #include "kernels.h"
+#ifdef USE_SYCL_DNNL
+#include "esimd_dp4a_kernels.h"
+#endif
 #include "neural/network.h"
 #include "neural/tables/attention_policy_map.h"
 #include "utils/fp16_utils.h"
@@ -3054,6 +3057,20 @@ struct Int8ResidualTower<DataType>::Impl {
     float* se_b1 = nullptr;
     float* se_w2_t = nullptr;
     float* se_b2 = nullptr;
+
+    // ESIMD B16xOC32 DP4A weights & folded scale/bias (populated when use_esimd_).
+    int32_t* e_w1 = nullptr;
+    int32_t* e_w2 = nullptr;
+    float* e_sc1 = nullptr;
+    float* e_bi1 = nullptr;
+    float* e_sc2 = nullptr;
+    float* e_bi2 = nullptr;
+    float inv_a1 = 0.0f;
+    float inv_a2 = 0.0f;
+    int zp1 = 0;
+    int zp2 = 0;
+    int32_t pad1 = 0;
+    int32_t pad2 = 0;
   };
 
   struct BatchPlan {
@@ -3113,16 +3130,25 @@ struct Int8ResidualTower<DataType>::Impl {
   std::unordered_map<int, BatchPlan> plans_;
   void* extra_scratch_ = nullptr;
   size_t extra_scratch_size_ = 0;
+  bool use_esimd_ = false;
+  int esimd_min_b_ = 64;
 
   Impl(const std::vector<MultiHeadWeights::Residual>& residuals,
        int num_filters, ActivationFunction act, sycl::queue& q,
-       const BaseWeights::ConvBlock* input_conv, float plane109_scale)
+       const BaseWeights::ConvBlock* input_conv, float plane109_scale,
+       bool use_esimd_dp4a)
       : cached_q_(q),
         eng_(dnnl::sycl_interop::make_engine(q.get_device(), q.get_context())),
         strm_(dnnl::sycl_interop::make_stream(eng_, q)),
         C_(num_filters),
         act_(act),
-        plane109_scale_(plane109_scale) {
+        plane109_scale_(plane109_scale),
+        use_esimd_(use_esimd_dp4a && (num_filters == 128 || num_filters == 192) &&
+                   (act == ACTIVATION_RELU || act == ACTIVATION_MISH)) {
+    if (const char* env_min_b = std::getenv("LC0_SYCL_ESIMD_MIN_B")) {
+      const int v = std::atoi(env_min_b);
+      if (v > 0) esimd_min_b_ = v;
+    }
     switch (act_) {
       case ACTIVATION_RELU:
         act_alg_ = dnnl::algorithm::eltwise_relu;
@@ -3248,6 +3274,41 @@ struct Int8ResidualTower<DataType>::Impl {
       blk.a1_zp = alloc_i32_scalar(static_cast<int32_t>(res.conv1.act_zp), &blk.m_a1_zp);
       blk.a2_zp = alloc_i32_scalar(static_cast<int32_t>(res.conv2.act_zp), &blk.m_a2_zp);
 
+      if (use_esimd_) {
+        auto pack_esimd_conv = [&](const BaseWeights::ConvBlock& cv,
+                                   int32_t** out_w, float** out_sc,
+                                   float** out_bi, float* out_inv_a,
+                                   int* out_zp, int32_t* out_pad) {
+          auto wp = esimd_dp4a::packWeightsB16OC32(cv.weights_i8, C_);
+          *out_w = sycl::malloc_device<int32_t>(wp.size(), q);
+          q.memcpy(*out_w, wp.data(), wp.size() * sizeof(int32_t)).wait();
+
+          const int zp = static_cast<int>(cv.act_zp);
+          std::vector<float> comb_sc(C_), eff_bi(C_);
+          for (int co = 0; co < C_; ++co) {
+            const int8_t* row =
+                cv.weights_i8.data() + static_cast<size_t>(co) * C_ * 9;
+            int64_t sum_w = 0;
+            for (int k = 0; k < C_ * 9; ++k) sum_w += static_cast<int64_t>(row[k]);
+            comb_sc[co] = cv.act_scale * cv.w_scales[co];
+            eff_bi[co] =
+                cv.biases[co] +
+                static_cast<float>(static_cast<int64_t>(128 - zp) * sum_w) *
+                    comb_sc[co];
+          }
+          *out_sc = alloc_f32(comb_sc.data(), C_, nullptr);
+          *out_bi = alloc_f32(eff_bi.data(), C_, nullptr);
+          *out_inv_a = 1.0f / cv.act_scale;
+          *out_zp = zp;
+          const uint32_t pad_byte = static_cast<uint32_t>(zp ^ 0x80);
+          *out_pad = static_cast<int32_t>(pad_byte * 0x01010101u);
+        };
+        pack_esimd_conv(res.conv1, &blk.e_w1, &blk.e_sc1, &blk.e_bi1,
+                        &blk.inv_a1, &blk.zp1, &blk.pad1);
+        pack_esimd_conv(res.conv2, &blk.e_w2, &blk.e_sc2, &blk.e_bi2,
+                        &blk.inv_a2, &blk.zp2, &blk.pad2);
+      }
+
       blk.has_se = res.has_se;
       if (blk.has_se) {
         const int se_k = static_cast<int>(res.se.b1.size());
@@ -3362,6 +3423,11 @@ struct Int8ResidualTower<DataType>::Impl {
     for (int b : {1, 4, 8, 16, 32, 64, 96, 128, 160}) {
       getOrCreatePlan(b);
     }
+    if (use_esimd_) {
+      for (int b : {80, 112, 144}) {
+        getOrCreatePlan(b);
+      }
+    }
   }
 
   ~Impl() {
@@ -3382,6 +3448,12 @@ struct Int8ResidualTower<DataType>::Impl {
       freep(blk.se_b1);
       freep(blk.se_w2_t);
       freep(blk.se_b2);
+      freep(blk.e_w1);
+      freep(blk.e_w2);
+      freep(blk.e_sc1);
+      freep(blk.e_bi1);
+      freep(blk.e_sc2);
+      freep(blk.e_bi2);
     }
     if (input_b_) sycl::free(input_b_, cached_q_);
     if (input_ws_) sycl::free(input_ws_, cached_q_);
@@ -3507,11 +3579,17 @@ struct Int8ResidualTower<DataType>::Impl {
       cached_q_ = sycl_queue;
     }
 
-    const int B_pad = bucketBatch(N);
+    const bool run_esimd = use_esimd_ && (N >= esimd_min_b_);
+    const int B16 = (N + 15) / 16;
+    const int B_pad = run_esimd ? (B16 * 16) : bucketBatch(N);
     BatchPlan& plan = getOrCreatePlan(B_pad);
     const size_t io_bytes = Align256(static_cast<size_t>(B_pad) * C_ * 64 * sizeof(DataType));
-    const size_t u1_bytes = Align256(plan.u1_bytes);
-    const size_t u2_bytes = Align256(plan.u2_bytes);
+    const size_t esimd_u_bytes =
+        run_esimd
+            ? Align256(static_cast<size_t>(B16) * 100 * (C_ / 4) * 16 * sizeof(int32_t))
+            : 0;
+    const size_t u1_bytes = std::max(Align256(plan.u1_bytes), esimd_u_bytes);
+    const size_t u2_bytes = std::max(Align256(plan.u2_bytes), esimd_u_bytes);
     const size_t in_u8_bytes = Align256(plan.in_u8_bytes);
     const size_t in_src_bytes = Align256(plan.in_src_bytes);
     const size_t total_needed =
@@ -3585,6 +3663,63 @@ struct Int8ResidualTower<DataType>::Impl {
     }
 
     // 2. Execute all INT8 residual blocks in NHWC.
+    if (run_esimd) {
+      auto* esimd_u1 = reinterpret_cast<int32_t*>(u1_ptr);
+      auto* esimd_u2 = reinterpret_cast<int32_t*>(u2_ptr);
+      if (!blocks_.empty()) {
+        esimd_dp4a::launchQuantizeNhwcToB16<DataType>(
+            esimd_u1, buf_a, N, C_, blocks_[0].inv_a1, blocks_[0].zp1,
+            blocks_[0].pad1, sycl_queue);
+      }
+      for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        const auto& blk = blocks_[bi];
+        if (C_ == 128) {
+          if (act_ == ACTIVATION_RELU) {
+            esimd_dp4a::launchConv1RequantB16<128, ACTIVATION_RELU>(
+                sycl_queue, B16, esimd_u1, blk.e_w1, blk.e_sc1, blk.e_bi1,
+                blk.inv_a2, blk.zp2, blk.pad2, esimd_u2);
+          } else {
+            esimd_dp4a::launchConv1RequantB16<128, ACTIVATION_MISH>(
+                sycl_queue, B16, esimd_u1, blk.e_w1, blk.e_sc1, blk.e_bi1,
+                blk.inv_a2, blk.zp2, blk.pad2, esimd_u2);
+          }
+          esimd_dp4a::launchConv2NhwcB16<128, DataType>(
+              sycl_queue, N, B16, esimd_u2, blk.e_w2, blk.e_sc2, blk.e_bi2,
+              buf_b);
+        } else {
+          if (act_ == ACTIVATION_RELU) {
+            esimd_dp4a::launchConv1RequantB16<192, ACTIVATION_RELU>(
+                sycl_queue, B16, esimd_u1, blk.e_w1, blk.e_sc1, blk.e_bi1,
+                blk.inv_a2, blk.zp2, blk.pad2, esimd_u2);
+          } else {
+            esimd_dp4a::launchConv1RequantB16<192, ACTIVATION_MISH>(
+                sycl_queue, B16, esimd_u1, blk.e_w1, blk.e_sc1, blk.e_bi1,
+                blk.inv_a2, blk.zp2, blk.pad2, esimd_u2);
+          }
+          esimd_dp4a::launchConv2NhwcB16<192, DataType>(
+              sycl_queue, N, B16, esimd_u2, blk.e_w2, blk.e_sc2, blk.e_bi2,
+              buf_b);
+        }
+
+        const bool has_next = (bi + 1 < blocks_.size());
+        const Block* next_blk = has_next ? &blocks_[bi + 1] : nullptr;
+        if (blk.has_se) {
+          fusedSE_SkipAct_NHWC(
+              buf_a, buf_a, buf_b, blk.se_w1_t, blk.se_b1, blk.se_w2_t,
+              blk.se_b2, N, C_, blk.se_k, act_, sycl_queue);
+        } else {
+          addSkipAct_NHWC(buf_a, buf_a, buf_b, N * 64 * C_, act_, sycl_queue);
+        }
+        if (has_next) {
+          esimd_dp4a::launchQuantizeNhwcToB16<DataType>(
+              esimd_u1, buf_a, N, C_, next_blk->inv_a1, next_blk->zp1,
+              next_blk->pad1, sycl_queue);
+        }
+      }
+      transposeNHWCtoNCHW_Int8Tower(output, buf_a, N, C_, sycl_queue);
+      return;
+    }
+
     for (const auto& blk : blocks_) {
       plan.args_r[DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST] = blk.m_a1_sc;
       if (use_zp_) {
@@ -3631,10 +3766,12 @@ Int8ResidualTower<DataType>::Int8ResidualTower(
     BaseLayer<DataType>* ip,
     const std::vector<MultiHeadWeights::Residual>& residuals, int num_filters,
     ActivationFunction act, sycl::queue& sycl_queue,
-    const BaseWeights::ConvBlock* input_conv, float plane109_scale)
+    const BaseWeights::ConvBlock* input_conv, float plane109_scale,
+    bool use_esimd_dp4a)
     : BaseLayer<DataType>(num_filters, 8, 8, ip, false, sycl_queue),
       impl_(std::make_unique<Impl>(residuals, num_filters, act, sycl_queue,
-                                   input_conv, plane109_scale)) {}
+                                   input_conv, plane109_scale,
+                                   use_esimd_dp4a)) {}
 
 template <typename DataType>
 Int8ResidualTower<DataType>::~Int8ResidualTower() = default;

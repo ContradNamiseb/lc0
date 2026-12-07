@@ -2160,13 +2160,20 @@ inline sycl::float4 activateFloat4CompileTime(sycl::float4 val) {
   }
 }
 
-template <ActivationFunction kAct>
+template <ActivationFunction kAct, bool kQuantB16>
 void fusedSE_SkipAct_Fp16_NHWC_Fast(sycl::half* output, const sycl::half* skip,
                                     const sycl::half* conv2_out,
                                     const float* w1_t, const float* b1,
                                     const float* w2_t, const float* b2, int N,
-                                    int C, int se_k, sycl::queue& sycl_queue) {
+                                    int C, int se_k, sycl::queue& sycl_queue,
+                                    int32_t* next_b16_s8, float next_inv_scale,
+                                    int next_zp, int32_t next_pad_i32) {
   const int c4 = C >> 2;
+  const float next_fzp = static_cast<float>(next_zp);
+  static constexpr int kBorderIdx[36] = {
+      0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 19,
+      20, 29, 30, 39, 40, 49, 50, 59, 60, 69, 70, 79,
+      80, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99};
   sycl_queue.submit([&](sycl::handler& cgh) {
     sycl::local_accessor<float, 1> smem(sycl::range<1>(4 * C + se_k), cgh);
     cgh.parallel_for(
@@ -2233,11 +2240,39 @@ void fusedSE_SkipAct_Fp16_NHWC_Fast(sycl::half* output, const sycl::half* skip,
           const auto* sk4 =
               reinterpret_cast<const sycl::half4*>(skip) + (n * 64 * c4);
           auto* out4 = reinterpret_cast<sycl::half4*>(output) + (n * 64 * c4);
+          const int b16 = n >> 4;
+          const int bl = n & 15;
+          const size_t b16_base = static_cast<size_t>(b16) * 100 * c4;
           for (int j = 0; j < 16; ++j) {
-            const int idx = (hw0 + j) * c4 + vc;
+            const int hw = hw0 + j;
+            const int idx = hw * c4 + vc;
             const sycl::float4 y =
                 sk4[idx].convert<float>() + loc[j].convert<float>() * vsc + vsh;
-            out4[idx] = activateFloat4CompileTime<kAct>(y).convert<sycl::half>();
+            const sycl::float4 act_y = activateFloat4CompileTime<kAct>(y);
+            out4[idx] = act_y.convert<sycl::half>();
+            if constexpr (kQuantB16) {
+              const int r = (hw >> 3) + 1;
+              const int c = (hw & 7) + 1;
+              const sycl::float4 qf = sycl::clamp(
+                  sycl::rint(act_y * next_inv_scale + next_fzp),
+                  sycl::float4(0.0f), sycl::float4(255.0f));
+              const sycl::uchar4 qu =
+                  qf.convert<uint8_t>() ^ sycl::uchar4(0x80u);
+              const int32_t pk = sycl::bit_cast<int32_t>(qu);
+              const size_t dst_off =
+                  ((b16_base + static_cast<size_t>(r * 10 + c) * c4 + vc) * 16) +
+                  bl;
+              next_b16_s8[dst_off] = pk;
+            }
+          }
+          if constexpr (kQuantB16) {
+            // 4 chunks x 9 border positions = all 36 border positions.
+            for (int m = 0; m < 9; ++m) {
+              const int bp = kBorderIdx[chunk * 9 + m];
+              const size_t dst_off =
+                  ((b16_base + static_cast<size_t>(bp) * c4 + vc) * 16) + bl;
+              next_b16_s8[dst_off] = next_pad_i32;
+            }
           }
         });
   });
@@ -2472,19 +2507,33 @@ void fusedSE_SkipAct_NHWC(DataType* output, const DataType* skip,
                           const DataType* conv2_out, const float* w1_t,
                           const float* b1, const float* w2_t, const float* b2,
                           int N, int C, int se_k, ActivationFunction act,
-                          sycl::queue& sycl_queue) {
+                          sycl::queue& sycl_queue, int32_t* next_b16_s8,
+                          float next_inv_scale, int next_zp,
+                          int32_t next_pad_i32) {
   if constexpr (std::is_same<DataType, sycl::half>::value) {
     if ((C & 3) == 0 && C <= 256 && se_k <= C) {
       if (act == ACTIVATION_RELU) {
-        fusedSE_SkipAct_Fp16_NHWC_Fast<ACTIVATION_RELU>(
-            output, skip, conv2_out, w1_t, b1, w2_t, b2, N, C, se_k,
-            sycl_queue);
+        if (next_b16_s8 != nullptr) {
+          fusedSE_SkipAct_Fp16_NHWC_Fast<ACTIVATION_RELU, true>(
+              output, skip, conv2_out, w1_t, b1, w2_t, b2, N, C, se_k,
+              sycl_queue, next_b16_s8, next_inv_scale, next_zp, next_pad_i32);
+        } else {
+          fusedSE_SkipAct_Fp16_NHWC_Fast<ACTIVATION_RELU, false>(
+              output, skip, conv2_out, w1_t, b1, w2_t, b2, N, C, se_k,
+              sycl_queue, nullptr, 0.0f, 0, 0);
+        }
         return;
       }
       if (act == ACTIVATION_MISH) {
-        fusedSE_SkipAct_Fp16_NHWC_Fast<ACTIVATION_MISH>(
-            output, skip, conv2_out, w1_t, b1, w2_t, b2, N, C, se_k,
-            sycl_queue);
+        if (next_b16_s8 != nullptr) {
+          fusedSE_SkipAct_Fp16_NHWC_Fast<ACTIVATION_MISH, true>(
+              output, skip, conv2_out, w1_t, b1, w2_t, b2, N, C, se_k,
+              sycl_queue, next_b16_s8, next_inv_scale, next_zp, next_pad_i32);
+        } else {
+          fusedSE_SkipAct_Fp16_NHWC_Fast<ACTIVATION_MISH, false>(
+              output, skip, conv2_out, w1_t, b1, w2_t, b2, N, C, se_k,
+              sycl_queue, nullptr, 0.0f, 0, 0);
+        }
         return;
       }
     }
@@ -2612,11 +2661,14 @@ template void transposeNHWCtoNCHW_Int8Tower<sycl::half>(
 template void fusedSE_SkipAct_NHWC<float>(
     float* output, const float* skip, const float* conv2_out, const float* w1_t,
     const float* b1, const float* w2_t, const float* b2, int N, int C, int se_k,
-    ActivationFunction act, sycl::queue& sycl_queue);
+    ActivationFunction act, sycl::queue& sycl_queue, int32_t* next_b16_s8,
+    float next_inv_scale, int next_zp, int32_t next_pad_i32);
 template void fusedSE_SkipAct_NHWC<sycl::half>(
     sycl::half* output, const sycl::half* skip, const sycl::half* conv2_out,
     const float* w1_t, const float* b1, const float* w2_t, const float* b2,
-    int N, int C, int se_k, ActivationFunction act, sycl::queue& sycl_queue);
+    int N, int C, int se_k, ActivationFunction act, sycl::queue& sycl_queue,
+    int32_t* next_b16_s8, float next_inv_scale, int next_zp,
+    int32_t next_pad_i32);
 
 template void addSkipAct_NHWC<float>(float* output, const float* skip,
                                      const float* conv2_out, int total_elems,

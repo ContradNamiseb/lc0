@@ -581,7 +581,7 @@ class Int8ResidualTower : public BaseLayer<DataType> {
                     int num_filters, ActivationFunction act,
                     sycl::queue& sycl_queue,
                     const BaseWeights::ConvBlock* input_conv = nullptr,
-                    float plane109_scale = 1.0f);
+                    float plane109_scale = 1.0f, bool use_esimd_dp4a = false);
   ~Int8ResidualTower();
 
   void Eval(int N, DataType* output, const DataType* input,
