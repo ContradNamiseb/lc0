@@ -168,7 +168,7 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   smolgen_transposed_ =
       smolgen_transposed_int >= 0
           ? (smolgen_transposed_int != 0)
-          : options.GetOrDefault<bool>("smolgen_transposed", false);
+          : options.GetOrDefault<bool>("smolgen_transposed", true);
   const int fuse_act_int = options.GetOrDefault<int>("fuse_act", -1);
   fuse_act_ = fuse_act_int >= 0 ? (fuse_act_int != 0)
                                 : options.GetOrDefault<bool>("fuse_act", true);
@@ -580,7 +580,7 @@ class DirectMlNetwork : public Network {
   int num_res_layers_ = 0;
   int num_filters_ = 0;
   int max_batch_size_ = 256;
-  int min_batch_size_ = 4;
+  int min_batch_size_ = 1;
   // CUDA-graph analogue: record one command list per (io, batch size) and
   // replay it, instead of re-recording ~24 dispatches + rebinds per eval.
   // Backend option capture=false restores the per-eval recording path.
@@ -672,8 +672,7 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   max_batch_size_ = std::min(1024, std::max(1, options.GetOrDefault<int>(
                                             "max_batch", 256)));
   min_batch_size_ = std::clamp(
-      options.GetOrDefault<int>("min_batch", std::min(4, max_batch_size_)), 1,
-      max_batch_size_);
+      options.GetOrDefault<int>("min_batch", 1), 1, max_batch_size_);
   // Type-tolerant read (thread 19 step-1.5 follow-up): AddSubdictFromString
   // infers the type from the value, so "-o capture=0" lands as an INTEGER
   // while "-o capture=false" lands as a boolean -- and an unread entry of

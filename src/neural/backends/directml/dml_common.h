@@ -437,9 +437,9 @@ class DmlDeviceContext {
   // When true, MHA uses DML_OPERATOR_MULTIHEAD_ATTENTION1 and skips the
   // head-split/merge shader passes (opt-in; requires DML_FEATURE_LEVEL_6_3).
   bool fused_mha() const { return fused_mha_; }
-  // When true, the shared Smolgen bias table is uploaded already transposed
-  // to [gen, 4096] so the final small-M Gemm runs with TRANSFORM_NONE
-  // instead of reading the [4096, gen] table through TRANSFORM_TRANSPOSE.
+  // When true (default on), the shared Smolgen bias table is uploaded already
+  // transposed to [gen, 4096] so the final small-M Gemm runs with
+  // TRANSFORM_NONE instead of reading [4096, gen] through TRANSFORM_TRANSPOSE.
   bool smolgen_transposed() const { return smolgen_transposed_; }
   // When true, supported activations are fused into the producing
   // Gemm/Conv/Add node instead of being separate elementwise dispatches.
@@ -463,7 +463,8 @@ class DmlDeviceContext {
   // fully serial submit+wait path.
   bool pipeline() const { return pipeline_; }
   // `fused_se` (default on) replaces the SE/residual/activation DML tail on
-  // qualifying Mish residual blocks (C=192, N>=8) with shaders/se_tail.hlsl.
+  // qualifying residual blocks (C=192 Mish N>=8, C=128 ReLU N>=32) with
+  // shaders/se_tail.hlsl.
   bool fused_se() const { return fused_se_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
@@ -578,7 +579,7 @@ class DmlDeviceContext {
   bool meta_commands_ = true;
   bool pack_weights_ = false;
   bool fused_mha_ = false;
-  bool smolgen_transposed_ = false;
+  bool smolgen_transposed_ = true;
   bool fuse_act_ = true;
   bool conv_nhwc_ = false;
   bool head_overlap_ = true;
