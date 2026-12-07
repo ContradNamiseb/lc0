@@ -466,6 +466,10 @@ class DmlDeviceContext {
   // qualifying residual blocks (C=192 Mish N>=8, C=128 ReLU N>=32) with
   // shaders/se_tail.hlsl.
   bool fused_se() const { return fused_se_; }
+  // `dp4a_int8` (opt-in, default off) runs W8A8 residual conv3x3 blocks via
+  // custom SM 6.4 HLSL dot4add_i8packed kernels (shaders/dp4a_conv3x3.hlsl).
+  bool dp4a_int8() const { return dp4a_int8_; }
+  bool supports_sm64() const { return supports_sm64_; }
 
   // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
   // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
@@ -585,6 +589,8 @@ class DmlDeviceContext {
   bool head_overlap_ = true;
   bool pipeline_ = true;
   bool fused_se_ = true;
+  bool dp4a_int8_ = false;
+  bool supports_sm64_ = false;
   int res_chain_ = 1;
   int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;

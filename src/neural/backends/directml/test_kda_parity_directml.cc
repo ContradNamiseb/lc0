@@ -3128,6 +3128,7 @@ TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
   }
   const std::vector<std::pair<std::string, std::string>> pairs = {
       {"attention_preprocess", "attention_preprocess_shader_source.h"},
+      {"dp4a_conv3x3", "dp4a_conv3x3_shader_source.h"},
       {"kda_local_conv", "kda_local_conv_shader_source.h"},
       {"kda_recurrence", "kda_recurrence_shader_source.h"},
       {"kda_rms_gate", "kda_rms_gate_shader_source.h"},

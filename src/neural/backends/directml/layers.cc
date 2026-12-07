@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "neural/backends/directml/attention_preprocess_shader_source.h"
+#include "neural/backends/directml/dp4a_conv3x3_shader_source.h"
 #include "neural/backends/directml/kda_local_conv_shader_source.h"
 #include "neural/backends/directml/kda_recurrence_shader_source.h"
 #include "neural/backends/directml/kda_rms_gate_shader_source.h"
@@ -683,13 +684,13 @@ std::wstring ToWide(const std::string& text) {
   return std::wstring(text.begin(), text.end());
 }
 
-// Compiles one entry point to DXIL (cs_6_0). Returns null and fills
-// `error` on failure; the caller falls back to FXC.
+// Compiles one entry point to DXIL (`target`, default cs_6_0). Returns null
+// and fills `error` on failure; the caller falls back to FXC or throws.
 ComPtr<ID3DBlob> CompileWithDxc(
     const char* source, size_t source_len, const char* filename,
     const char* entry_point, bool debug,
     const std::vector<std::pair<std::string, std::string>>& macros,
-    std::string* error) {
+    std::string* error, const wchar_t* target = L"cs_6_0") {
   DxcCreateInstanceProc create = DxcCreateInstanceFn();
   if (!create) {
     *error = "dxcompiler.dll is not available";
@@ -713,7 +714,7 @@ ComPtr<ID3DBlob> CompileWithDxc(
   buffer.Encoding = DXC_CP_UTF8;
 
   std::vector<std::wstring> arg_storage = {
-      L"-T", L"cs_6_0", L"-E", ToWide(entry_point), L"-HV", L"2018"};
+      L"-T", target, L"-E", ToWide(entry_point), L"-HV", L"2018"};
   arg_storage.push_back(debug ? L"-Od" : L"-O3");
   for (const auto& m : macros) {
     std::wstring def = L"-D" + ToWide(m.first) + L"=" + ToWide(m.second);
@@ -1053,6 +1054,45 @@ ComPtr<ID3DBlob> CompileHlsl(
   flight->done_cv.notify_all();
 
   if (failed) throw Exception(message);
+  return shader;
+}
+
+ComPtr<ID3DBlob> CompileHlslSm64(
+    const char* source, size_t source_len, const char* filename,
+    const char* entry_point,
+    const std::vector<std::pair<std::string, std::string>>& defines) {
+  const bool debug_build =
+#ifndef NDEBUG
+      true;
+#else
+      false;
+#endif
+  const uint32_t flags = debug_build ? 1u : 0u;
+  const std::string key = shader_cache::MakeKey(
+      source, source_len, filename, entry_point, "cs_6_4", flags, defines);
+  {
+    std::lock_guard<std::mutex> lock(*shader_cache_mutex);
+    auto it = completed_blobs->find(key);
+    if (it != completed_blobs->end()) {
+      ++shader_cache_hits;
+      return it->second;
+    }
+    ++shader_cache_attempts;
+  }
+  std::string dxc_error;
+  ComPtr<ID3DBlob> shader =
+      CompileWithDxc(source, source_len, filename, entry_point, debug_build,
+                     defines, &dxc_error, L"cs_6_4");
+  if (!shader) {
+    throw Exception(std::string("Failed to compile SM 6.4 shader ") + filename +
+                    ":" + entry_point + ": " + dxc_error);
+  }
+  {
+    std::lock_guard<std::mutex> lock(*shader_cache_mutex);
+    if (completed_blobs->size() < kMaxShaderCacheEntries) {
+      (*completed_blobs)[key] = shader;
+    }
+  }
   return shader;
 }
 
@@ -1890,6 +1930,102 @@ void SeTailLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->ResourceBarrier(1, &barrier);
 }
 
+struct Dp4aParamsConstants {
+  uint32_t batch;
+  float inv_scale;
+  uint32_t zp;
+  uint32_t s_pad_u32;
+};
+
+Dp4aConv3x3Layer::Dp4aConv3x3Layer(ID3D12Device* device, uint32_t channels,
+                                   ActivationFunction activation)
+    : channels_(channels), device_(device) {
+  std::vector<std::pair<std::string, std::string>> defines = {
+      {"CHANNELS_", std::to_string(channels)}};
+  if (activation == ACTIVATION_MISH) {
+    defines.emplace_back("MISH_ACTIVATION", "1");
+  }
+  ComPtr<ID3DBlob> q_shader = CompileHlslSm64(
+      kDp4aConv3x3ShaderSource, sizeof(kDp4aConv3x3ShaderSource) - 1,
+      "dp4a_conv3x3.hlsl", "QuantizeNchwToPaddedNhwcI8", defines);
+  ComPtr<ID3DBlob> c1_shader = CompileHlslSm64(
+      kDp4aConv3x3ShaderSource, sizeof(kDp4aConv3x3ShaderSource) - 1,
+      "dp4a_conv3x3.hlsl", "Dp4aConv3x3Requant", defines);
+  ComPtr<ID3DBlob> c2_shader = CompileHlslSm64(
+      kDp4aConv3x3ShaderSource, sizeof(kDp4aConv3x3ShaderSource) - 1,
+      "dp4a_conv3x3.hlsl", "Dp4aConv3x3FloatNchw", defines);
+
+  quant_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(Dp4aParamsConstants) / 4, 0, 2);
+  quant_pso_ = CreateComputePso(device_.Get(), quant_root_signature_.Get(),
+                                q_shader.Get());
+
+  conv_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(Dp4aParamsConstants) / 4, 0, 4);
+  conv1_pso_ = CreateComputePso(device_.Get(), conv_root_signature_.Get(),
+                                c1_shader.Get());
+  conv2_pso_ = CreateComputePso(device_.Get(), conv_root_signature_.Get(),
+                                c2_shader.Get());
+}
+
+void Dp4aConv3x3Layer::RecordQuantize(ID3D12GraphicsCommandList* command_list,
+                                      uint32_t batch, DmlPtr src_nchw,
+                                      DmlPtr dst_nhwc_i8, float inv_scale,
+                                      uint32_t zp, uint32_t s_pad_u32) {
+  Dp4aParamsConstants constants{batch, inv_scale, zp, s_pad_u32};
+  command_list->SetComputeRootSignature(quant_root_signature_.Get());
+  command_list->SetPipelineState(quant_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(Dp4aParamsConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, src_nchw.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, dst_nhwc_i8.GpuVA());
+  command_list->Dispatch(channels_ / 64u, batch, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aConv3x3Layer::RecordConv1Requant(
+    ID3D12GraphicsCommandList* command_list, uint32_t batch, DmlPtr src_nhwc_i8,
+    DmlPtr weights_i8, DmlPtr scale_bias, DmlPtr dst_nhwc_i8,
+    float out_inv_scale, uint32_t out_zp, uint32_t out_s_pad_u32) {
+  Dp4aParamsConstants constants{batch, out_inv_scale, out_zp, out_s_pad_u32};
+  command_list->SetComputeRootSignature(conv_root_signature_.Get());
+  command_list->SetPipelineState(conv1_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(Dp4aParamsConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, src_nhwc_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, weights_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, dst_nhwc_i8.GpuVA());
+  command_list->Dispatch(channels_ / 64u, batch, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aConv3x3Layer::RecordConv2Float(ID3D12GraphicsCommandList* command_list,
+                                        uint32_t batch, DmlPtr src_nhwc_i8,
+                                        DmlPtr weights_i8, DmlPtr scale_bias,
+                                        DmlPtr dst_nchw) {
+  Dp4aParamsConstants constants{batch, 0.0f, 0u, 0u};
+  command_list->SetComputeRootSignature(conv_root_signature_.Get());
+  command_list->SetPipelineState(conv2_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(Dp4aParamsConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, src_nhwc_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, weights_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, dst_nchw.GpuVA());
+  command_list->Dispatch(channels_ / 64u, batch, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
 struct LayerNormConstants {
   uint32_t rows;
   uint32_t channels;
@@ -2414,10 +2550,77 @@ static dml::Expression AppendResidualBlockExpr(
   return out;
 }
 
+namespace {
+
+void PackConv3x3Int8ForDp4a(const BaseWeights::ConvBlock& conv, uint32_t C,
+                            DmlWeightUploader& uploader, DmlPtr* out_weights,
+                            DmlPtr* out_scale_bias, float* out_inv_scale,
+                            uint32_t* out_zp, uint32_t* out_s_pad) {
+  const uint32_t c4 = C / 4u;
+  std::vector<uint32_t> packed(9u * c4 * C, 0u);
+  std::vector<float> sb(2u * C, 0.0f);
+  const int zp = static_cast<int>(conv.act_zp);
+
+  for (uint32_t co = 0; co < C; ++co) {
+    const int8_t* row = conv.weights_i8.data() + static_cast<size_t>(co) * C * 9;
+    int32_t w_sum = 0;
+    for (uint32_t k = 0; k < C * 9u; ++k) w_sum += static_cast<int32_t>(row[k]);
+    const float eff_scale = conv.act_scale * conv.w_scales[co];
+    const float eff_bias =
+        conv.biases[co] +
+        eff_scale * static_cast<float>(128 - zp) * static_cast<float>(w_sum);
+    sb[2u * co + 0u] = eff_scale;
+    sb[2u * co + 1u] = eff_bias;
+
+    for (uint32_t tap = 0; tap < 9u; ++tap) {
+      for (uint32_t k4 = 0; k4 < c4; ++k4) {
+        const uint8_t b0 = static_cast<uint8_t>(row[(k4 * 4u + 0u) * 9u + tap]);
+        const uint8_t b1 = static_cast<uint8_t>(row[(k4 * 4u + 1u) * 9u + tap]);
+        const uint8_t b2 = static_cast<uint8_t>(row[(k4 * 4u + 2u) * 9u + tap]);
+        const uint8_t b3 = static_cast<uint8_t>(row[(k4 * 4u + 3u) * 9u + tap]);
+        const uint32_t word = static_cast<uint32_t>(b0) |
+                              (static_cast<uint32_t>(b1) << 8) |
+                              (static_cast<uint32_t>(b2) << 16) |
+                              (static_cast<uint32_t>(b3) << 24);
+        packed[(k4 * 9u + tap) * C + co] = word;
+      }
+    }
+  }
+
+  *out_weights = uploader.AddRaw(packed.data(), packed.size() * sizeof(uint32_t));
+  *out_scale_bias = uploader.AddRaw(sb.data(), sb.size() * sizeof(float));
+  *out_inv_scale = 1.0f / conv.act_scale;
+  *out_zp = static_cast<uint32_t>(zp);
+  const uint32_t pad_byte = static_cast<uint32_t>(zp ^ 128);
+  *out_s_pad = pad_byte * 0x01010101u;
+}
+
+}  // namespace
+
+template <typename DataType>
+void ResidualBlock<DataType>::MaybeInitDp4a(int C,
+                                            ActivationFunction activation,
+                                            DmlDeviceContext& ctx) {
+  if constexpr (std::is_same<DataType, float>::value) {
+    if (ctx.dp4a_int8() && ctx.supports_sm64() && DxcAvailable() &&
+        blocks_.size() == 1 && blocks_[0].has_dp4a && blocks_[0].has_se &&
+        blocks_[0].se_k > 0 && !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+        (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU)) {
+      dp4a_ = std::make_unique<Dp4aConv3x3Layer>(
+          ctx.device(), static_cast<uint32_t>(C), activation);
+      se_tail_ = std::make_unique<SeTailLayer>(
+          ctx.device(), static_cast<uint32_t>(C),
+          static_cast<uint32_t>(blocks_[0].se_k), activation, false);
+      dp4a_int8_ = true;
+    }
+  }
+}
+
 template <typename DataType>
 void ResidualBlock<DataType>::MaybeInitSeTail(int C,
                                               ActivationFunction activation,
                                               DmlDeviceContext& ctx) {
+  if (dp4a_int8_) return;
   if constexpr (std::is_same<DataType, float>::value) {
     // T79 C=192 Mish keeps the N>=8 kernel. T74 C=128 ReLU wins at
     // B=32/64 but is unstable at B=8, so its kernel starts at N>=32.
@@ -2443,10 +2646,28 @@ ResidualBlock<DataType>::ResidualBlock(
   BlockWeights blk;
   blk.has_se = weights.has_se;
   blk.se_k = se_k;
-  blk.conv1_w = uploader.Add(weights.conv1.weights);
-  blk.conv1_b = uploader.Add(weights.conv1.biases);
-  blk.conv2_w = uploader.Add(weights.conv2.weights);
-  blk.conv2_b = uploader.Add(weights.conv2.biases);
+  const bool can_dp4a =
+      std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
+      ctx.supports_sm64() && DxcAvailable() && blk.has_se && se_k > 0 &&
+      !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+      (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU) &&
+      weights.conv1.has_int8 && weights.conv2.has_int8 &&
+      weights.conv1.weights_i8.size() == static_cast<size_t>(C) * C * 9 &&
+      weights.conv2.weights_i8.size() == static_cast<size_t>(C) * C * 9;
+  if (can_dp4a) {
+    blk.has_dp4a = true;
+    PackConv3x3Int8ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
+                           &blk.conv1_w_i8, &blk.conv1_sb, &blk.conv1_inv_scale,
+                           &blk.conv1_zp, &blk.conv1_s_pad);
+    PackConv3x3Int8ForDp4a(weights.conv2, static_cast<uint32_t>(C), uploader,
+                           &blk.conv2_w_i8, &blk.conv2_sb, &blk.conv2_inv_scale,
+                           &blk.conv2_zp, &blk.conv2_s_pad);
+  } else {
+    blk.conv1_w = uploader.Add(weights.conv1.weights);
+    blk.conv1_b = uploader.Add(weights.conv1.biases);
+    blk.conv2_w = uploader.Add(weights.conv2.weights);
+    blk.conv2_b = uploader.Add(weights.conv2.biases);
+  }
   if (blk.has_se) {
     blk.se_w1 = uploader.Add(weights.se.w1);
     blk.se_b1 = uploader.Add(weights.se.b1);
@@ -2454,6 +2675,7 @@ ResidualBlock<DataType>::ResidualBlock(
     blk.se_b2 = uploader.Add(weights.se.b2);
   }
   blocks_.push_back(std::move(blk));
+  MaybeInitDp4a(C, activation, ctx);
   MaybeInitSeTail(C, activation, ctx);
 }
 
@@ -2470,10 +2692,30 @@ ResidualBlock<DataType>::ResidualBlock(
     BlockWeights blk;
     blk.has_se = weights.has_se;
     blk.se_k = weights.has_se ? static_cast<int>(weights.se.w1.size() / C) : 0;
-    blk.conv1_w = uploader.Add(weights.conv1.weights);
-    blk.conv1_b = uploader.Add(weights.conv1.biases);
-    blk.conv2_w = uploader.Add(weights.conv2.weights);
-    blk.conv2_b = uploader.Add(weights.conv2.biases);
+    const bool can_dp4a =
+        count == 1 && std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
+        ctx.supports_sm64() && DxcAvailable() && blk.has_se && blk.se_k > 0 &&
+        !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+        (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU) &&
+        weights.conv1.has_int8 && weights.conv2.has_int8 &&
+        weights.conv1.weights_i8.size() == static_cast<size_t>(C) * C * 9 &&
+        weights.conv2.weights_i8.size() == static_cast<size_t>(C) * C * 9;
+    if (can_dp4a) {
+      blk.has_dp4a = true;
+      PackConv3x3Int8ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
+                             &blk.conv1_w_i8, &blk.conv1_sb,
+                             &blk.conv1_inv_scale, &blk.conv1_zp,
+                             &blk.conv1_s_pad);
+      PackConv3x3Int8ForDp4a(weights.conv2, static_cast<uint32_t>(C), uploader,
+                             &blk.conv2_w_i8, &blk.conv2_sb,
+                             &blk.conv2_inv_scale, &blk.conv2_zp,
+                             &blk.conv2_s_pad);
+    } else {
+      blk.conv1_w = uploader.Add(weights.conv1.weights);
+      blk.conv1_b = uploader.Add(weights.conv1.biases);
+      blk.conv2_w = uploader.Add(weights.conv2.weights);
+      blk.conv2_b = uploader.Add(weights.conv2.biases);
+    }
     if (blk.has_se) {
       blk.se_w1 = uploader.Add(weights.se.w1);
       blk.se_b1 = uploader.Add(weights.se.b1);
@@ -2482,11 +2724,13 @@ ResidualBlock<DataType>::ResidualBlock(
     }
     blocks_.push_back(std::move(blk));
   }
+  MaybeInitDp4a(C, activation, ctx);
   MaybeInitSeTail(C, activation, ctx);
 }
 
 template <typename DataType>
 void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
+  if (dp4a_int8_) return;
   if (compiled_.count(N)) return;
   const uint32_t C = static_cast<uint32_t>(this->C);
   const size_t elem = sizeof(DataType);
@@ -2518,6 +2762,28 @@ template <typename DataType>
 void ResidualBlock<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                    DmlPtr input2, DmlPtr scratch,
                                    size_t scratch_size, DmlExecScope& scope) {
+  if (dp4a_int8_) {
+    const auto& blk = blocks_[0];
+    const uint32_t batch = static_cast<uint32_t>(N);
+    // 1. Quantize FP32 NCHW input -> padded signed-int8 NHWC in input2.
+    dp4a_->RecordQuantize(scope.list(), batch, input, input2,
+                          blk.conv1_inv_scale, blk.conv1_zp, blk.conv1_s_pad);
+    ProfileStage("dp4a_quant", scope);
+    // 2. Conv1 DP4A + act + requant -> padded signed-int8 NHWC in output.
+    dp4a_->RecordConv1Requant(scope.list(), batch, input2, blk.conv1_w_i8,
+                              blk.conv1_sb, output, blk.conv2_inv_scale,
+                              blk.conv2_zp, blk.conv2_s_pad);
+    ProfileStage("dp4a_conv1", scope);
+    // 3. Conv2 DP4A -> FP32 NCHW h2 in input2.
+    dp4a_->RecordConv2Float(scope.list(), batch, output, blk.conv2_w_i8,
+                            blk.conv2_sb, input2);
+    ProfileStage("dp4a_conv2", scope);
+    // 4. Fused SE + skip(input) + act -> FP32 NCHW output.
+    se_tail_->Record(scope.list(), batch, input2, input, blk.se_w1, blk.se_b1,
+                     blk.se_w2, blk.se_b2, output);
+    ProfileStage("dp4a_se", scope);
+    return;
+  }
   if (fused_se_ && N >= fused_se_min_batch_) {
     // Split after conv2: the graph writes h2 into the spare tensor slot,
     // then the fused SE/residual kernel consumes h2 + skip and writes the

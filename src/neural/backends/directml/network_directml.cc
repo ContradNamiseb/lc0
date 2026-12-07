@@ -189,6 +189,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   fused_se_ = fused_se_int >= 0
                   ? (fused_se_int != 0)
                   : options.GetOrDefault<bool>("fused_se", true);
+  const int dp4a_int8_int = options.GetOrDefault<int>("dp4a_int8", -1);
+  dp4a_int8_ = dp4a_int8_int >= 0
+                   ? (dp4a_int8_int != 0)
+                   : options.GetOrDefault<bool>("dp4a_int8", false);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
@@ -285,6 +289,14 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
       "D3D12CreateDevice");
   // #835 stage 7: everything a capture tool can name, we name.
   detail::SetDebugName(device_.Get(), "lczero-dml-device");
+  {
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_4};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm,
+                                               sizeof(sm))) &&
+        sm.HighestShaderModel >= D3D_SHADER_MODEL_6_4) {
+      supports_sm64_ = true;
+    }
+  }
   if (dred_enabled_) {
     // Post-hoc DRED data is read from the DEVICE, but only populated if the
     // settings were forced before creation.

@@ -380,6 +380,7 @@ class ConvLayer : public BaseLayer<DataType> {
 };
 
 class SeTailLayer;
+class Dp4aConv3x3Layer;
 
 // One SE-ResNet block: conv1 + act, conv2, optional squeeze-excite, then
 // act(h2 + x). Mirrors the SYCL/CUDA ResidualBlock as one fused graph.
@@ -393,6 +394,15 @@ class ResidualBlock : public BaseLayer<DataType> {
     int se_k = 0;
     DmlPtr conv1_w, conv1_b, conv2_w, conv2_b;
     DmlPtr se_w1, se_b1, se_w2, se_b2;
+    // Optional SM 6.4 DP4A INT8 payload for single-block W8A8 residual convs.
+    bool has_dp4a = false;
+    DmlPtr conv1_w_i8, conv1_sb, conv2_w_i8, conv2_sb;
+    float conv1_inv_scale = 0.0f;
+    uint32_t conv1_zp = 0;
+    uint32_t conv1_s_pad = 0;
+    float conv2_inv_scale = 0.0f;
+    uint32_t conv2_zp = 0;
+    uint32_t conv2_s_pad = 0;
   };
 
   ResidualBlock(BaseLayer<DataType>* ip, int C,
@@ -408,18 +418,22 @@ class ResidualBlock : public BaseLayer<DataType> {
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "res-block"; }
   bool CompiledForBatch(int N) const override {
-    return compiled_.count(N) != 0;
+    return dp4a_int8_ || compiled_.count(N) != 0;
   }
 
  private:
   void MaybeInitSeTail(int C, ActivationFunction activation,
                        DmlDeviceContext& ctx);
+  void MaybeInitDp4a(int C, ActivationFunction activation,
+                     DmlDeviceContext& ctx);
   const ActivationFunction act_;
   std::vector<BlockWeights> blocks_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
   bool fused_se_ = false;
   int fused_se_min_batch_ = 8;
+  bool dp4a_int8_ = false;
   std::unique_ptr<SeTailLayer> se_tail_;
+  std::unique_ptr<Dp4aConv3x3Layer> dp4a_;
 };
 
 // The attention-body "embedding stage": NHWC conversion + positional-encoding
@@ -813,6 +827,36 @@ class SeTailLayer {
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12RootSignature> root_signature_;
   ComPtr<ID3D12PipelineState> pso_;
+};
+
+// SM 6.4 DP4A INT8 3x3 convolution dispatcher (shaders/dp4a_conv3x3.hlsl).
+// Runs quantize (FP32 NCHW -> padded int8 NHWC), conv1 (DP4A + act + requant
+// -> padded int8 NHWC), and conv2 (DP4A -> FP32 NCHW).
+class Dp4aConv3x3Layer {
+ public:
+  Dp4aConv3x3Layer(ID3D12Device* device, uint32_t channels,
+                   ActivationFunction activation);
+
+  void RecordQuantize(ID3D12GraphicsCommandList* command_list, uint32_t batch,
+                      DmlPtr src_nchw, DmlPtr dst_nhwc_i8, float inv_scale,
+                      uint32_t zp, uint32_t s_pad_u32);
+  void RecordConv1Requant(ID3D12GraphicsCommandList* command_list,
+                          uint32_t batch, DmlPtr src_nhwc_i8, DmlPtr weights_i8,
+                          DmlPtr scale_bias, DmlPtr dst_nhwc_i8,
+                          float out_inv_scale, uint32_t out_zp,
+                          uint32_t out_s_pad_u32);
+  void RecordConv2Float(ID3D12GraphicsCommandList* command_list, uint32_t batch,
+                        DmlPtr src_nhwc_i8, DmlPtr weights_i8,
+                        DmlPtr scale_bias, DmlPtr dst_nchw);
+
+ private:
+  uint32_t channels_ = 0;
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> quant_root_signature_;
+  ComPtr<ID3D12PipelineState> quant_pso_;
+  ComPtr<ID3D12RootSignature> conv_root_signature_;
+  ComPtr<ID3D12PipelineState> conv1_pso_;
+  ComPtr<ID3D12PipelineState> conv2_pso_;
 };
 
 // Fused layer normalization (shaders/layer_norm.hlsl):
