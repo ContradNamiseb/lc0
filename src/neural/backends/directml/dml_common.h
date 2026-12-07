@@ -471,12 +471,6 @@ class DmlDeviceContext {
   bool dp4a_int8() const { return dp4a_int8_; }
   bool supports_sm64() const { return supports_sm64_; }
 
-  // EU/SM-equivalent estimate for the selected adapter, for the CUDA-style
-  // "2 * compute units" mini-batch heuristic. D3D12/DXGI exposes NO
-  // compute-unit count, so this is estimated in Init from the adapter
-  // description string -- the only adapter-class signal DXGI gives. Class
-  // medians, not specs; callers should clamp to their own batch window.
-  int EstimatedComputeUnits() const { return eu_estimate_; }
   IDMLCommandRecorder* recorder() const { return recorder_.Get(); }
   ID3D12CommandQueue* queue() const { return queue_.Get(); }
   DmlDescriptorPool& descriptors() { return descriptors_; }
@@ -592,7 +586,6 @@ class DmlDeviceContext {
   bool dp4a_int8_ = false;
   bool supports_sm64_ = false;
   int res_chain_ = 1;
-  int eu_estimate_ = 64;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;
   ComPtr<ID3D12Device> device_;

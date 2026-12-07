@@ -219,29 +219,6 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                     std::to_string(gpu_id) + ").");
   }
 
-  // EU/SM-equivalent estimate from the adapter name (see
-  // EstimatedComputeUnits()): DXGI exposes no compute-unit count, so the
-  // name is the only class signal. Class medians, order matters (the more
-  // specific "iris xe"/"arc" checks precede the generic "iris"/"uhd").
-  {
-    DXGI_ADAPTER_DESC1 desc;
-    adapter_->GetDesc1(&desc);
-    std::string low;
-    for (wchar_t c : std::wstring(desc.Description)) {
-      low += static_cast<char>(std::towlower(c));
-    }
-    if (low.find("iris xe") != std::string::npos ||
-        low.find("arc") != std::string::npos) {
-      eu_estimate_ = 96;   // Xe / Arc class: 80-128 EUs
-    } else if (low.find("iris") != std::string::npos) {
-      eu_estimate_ = 64;   // older Iris Plus/Pro class: 40-72
-    } else if (low.find("uhd") != std::string::npos) {
-      eu_estimate_ = 32;   // UHD class: 8-48
-    } else {
-      eu_estimate_ = 64;   // discrete / unknown: mid-range default
-    }
-  }
-
   // #835 stage 8: debug layer + DRED take effect at device CREATION, so they
   // must be requested before D3D12CreateDevice -- and they are off unless the
   // environment asks (zero cost on normal runs). DRED breadcrumbs make a
@@ -504,16 +481,12 @@ class DirectMlNetwork : public Network {
   const NetworkCapabilities& GetCapabilities() const override {
     return capabilities_;
   }
+  // Search adds +1 for non-CPU backends (suggested_num_search_threads + 1),
+  // so returning 1 gives 2 default search threads to feed the 2-slot pipeline.
   int GetThreads() const override { return 1; }
   bool IsCpu() const override { return false; }
   int GetMiniBatchSize() const override {
-    // CUDA's "2 * SM count" heuristic, D3D12 edition: DXGI has no
-    // compute-unit query, so ctx_ estimates EU-equivalents from the adapter
-    // name at Init (class medians -- see EstimatedComputeUnits()). Clamped
-    // into this backend's configured [min,max] batch window; the batch
-    // ladder still rounds actual sizes to its rungs.
-    return std::clamp(2 * ctx_.EstimatedComputeUnits(), min_batch_size_,
-                      max_batch_size_);
+    return std::clamp(80, min_batch_size_, max_batch_size_);
   }
   int GetPreferredBatchStep() const override { return 1; }
   std::unique_ptr<NetworkComputation> NewComputation() override;
@@ -556,8 +529,8 @@ class DirectMlNetwork : public Network {
   // batch up to a rung that was never compiled would try to compile after
   // dispatch and fail. Keeping one definition is what makes that
   // impossible -- they were two separate literal lists before.
-  std::array<int, 15> BatchLadder() const {
-    return {min_batch_size_, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192,
+  std::array<int, 16> BatchLadder() const {
+    return {min_batch_size_, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 192,
             256, max_batch_size_};
   }
   void FlushWeights(DmlWeightUploader& uploader);
