@@ -800,7 +800,9 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
       // EvalMha/mha_qkv_compiled_/mha_attn_compiled_ in layers.cc), not
       // native elem -- scale by scale_rec like every other FP32-boundary
       // term above. A no-op in the fp32 network (scale_rec == 1 there).
-      need = 8 * d_model * scale_rec;
+      const uint64_t ffn_d1 =
+          !enc.ffn.dense1_w.empty() ? enc.ffn.dense1_w.size() / emb_size : 0;
+      need = std::max<uint64_t>(8 * d_model * scale_rec, ffn_d1);
     }
     scratch_elems = std::max(scratch_elems, need);
   }

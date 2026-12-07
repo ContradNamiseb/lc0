@@ -41,6 +41,10 @@ bool LayerHasInt8WithScales(const pblczero::Weights::Layer& layer) {
 struct IndexedInt8Sites {
   std::vector<const pblczero::Weights::Int8Site*> residual_conv1;
   std::vector<const pblczero::Weights::Int8Site*> residual_conv2;
+  std::vector<const pblczero::Weights::Int8Site*> attn_in;
+  std::vector<const pblczero::Weights::Int8Site*> attn_out;
+  std::vector<const pblczero::Weights::Int8Site*> ffn_in;
+  std::vector<const pblczero::Weights::Int8Site*> ffn_mid;
 };
 
 void AssignInt8SiteSlot(
@@ -62,8 +66,13 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
                                 bool log_unknown) {
   IndexedInt8Sites sites;
   const size_t num_res = weights.residual_size();
+  const size_t num_enc = weights.encoder_size();
   sites.residual_conv1.assign(num_res, nullptr);
   sites.residual_conv2.assign(num_res, nullptr);
+  sites.attn_in.assign(num_enc, nullptr);
+  sites.attn_out.assign(num_enc, nullptr);
+  sites.ffn_in.assign(num_enc, nullptr);
+  sites.ffn_mid.assign(num_enc, nullptr);
   if (!weights.has_int8_calibration()) return sites;
 
   for (const auto& site : weights.int8_calibration().site()) {
@@ -71,20 +80,14 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
     switch (kind) {
       case pblczero::Weights::Int8Site::RESIDUAL_CONV1:
       case pblczero::Weights::Int8Site::RESIDUAL_CONV2:
-        if (!site.has_block()) {
-          throw Exception("INT8 calibration site missing block index");
-        }
-        break;
       case pblczero::Weights::Int8Site::ATTN_IN:
       case pblczero::Weights::Int8Site::ATTN_OUT:
       case pblczero::Weights::Int8Site::FFN_IN:
       case pblczero::Weights::Int8Site::FFN_MID:
-        // The DirectML backend does not consume transformer INT8 sites yet.
-        if (log_unknown) {
-          CERR << "WARNING: Ignoring transformer INT8 calibration site kind "
-               << static_cast<int>(kind) << " (DirectML residual INT8 only).";
+        if (!site.has_block()) {
+          throw Exception("INT8 calibration site missing block index");
         }
-        continue;
+        break;
       default:
         if (log_unknown) {
           CERR << "WARNING: Ignoring unknown INT8 calibration site kind "
@@ -94,12 +97,29 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
     }
 
     const size_t block = site.block();
-    if (kind == pblczero::Weights::Int8Site::RESIDUAL_CONV1) {
-      AssignInt8SiteSlot(site, block, num_res, "RESIDUAL_CONV1",
-                         &sites.residual_conv1);
-    } else {
-      AssignInt8SiteSlot(site, block, num_res, "RESIDUAL_CONV2",
-                         &sites.residual_conv2);
+    switch (kind) {
+      case pblczero::Weights::Int8Site::RESIDUAL_CONV1:
+        AssignInt8SiteSlot(site, block, num_res, "RESIDUAL_CONV1",
+                           &sites.residual_conv1);
+        break;
+      case pblczero::Weights::Int8Site::RESIDUAL_CONV2:
+        AssignInt8SiteSlot(site, block, num_res, "RESIDUAL_CONV2",
+                           &sites.residual_conv2);
+        break;
+      case pblczero::Weights::Int8Site::ATTN_IN:
+        AssignInt8SiteSlot(site, block, num_enc, "ATTN_IN", &sites.attn_in);
+        break;
+      case pblczero::Weights::Int8Site::ATTN_OUT:
+        AssignInt8SiteSlot(site, block, num_enc, "ATTN_OUT", &sites.attn_out);
+        break;
+      case pblczero::Weights::Int8Site::FFN_IN:
+        AssignInt8SiteSlot(site, block, num_enc, "FFN_IN", &sites.ffn_in);
+        break;
+      case pblczero::Weights::Int8Site::FFN_MID:
+        AssignInt8SiteSlot(site, block, num_enc, "FFN_MID", &sites.ffn_mid);
+        break;
+      default:
+        break;
     }
   }
   return sites;
@@ -208,6 +228,20 @@ std::string IndexedBlockName(const char* prefix, int block_idx,
   return std::string(prefix) + "[" + std::to_string(block_idx) + "]." + suffix;
 }
 
+bool TryExtractMatrixInt8(const pblczero::Weights::Layer& layer,
+                          const char* name, std::vector<int8_t>* out_i8,
+                          std::vector<float>* out_scales,
+                          size_t* out_in_channels) {
+  if (!LayerHasInt8WithScales(layer)) return false;
+  *out_i8 = LayerAdapter(layer, name).as_int8_vector();
+  *out_scales = layer.scales();
+  if (out_scales->empty() || out_i8->size() % out_scales->size() != 0) {
+    return false;
+  }
+  *out_in_channels = out_i8->size() / out_scales->size();
+  return true;
+}
+
 }  // namespace
 
 BaseWeights::BaseWeights(const pblczero::Weights& weights)
@@ -240,8 +274,10 @@ BaseWeights::BaseWeights(const pblczero::Weights& weights)
                           sites.residual_conv2[i], i);
   }
   encoder_head_count = weights.headcount();
-  for (const auto& enc : weights.encoder()) {
-    encoder.emplace_back(enc);
+  for (int i = 0; i < static_cast<int>(weights.encoder_size()); ++i) {
+    encoder.emplace_back(weights.encoder(i), sites.attn_in[i],
+                         sites.attn_out[i], sites.ffn_in[i], sites.ffn_mid[i],
+                         i);
   }
 
 }
@@ -458,7 +494,10 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
   act_zp = candidate_zp;
 }
 
-BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha)
+BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
+                      const pblczero::Weights::Int8Site* attn_in_site,
+                      const pblczero::Weights::Int8Site* attn_out_site,
+                      int block_idx)
     : q_w(LayerAdapter(mha.q_w()).as_vector()),
       q_b(LayerAdapter(mha.q_b()).as_vector()),
       k_w(LayerAdapter(mha.k_w()).as_vector()),
@@ -472,13 +511,126 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha)
   if (mha.has_rpe_q() || mha.has_rpe_k() || mha.has_rpe_v()) {
     throw Exception("RPE weights file not supported.");
   }
+
+  bool qkv_ok = false;
+  if (attn_in_site != nullptr) {
+    std::vector<int8_t> qi, ki, vi;
+    std::vector<float> qs, ks, vs;
+    size_t q_in = 0, k_in = 0, v_in = 0;
+    const std::string q_name = IndexedBlockName("encoder", block_idx, "mha.q_w");
+    const std::string k_name = IndexedBlockName("encoder", block_idx, "mha.k_w");
+    const std::string v_name = IndexedBlockName("encoder", block_idx, "mha.v_w");
+    if (TryExtractMatrixInt8(mha.q_w(), q_name.c_str(), &qi, &qs, &q_in) &&
+        TryExtractMatrixInt8(mha.k_w(), k_name.c_str(), &ki, &ks, &k_in) &&
+        TryExtractMatrixInt8(mha.v_w(), v_name.c_str(), &vi, &vs, &v_in) &&
+        q_in == k_in && q_in == v_in) {
+      float scale = 0.0f;
+      uint8_t zp = 0;
+      std::string reason;
+      if (TryParseActivationSite(*attn_in_site, q_in, &scale, &zp, &reason)) {
+        q_w_i8 = std::move(qi);
+        k_w_i8 = std::move(ki);
+        v_w_i8 = std::move(vi);
+        q_w_scales = std::move(qs);
+        k_w_scales = std::move(ks);
+        v_w_scales = std::move(vs);
+        qkv_act_scale = scale;
+        qkv_act_zp = zp;
+        qkv_ok = true;
+      } else {
+        CERR << "WARNING: Disabling INT8 for " << q_name << " (" << reason
+             << "); running layer in FP32.";
+      }
+    }
+  }
+
+  bool dense_ok = false;
+  if (attn_out_site != nullptr) {
+    std::vector<int8_t> di;
+    std::vector<float> ds;
+    size_t d_in = 0;
+    const std::string d_name =
+        IndexedBlockName("encoder", block_idx, "mha.dense_w");
+    if (TryExtractMatrixInt8(mha.dense_w(), d_name.c_str(), &di, &ds, &d_in)) {
+      float scale = 0.0f;
+      uint8_t zp = 0;
+      std::string reason;
+      if (TryParseActivationSite(*attn_out_site, d_in, &scale, &zp, &reason)) {
+        dense_w_i8 = std::move(di);
+        dense_w_scales = std::move(ds);
+        dense_act_scale = scale;
+        dense_act_zp = zp;
+        dense_ok = true;
+      } else {
+        CERR << "WARNING: Disabling INT8 for " << d_name << " (" << reason
+             << "); running layer in FP32.";
+      }
+    }
+  }
+
+  has_int8 = qkv_ok && dense_ok;
 }
 
-BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn)
+BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
+                      const pblczero::Weights::Int8Site* ffn_in_site,
+                      const pblczero::Weights::Int8Site* ffn_mid_site,
+                      int block_idx)
     : dense1_w(LayerAdapter(ffn.dense1_w()).as_vector()),
       dense1_b(LayerAdapter(ffn.dense1_b()).as_vector()),
       dense2_w(LayerAdapter(ffn.dense2_w()).as_vector()),
-      dense2_b(LayerAdapter(ffn.dense2_b()).as_vector()) {}
+      dense2_b(LayerAdapter(ffn.dense2_b()).as_vector()) {
+  bool dense1_ok = false;
+  if (ffn_in_site != nullptr) {
+    std::vector<int8_t> d1i;
+    std::vector<float> d1s;
+    size_t d1_in = 0;
+    const std::string d1_name =
+        IndexedBlockName("encoder", block_idx, "ffn.dense1_w");
+    if (TryExtractMatrixInt8(ffn.dense1_w(), d1_name.c_str(), &d1i, &d1s,
+                             &d1_in)) {
+      float scale = 0.0f;
+      uint8_t zp = 0;
+      std::string reason;
+      if (TryParseActivationSite(*ffn_in_site, d1_in, &scale, &zp, &reason)) {
+        dense1_w_i8 = std::move(d1i);
+        dense1_w_scales = std::move(d1s);
+        dense1_act_scale = scale;
+        dense1_act_zp = zp;
+        dense1_ok = true;
+      } else {
+        CERR << "WARNING: Disabling INT8 for " << d1_name << " (" << reason
+             << "); running layer in FP32.";
+      }
+    }
+  }
+
+  bool dense2_ok = false;
+  if (ffn_mid_site != nullptr) {
+    std::vector<int8_t> d2i;
+    std::vector<float> d2s;
+    size_t d2_in = 0;
+    const std::string d2_name =
+        IndexedBlockName("encoder", block_idx, "ffn.dense2_w");
+    if (TryExtractMatrixInt8(ffn.dense2_w(), d2_name.c_str(), &d2i, &d2s,
+                             &d2_in)) {
+      float scale = 0.0f;
+      uint8_t zp = 0;
+      std::string reason;
+      if (TryParseActivationSite(*ffn_mid_site, d2_in, &scale, &zp, &reason)) {
+        dense2_w_i8 = std::move(d2i);
+        dense2_w_scales = std::move(d2s);
+        dense2_act_scale = scale;
+        dense2_act_zp = zp;
+        dense2_ok = true;
+      } else {
+        CERR << "WARNING: Disabling INT8 for " << d2_name << " (" << reason
+             << "); running layer in FP32.";
+      }
+    }
+  }
+
+  has_int8 = dense1_ok && dense2_ok;
+}
 
 BaseWeights::KDA::KDA(const pblczero::Weights::KDA& kda)
     : q_w(LayerAdapter(kda.q_w()).as_vector()),
@@ -515,14 +667,18 @@ BaseWeights::KDA::KDA(const pblczero::Weights::KDA& kda)
       qkv_silu(kda.qkv_silu()) {}
 
 BaseWeights::EncoderLayer::EncoderLayer(
-    const pblczero::Weights::EncoderLayer& encoder)
-    : mha(MHA(encoder.mha())),
+    const pblczero::Weights::EncoderLayer& encoder,
+    const pblczero::Weights::Int8Site* attn_in_site,
+    const pblczero::Weights::Int8Site* attn_out_site,
+    const pblczero::Weights::Int8Site* ffn_in_site,
+    const pblczero::Weights::Int8Site* ffn_mid_site, int block_idx)
+    : mha(MHA(encoder.mha(), attn_in_site, attn_out_site, block_idx)),
       kda(KDA(encoder.kda())),
       is_kda(encoder.mixer() ==
              pblczero::Weights::EncoderLayer::MIXER_KDA),
       ln1_gammas(LayerAdapter(encoder.ln1_gammas()).as_vector()),
       ln1_betas(LayerAdapter(encoder.ln1_betas()).as_vector()),
-      ffn(FFN(encoder.ffn())),
+      ffn(FFN(encoder.ffn(), ffn_in_site, ffn_mid_site, block_idx)),
       ln2_gammas(LayerAdapter(encoder.ln2_gammas()).as_vector()),
       ln2_betas(LayerAdapter(encoder.ln2_betas()).as_vector()) {}
 

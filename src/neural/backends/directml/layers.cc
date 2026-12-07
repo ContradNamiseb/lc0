@@ -55,6 +55,7 @@
 
 #include "neural/backends/directml/attention_preprocess_shader_source.h"
 #include "neural/backends/directml/dp4a_conv3x3_shader_source.h"
+#include "neural/backends/directml/dp4a_gemm_shader_source.h"
 #include "neural/backends/directml/kda_local_conv_shader_source.h"
 #include "neural/backends/directml/kda_recurrence_shader_source.h"
 #include "neural/backends/directml/kda_rms_gate_shader_source.h"
@@ -2059,6 +2060,129 @@ void Dp4aConv3x3Layer::RecordConv2Float(ID3D12GraphicsCommandList* command_list,
   command_list->ResourceBarrier(1, &barrier);
 }
 
+struct Dp4aQuantGemmConstants {
+  uint32_t M;
+  uint32_t K4;
+  float inv_scale;
+  uint32_t zp;
+};
+static_assert(sizeof(Dp4aQuantGemmConstants) == 16);
+
+struct Dp4aGemmConstants {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K4;
+  float out_inv_scale;
+  uint32_t out_zp;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(Dp4aGemmConstants) == 32);
+
+Dp4aGemmLayer::Dp4aGemmLayer(ID3D12Device* device,
+                             ActivationFunction ffn_activation)
+    : device_(device) {
+  std::vector<std::pair<std::string, std::string>> act_defines;
+  switch (ffn_activation) {
+    case ACTIVATION_RELU_2:
+      act_defines.emplace_back("ACT_RELU_2", "1");
+      break;
+    case ACTIVATION_MISH:
+      act_defines.emplace_back("ACT_MISH", "1");
+      break;
+    case ACTIVATION_SWISH:
+      act_defines.emplace_back("ACT_SWISH", "1");
+      break;
+    case ACTIVATION_RELU:
+      act_defines.emplace_back("ACT_RELU", "1");
+      break;
+    default:
+      break;
+  }
+
+  ComPtr<ID3DBlob> q_shader = CompileHlslSm64(
+      kDp4aGemmShaderSource, sizeof(kDp4aGemmShaderSource) - 1,
+      "dp4a_gemm.hlsl", "QuantizeFp32ToI8", {});
+  ComPtr<ID3DBlob> fp32_shader = CompileHlslSm64(
+      kDp4aGemmShaderSource, sizeof(kDp4aGemmShaderSource) - 1,
+      "dp4a_gemm.hlsl", "Dp4aGemmFp32", {});
+  ComPtr<ID3DBlob> req_shader = CompileHlslSm64(
+      kDp4aGemmShaderSource, sizeof(kDp4aGemmShaderSource) - 1,
+      "dp4a_gemm.hlsl", "Dp4aGemmActRequantI8", act_defines);
+
+  quant_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(Dp4aQuantGemmConstants) / 4, 0, 2);
+  quant_pso_ = CreateComputePso(device_.Get(), quant_root_signature_.Get(),
+                                q_shader.Get());
+
+  gemm_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(Dp4aGemmConstants) / 4, 0, 4);
+  gemm_fp32_pso_ = CreateComputePso(device_.Get(), gemm_root_signature_.Get(),
+                                    fp32_shader.Get());
+  gemm_act_requant_pso_ = CreateComputePso(
+      device_.Get(), gemm_root_signature_.Get(), req_shader.Get());
+}
+
+void Dp4aGemmLayer::RecordQuantize(ID3D12GraphicsCommandList* command_list,
+                                   uint32_t M, uint32_t K, DmlPtr src_fp32,
+                                   DmlPtr dst_i8, float inv_scale,
+                                   uint32_t zp) {
+  const uint32_t k4 = K >> 2;
+  Dp4aQuantGemmConstants constants{M, k4, inv_scale, zp};
+  command_list->SetComputeRootSignature(quant_root_signature_.Get());
+  command_list->SetPipelineState(quant_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(Dp4aQuantGemmConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, src_fp32.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, dst_i8.GpuVA());
+  command_list->Dispatch((k4 + 63u) / 64u, M, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aGemmLayer::RecordGemmFp32(ID3D12GraphicsCommandList* command_list,
+                                   uint32_t M, uint32_t N, uint32_t K,
+                                   DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias,
+                                   DmlPtr out_fp32) {
+  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
+  command_list->SetComputeRootSignature(gemm_root_signature_.Get());
+  command_list->SetPipelineState(gemm_fp32_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0, sizeof(Dp4aGemmConstants) / 4,
+                                             &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, a_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, w_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, out_fp32.GpuVA());
+  command_list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aGemmLayer::RecordGemmActRequant(
+    ID3D12GraphicsCommandList* command_list, uint32_t M, uint32_t N, uint32_t K,
+    DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias, DmlPtr out_i8,
+    float out_inv_scale, uint32_t out_zp) {
+  Dp4aGemmConstants constants{M, N, K >> 2, out_inv_scale, out_zp, 0u, 0u, 0u};
+  command_list->SetComputeRootSignature(gemm_root_signature_.Get());
+  command_list->SetPipelineState(gemm_act_requant_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0, sizeof(Dp4aGemmConstants) / 4,
+                                             &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, a_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, w_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, out_i8.GpuVA());
+  command_list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
 struct LayerNormConstants {
   uint32_t rows;
   uint32_t channels;
@@ -3531,6 +3655,151 @@ EncoderBlock<DataType>::EncoderBlock(
     if (!ctx.fused_mha()) {
       mha_transpose_ = std::make_unique<MhaTransposeLayer>(ctx.device(), false);
     }
+
+    const bool ffn_act_supported =
+        (ffn_activation_ == ACTIVATION_RELU_2 ||
+         ffn_activation_ == ACTIVATION_RELU ||
+         ffn_activation_ == ACTIVATION_MISH ||
+         ffn_activation_ == ACTIVATION_SWISH ||
+         ffn_activation_ == ACTIVATION_NONE);
+    if (!fp16_ && ctx_.dp4a_int8() && mha.has_int8 && ffn.has_int8 &&
+        ffn_act_supported && embedding_op_size_ > 0 &&
+        (embedding_op_size_ % 32 == 0) && mha_q_size_ > 0 &&
+        (mha_q_size_ % 32 == 0) && ffn_dense1_size_ > 0 &&
+        (ffn_dense1_size_ % 32 == 0) &&
+        mha.q_w_scales.size() == static_cast<size_t>(mha_q_size_) &&
+        mha.k_w_scales.size() == static_cast<size_t>(mha_q_size_) &&
+        mha.v_w_scales.size() == static_cast<size_t>(mha_q_size_) &&
+        mha.dense_w_scales.size() == static_cast<size_t>(embedding_op_size_) &&
+        ffn.dense1_w_scales.size() == static_cast<size_t>(ffn_dense1_size_) &&
+        ffn.dense2_w_scales.size() == static_cast<size_t>(embedding_op_size_)) {
+      auto pack_gemm = [&](const std::vector<int8_t>& w_i8,
+                           const std::vector<float>& w_scales,
+                           const std::vector<float>* bias, size_t N_out,
+                           size_t K, float act_scale, uint8_t act_zp,
+                           DmlPtr* out_w, DmlPtr* out_sb) {
+        const size_t K4 = K / 4;
+        std::vector<uint32_t> packed(K4 * N_out);
+        std::vector<float> sb(N_out * 2);
+        for (size_t n = 0; n < N_out; ++n) {
+          int64_t sum_w = 0;
+          const int8_t* row = w_i8.data() + n * K;
+          for (size_t k4 = 0; k4 < K4; ++k4) {
+            const int8_t b0 = row[k4 * 4 + 0];
+            const int8_t b1 = row[k4 * 4 + 1];
+            const int8_t b2 = row[k4 * 4 + 2];
+            const int8_t b3 = row[k4 * 4 + 3];
+            sum_w += b0 + b1 + b2 + b3;
+            packed[k4 * N_out + n] =
+                (static_cast<uint32_t>(static_cast<uint8_t>(b0))) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(b2)) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 24);
+          }
+          const double comb = static_cast<double>(act_scale) *
+                              static_cast<double>(w_scales[n]);
+          const double b_val = (bias != nullptr && n < bias->size())
+                                   ? static_cast<double>((*bias)[n])
+                                   : 0.0;
+          const double corr = comb * (128.0 - static_cast<double>(act_zp)) *
+                              static_cast<double>(sum_w);
+          sb[2 * n + 0] = static_cast<float>(comb);
+          sb[2 * n + 1] = static_cast<float>(b_val + corr);
+        }
+        *out_w =
+            uploader.AddRaw(packed.data(), packed.size() * sizeof(uint32_t));
+        *out_sb = uploader.AddRaw(sb.data(), sb.size() * sizeof(float));
+      };
+
+      // Assemble QKV int8 weights, scales, and biases in the exact same order
+      // as the FP32 mha_qkv_w_ upload (interleaved [H,3,D] for fused_mha,
+      // stacked [Q,K,V] otherwise).
+      std::vector<int8_t> qkv_i8;
+      std::vector<float> qkv_sc;
+      std::vector<float> qkv_b;
+      qkv_i8.reserve(mha.q_w_i8.size() * 3);
+      qkv_sc.reserve(mha.q_w_scales.size() * 3);
+      const bool has_qkv_b = !mha.q_b.empty();
+      if (has_qkv_b) qkv_b.reserve(mha.q_b.size() * 3);
+      if (ctx.fused_mha()) {
+        const int heads = encoder_heads_;
+        const int head_dim = mha_q_size_ / heads;
+        const size_t row = static_cast<size_t>(size);
+        for (int h = 0; h < heads; ++h) {
+          const size_t wb = static_cast<size_t>(h) * head_dim * row;
+          const size_t we = static_cast<size_t>(h + 1) * head_dim * row;
+          qkv_i8.insert(qkv_i8.end(), mha.q_w_i8.data() + wb,
+                        mha.q_w_i8.data() + we);
+          qkv_i8.insert(qkv_i8.end(), mha.k_w_i8.data() + wb,
+                        mha.k_w_i8.data() + we);
+          qkv_i8.insert(qkv_i8.end(), mha.v_w_i8.data() + wb,
+                        mha.v_w_i8.data() + we);
+          const size_t sb = static_cast<size_t>(h) * head_dim;
+          const size_t se = static_cast<size_t>(h + 1) * head_dim;
+          qkv_sc.insert(qkv_sc.end(), mha.q_w_scales.data() + sb,
+                        mha.q_w_scales.data() + se);
+          qkv_sc.insert(qkv_sc.end(), mha.k_w_scales.data() + sb,
+                        mha.k_w_scales.data() + se);
+          qkv_sc.insert(qkv_sc.end(), mha.v_w_scales.data() + sb,
+                        mha.v_w_scales.data() + se);
+          if (has_qkv_b) {
+            qkv_b.insert(qkv_b.end(), mha.q_b.data() + sb,
+                         mha.q_b.data() + se);
+            qkv_b.insert(qkv_b.end(), mha.k_b.data() + sb,
+                         mha.k_b.data() + se);
+            qkv_b.insert(qkv_b.end(), mha.v_b.data() + sb,
+                         mha.v_b.data() + se);
+          }
+        }
+      } else {
+        qkv_i8.insert(qkv_i8.end(), mha.q_w_i8.begin(), mha.q_w_i8.end());
+        qkv_i8.insert(qkv_i8.end(), mha.k_w_i8.begin(), mha.k_w_i8.end());
+        qkv_i8.insert(qkv_i8.end(), mha.v_w_i8.begin(), mha.v_w_i8.end());
+        qkv_sc.insert(qkv_sc.end(), mha.q_w_scales.begin(),
+                      mha.q_w_scales.end());
+        qkv_sc.insert(qkv_sc.end(), mha.k_w_scales.begin(),
+                      mha.k_w_scales.end());
+        qkv_sc.insert(qkv_sc.end(), mha.v_w_scales.begin(),
+                      mha.v_w_scales.end());
+        if (has_qkv_b) {
+          qkv_b.insert(qkv_b.end(), mha.q_b.begin(), mha.q_b.end());
+          qkv_b.insert(qkv_b.end(), mha.k_b.begin(), mha.k_b.end());
+          qkv_b.insert(qkv_b.end(), mha.v_b.begin(), mha.v_b.end());
+        }
+      }
+
+      pack_gemm(qkv_i8, qkv_sc, has_qkv_b ? &qkv_b : nullptr,
+                static_cast<size_t>(3 * mha_q_size_),
+                static_cast<size_t>(embedding_op_size_), mha.qkv_act_scale,
+                mha.qkv_act_zp, &dp4a_qkv_w_, &dp4a_qkv_sb_);
+      // MHA dense_b and FFN dense2_b are added by the subsequent fused
+      // LayerNorm, so their GEMMs carry zero explicit bias (only zp fold).
+      pack_gemm(mha.dense_w_i8, mha.dense_w_scales, nullptr,
+                static_cast<size_t>(embedding_op_size_),
+                static_cast<size_t>(mha_q_size_), mha.dense_act_scale,
+                mha.dense_act_zp, &dp4a_dense_w_, &dp4a_dense_sb_);
+      pack_gemm(ffn.dense1_w_i8, ffn.dense1_w_scales, &ffn.dense1_b,
+                static_cast<size_t>(ffn_dense1_size_),
+                static_cast<size_t>(embedding_op_size_), ffn.dense1_act_scale,
+                ffn.dense1_act_zp, &dp4a_ffn1_w_, &dp4a_ffn1_sb_);
+      pack_gemm(ffn.dense2_w_i8, ffn.dense2_w_scales, nullptr,
+                static_cast<size_t>(embedding_op_size_),
+                static_cast<size_t>(ffn_dense1_size_), ffn.dense2_act_scale,
+                ffn.dense2_act_zp, &dp4a_ffn2_w_, &dp4a_ffn2_sb_);
+
+      dp4a_qkv_inv_scale_ = 1.0f / mha.qkv_act_scale;
+      dp4a_qkv_zp_ = mha.qkv_act_zp;
+      dp4a_dense_inv_scale_ = 1.0f / mha.dense_act_scale;
+      dp4a_dense_zp_ = mha.dense_act_zp;
+      dp4a_ffn1_inv_scale_ = 1.0f / ffn.dense1_act_scale;
+      dp4a_ffn1_zp_ = ffn.dense1_act_zp;
+      dp4a_ffn2_inv_scale_ = 1.0f / ffn.dense2_act_scale;
+      dp4a_ffn2_zp_ = ffn.dense2_act_zp;
+
+      dp4a_gemm_ =
+          std::make_unique<Dp4aGemmLayer>(ctx.device(), ffn_activation_);
+      dp4a_int8_ = true;
+    }
   }
   // Both block kinds have the same two LayerNorms in their tail.
   layer_norm_ = std::make_unique<LayerNormLayer>(ctx.device(), fp16);
@@ -3559,12 +3828,16 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
     return;
   }
 
-  BuildMhaProj(N, scope);
+  if (!dp4a_int8_) {
+    BuildMhaProj(N, scope);
+  }
   if (has_smolgen_) {
     BuildSmolgen(N, scope);
   }
   BuildMhaAttn(N, scope);
-  BuildMhaTails(N, scope);
+  if (!dp4a_int8_) {
+    BuildMhaTails(N, scope);
+  }
 }
 
 template <typename DataType>
@@ -4037,7 +4310,13 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
   DmlPtr bias;
 
   // 1. Fused QKV projection, dense [T, 3*H*D] into scratch.
-  {
+  if (dp4a_int8_) {
+    const uint32_t emb = static_cast<uint32_t>(embedding_op_size_);
+    dp4a_gemm_->RecordQuantize(scope.list(), tokens, emb, in_out_tensor,
+                               buffer1, dp4a_qkv_inv_scale_, dp4a_qkv_zp_);
+    dp4a_gemm_->RecordGemmFp32(scope.list(), tokens, 3u * d_model, emb, buffer1,
+                               dp4a_qkv_w_, dp4a_qkv_sb_, scratch);
+  } else {
     DispatchOp<DataType>(scope,
                          RequireCompiled(mha_qkv_compiled_, N, "MHA qkv"),
                          in_out_tensor, buffer1, buffer2, {scratch});
@@ -4114,10 +4393,17 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     const DmlPtr ln1 = ln_scratch + AlignUp((uint64_t)tokens * emb * elem);
     const DmlPtr ffn2 = dense;
 
-    DispatchOp<DataType>(scope,
-                         RequireCompiled(mha_tail1_compiled_, N, "MHA tail1"),
-                         merged, buffer2,
-                         buffer2, {dense});
+    if (dp4a_int8_) {
+      dp4a_gemm_->RecordQuantize(scope.list(), tokens, d_model, merged, scratch,
+                                 dp4a_dense_inv_scale_, dp4a_dense_zp_);
+      dp4a_gemm_->RecordGemmFp32(scope.list(), tokens, emb, d_model, scratch,
+                                 dp4a_dense_w_, dp4a_dense_sb_, dense);
+    } else {
+      DispatchOp<DataType>(scope,
+                           RequireCompiled(mha_tail1_compiled_, N, "MHA tail1"),
+                           merged, buffer2,
+                           buffer2, {dense});
+    }
     ProfileStage("mha_tail1", scope);
 
     LayerNormLayer::Params ln{};
@@ -4133,10 +4419,21 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
                         ln1_gammas_, ln1_betas_, ln1);
     ProfileStage("mha_ln1", scope);
 
-    DispatchOp<DataType>(scope,
-                         RequireCompiled(mha_tail2_compiled_, N, "MHA tail2"),
-                         ln1, buffer2,
-                         buffer2, {ffn2});
+    if (dp4a_int8_) {
+      const uint32_t dff = static_cast<uint32_t>(ffn_dense1_size_);
+      dp4a_gemm_->RecordQuantize(scope.list(), tokens, emb, ln1, scratch,
+                                 dp4a_ffn1_inv_scale_, dp4a_ffn1_zp_);
+      dp4a_gemm_->RecordGemmActRequant(
+          scope.list(), tokens, dff, emb, scratch, dp4a_ffn1_w_, dp4a_ffn1_sb_,
+          buffer1, dp4a_ffn2_inv_scale_, dp4a_ffn2_zp_);
+      dp4a_gemm_->RecordGemmFp32(scope.list(), tokens, emb, dff, buffer1,
+                                 dp4a_ffn2_w_, dp4a_ffn2_sb_, ffn2);
+    } else {
+      DispatchOp<DataType>(scope,
+                           RequireCompiled(mha_tail2_compiled_, N, "MHA tail2"),
+                           ln1, buffer2,
+                           buffer2, {ffn2});
+    }
     ProfileStage("mha_tail2", scope);
 
     layer_norm_->Record(scope.list(), ln, ffn2, ffn_dense2_b_, ln1,

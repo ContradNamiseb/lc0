@@ -526,6 +526,10 @@ class EncoderBlock {
       return kda_proj_compiled_.count(N) && kda_tail1_compiled_.count(N) &&
              kda_tail2_compiled_.count(N);
     }
+    if (dp4a_int8_) {
+      return mha_attn_compiled_.count(N) &&
+             (!has_smolgen_ || mha_smolgen_compiled_.count(N));
+    }
     return mha_qkv_compiled_.count(N) && mha_attn_compiled_.count(N) &&
            mha_tail1_compiled_.count(N) && mha_tail2_compiled_.count(N) &&
            (!has_smolgen_ || mha_smolgen_compiled_.count(N));
@@ -621,6 +625,22 @@ class EncoderBlock {
   std::unique_ptr<class LayerNormLayer> layer_norm_;
   // Fused KDA output RMSNorm + Sigmoid gate.
   std::unique_ptr<class KdaRmsGateLayer> kda_rms_gate_layer_;
+
+  // Optional SM 6.4 DP4A INT8 GEMM path for MHA QKV, MHA dense, and FFN1/2.
+  bool dp4a_int8_ = false;
+  std::unique_ptr<class Dp4aGemmLayer> dp4a_gemm_;
+  DmlPtr dp4a_qkv_w_, dp4a_qkv_sb_;
+  DmlPtr dp4a_dense_w_, dp4a_dense_sb_;
+  DmlPtr dp4a_ffn1_w_, dp4a_ffn1_sb_;
+  DmlPtr dp4a_ffn2_w_, dp4a_ffn2_sb_;
+  float dp4a_qkv_inv_scale_ = 0.0f;
+  uint32_t dp4a_qkv_zp_ = 0;
+  float dp4a_dense_inv_scale_ = 0.0f;
+  uint32_t dp4a_dense_zp_ = 0;
+  float dp4a_ffn1_inv_scale_ = 0.0f;
+  uint32_t dp4a_ffn1_zp_ = 0;
+  float dp4a_ffn2_inv_scale_ = 0.0f;
+  uint32_t dp4a_ffn2_zp_ = 0;
 };
 
 // Attention policy head: ip_pol embedding, optional encoder stack, wq/wk
@@ -859,6 +879,33 @@ class Dp4aConv3x3Layer {
   ComPtr<ID3D12RootSignature> conv_root_signature_;
   ComPtr<ID3D12PipelineState> conv1_pso_;
   ComPtr<ID3D12PipelineState> conv2_pso_;
+};
+
+// SM 6.4 DP4A INT8 GEMM dispatcher (shaders/dp4a_gemm.hlsl).
+// Accelerates Transformer EncoderBlock QKV, MHA out-proj, FFN dense1+act+
+// requant, and FFN dense2 projections with hardware dot4add_i8packed.
+class Dp4aGemmLayer {
+ public:
+  Dp4aGemmLayer(ID3D12Device* device, ActivationFunction ffn_activation);
+
+  void RecordQuantize(ID3D12GraphicsCommandList* command_list, uint32_t M,
+                      uint32_t K, DmlPtr src_fp32, DmlPtr dst_i8,
+                      float inv_scale, uint32_t zp);
+  void RecordGemmFp32(ID3D12GraphicsCommandList* command_list, uint32_t M,
+                      uint32_t N, uint32_t K, DmlPtr a_i8, DmlPtr w_i8,
+                      DmlPtr scale_bias, DmlPtr out_fp32);
+  void RecordGemmActRequant(ID3D12GraphicsCommandList* command_list, uint32_t M,
+                            uint32_t N, uint32_t K, DmlPtr a_i8, DmlPtr w_i8,
+                            DmlPtr scale_bias, DmlPtr out_i8,
+                            float out_inv_scale, uint32_t out_zp);
+
+ private:
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> quant_root_signature_;
+  ComPtr<ID3D12PipelineState> quant_pso_;
+  ComPtr<ID3D12RootSignature> gemm_root_signature_;
+  ComPtr<ID3D12PipelineState> gemm_fp32_pso_;
+  ComPtr<ID3D12PipelineState> gemm_act_requant_pso_;
 };
 
 // Fused layer normalization (shaders/layer_norm.hlsl):
