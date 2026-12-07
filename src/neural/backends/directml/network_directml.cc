@@ -274,6 +274,17 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
       supports_sm64_ = true;
     }
   }
+  {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1 = {};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+                                               &opts1, sizeof(opts1)))) {
+      total_lane_count_ = opts1.TotalLaneCount;
+      wave_lane_count_min_ = opts1.WaveLaneCountMin;
+      CERR << "directml: TotalLaneCount=" << total_lane_count_
+           << " WaveLaneCountMin=" << wave_lane_count_min_
+           << " (waves=" << HardwareWaveCount() << ")";
+    }
+  }
   if (dred_enabled_) {
     // Post-hoc DRED data is read from the DEVICE, but only populated if the
     // settings were forced before creation.
@@ -486,7 +497,9 @@ class DirectMlNetwork : public Network {
   int GetThreads() const override { return 1; }
   bool IsCpu() const override { return false; }
   int GetMiniBatchSize() const override {
-    return std::clamp(80, min_batch_size_, max_batch_size_);
+    const int waves = ctx_.HardwareWaveCount();
+    const int target = waves > 0 ? waves : 80;
+    return std::clamp(target, min_batch_size_, max_batch_size_);
   }
   int GetPreferredBatchStep() const override { return 1; }
   std::unique_ptr<NetworkComputation> NewComputation() override;
@@ -523,16 +536,14 @@ class DirectMlNetwork : public Network {
                       std::vector<DmlRebindEntry>* rebind_sink = nullptr,
                       std::vector<std::string>* profile_marks = nullptr);
   InputsOutputs::CapturedEval& EnsureCaptured(InputsOutputs* io, int batch);
-  // The batch sizes that get compiled graphs. The pre-compile at load and
-  // the round-up in forwardEval MUST walk the same list: this driver fails
-  // all operator creation once dispatches have been recorded, so rounding a
-  // batch up to a rung that was never compiled would try to compile after
-  // dispatch and fail. Keeping one definition is what makes that
-  // impossible -- they were two separate literal lists before.
-  std::array<int, 16> BatchLadder() const {
-    return {min_batch_size_, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 192,
-            256, max_batch_size_};
-  }
+  // The batch sizes that get compiled graphs. Built once in the constructor
+  // (sorted, deduplicated, clamped to [min_batch_size_, max_batch_size_], and
+  // always containing GetMiniBatchSize() so the default search batch never
+  // pads up). The pre-compile at load and the round-up in forwardEval MUST
+  // walk the same list: this driver fails all operator creation once
+  // dispatches have been recorded, so rounding a batch up to a rung that was
+  // never compiled would try to compile after dispatch and fail.
+  const std::vector<int>& BatchLadder() const { return batch_ladder_; }
   void FlushWeights(DmlWeightUploader& uploader);
   BaseLayer<DataType>* getLastLayer() { return network_.back().get(); }
 
@@ -566,6 +577,7 @@ class DirectMlNetwork : public Network {
   int num_filters_ = 0;
   int max_batch_size_ = 256;
   int min_batch_size_ = 1;
+  std::vector<int> batch_ladder_;
   // CUDA-graph analogue: record one command list per (io, batch size) and
   // replay it, instead of re-recording ~24 dispatches + rebinds per eval.
   // Backend option capture=false restores the per-eval recording path.
@@ -676,6 +688,20 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   }
 
   ctx_.Init(options);
+
+  batch_ladder_ = {min_batch_size_, 2,   4,   8,   12,  16,
+                   24,              32,  48,  64,  80,  96,
+                   128,             192, 256, max_batch_size_,
+                   GetMiniBatchSize()};
+  batch_ladder_.erase(
+      std::remove_if(batch_ladder_.begin(), batch_ladder_.end(),
+                     [&](int b) {
+                       return b < min_batch_size_ || b > max_batch_size_;
+                     }),
+      batch_ladder_.end());
+  std::sort(batch_ladder_.begin(), batch_ladder_.end());
+  batch_ladder_.erase(std::unique(batch_ladder_.begin(), batch_ladder_.end()),
+                      batch_ladder_.end());
 
 
   constexpr bool fp16 = std::is_same<DataType, DmlHalf>::value;

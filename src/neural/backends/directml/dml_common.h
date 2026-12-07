@@ -470,6 +470,17 @@ class DmlDeviceContext {
   // custom SM 6.4 HLSL dot4add_i8packed kernels (shaders/dp4a_conv3x3.hlsl).
   bool dp4a_int8() const { return dp4a_int8_; }
   bool supports_sm64() const { return supports_sm64_; }
+  uint32_t total_lane_count() const { return total_lane_count_; }
+  uint32_t wave_lane_count_min() const { return wave_lane_count_min_; }
+  // Hardware-queried concurrent wave count (TotalLaneCount / WaveLaneCountMin)
+  // from D3D12_FEATURE_D3D12_OPTIONS1. On Intel Iris Xe (1280 / 16 = 80) this
+  // equals the exact EU count; on NVIDIA/AMD it scales with total SIMD width.
+  // Returns 0 if the driver does not report it.
+  int HardwareWaveCount() const {
+    return (total_lane_count_ > 0 && wave_lane_count_min_ > 0)
+               ? static_cast<int>(total_lane_count_ / wave_lane_count_min_)
+               : 0;
+  }
 
   IDMLCommandRecorder* recorder() const { return recorder_.Get(); }
   ID3D12CommandQueue* queue() const { return queue_.Get(); }
@@ -585,6 +596,8 @@ class DmlDeviceContext {
   bool fused_se_ = true;
   bool dp4a_int8_ = false;
   bool supports_sm64_ = false;
+  uint32_t total_lane_count_ = 0;
+  uint32_t wave_lane_count_min_ = 0;
   int res_chain_ = 1;
   ComPtr<IDXGIFactory4> dxgi_factory_;
   ComPtr<IDXGIAdapter1> adapter_;
