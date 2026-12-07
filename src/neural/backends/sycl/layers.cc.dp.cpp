@@ -3579,7 +3579,11 @@ struct Int8ResidualTower<DataType>::Impl {
       cached_q_ = sycl_queue;
     }
 
-    const bool run_esimd = use_esimd_ && (N >= esimd_min_b_);
+    // Hybrid dispatch: route odd 16-multiples above esimd_min_b_ (65..80,
+    // 97..112, 129..144, ...) to ESIMD B16xOC32 where oneDNN would pad up to
+    // the next multiple of 32, keeping oneDNN on <=64 and exact 32-multiples.
+    const bool run_esimd =
+        use_esimd_ && (N > esimd_min_b_) && (((N - 1) & 31) < 16);
     const int B16 = (N + 15) / 16;
     const int B_pad = run_esimd ? (B16 * 16) : bucketBatch(N);
     BatchPlan& plan = getOrCreatePlan(B_pad);

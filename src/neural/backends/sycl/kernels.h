@@ -191,10 +191,7 @@ void fusedSE_SkipAct_NHWC(DataType* output, const DataType* skip,
                           const DataType* conv2_out, const float* w1_t,
                           const float* b1, const float* w2_t, const float* b2,
                           int N, int C, int se_k, ActivationFunction act,
-                          sycl::queue& sycl_queue,
-                          int32_t* next_b16_s8 = nullptr,
-                          float next_inv_scale = 0.0f, int next_zp = 0,
-                          int32_t next_pad_i32 = 0);
+                          sycl::queue& sycl_queue);
 
 template <typename DataType>
 void addSkipAct_NHWC(DataType* output, const DataType* skip,

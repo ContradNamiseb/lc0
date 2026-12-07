@@ -457,7 +457,7 @@ class SyclNetwork : public Network {
               embed_int8_input_conv ? &weights.input : nullptr,
               plane109_scale, esimd_dp4a_opt);
           CERR << "Using SYCL W8A8 INT8 residual tower ("
-               << (esimd_dp4a_opt ? "ESIMD B16 DP4A + oneDNN small-B"
+               << (esimd_dp4a_opt ? "hybrid ESIMD odd-B16 + oneDNN DP4A convs"
                                   : "oneDNN DP4A convs")
                << " + FP32 SE + FP16 input/heads)"
                << (embed_int8_input_conv ? " + SQ109 input conv."
