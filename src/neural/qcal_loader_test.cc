@@ -526,6 +526,558 @@ TEST(QcalLoader, RealNetBitExactComparisonIfConfigured) {
   }
 }
 
+namespace QcalV2Gate {
+const char* kT1Src = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/t1-src.pb.gz";
+const char* kT74Src = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/t74-src.pb.gz";
+const char* kT79Src = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/t79-src.pb.gz";
+const char* kT1Qcal = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/qcalv2/results/t1_p1_dyn_final.qcal";
+const char* kT74Qcal = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/qcalv2/results/t74_p2_dyn_fix.qcal";
+const char* kT79Qcal = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/qcalv2/results/t79_p2_dyn_fix.qcal";
+
+bool FilesExistForGate() {
+  std::ifstream f1(kT1Src, std::ios::binary);
+  std::ifstream f2(kT74Src, std::ios::binary);
+  std::ifstream f3(kT79Src, std::ios::binary);
+  std::ifstream q1(kT1Qcal, std::ios::binary);
+  std::ifstream q2(kT74Qcal, std::ios::binary);
+  std::ifstream q3(kT79Qcal, std::ios::binary);
+  return f1.good() && f2.good() && f3.good() && q1.good() && q2.good() &&
+         q3.good();
+}
+
+const QcalSection* FindSec(const QcalSidecar& sc, uint16_t tag, uint8_t kind,
+                           uint8_t sub, uint16_t blk) {
+  for (const auto& s : sc.sections) {
+    if (s.tag == tag && s.site_kind == kind && s.sub_op == sub &&
+        s.block_idx == blk) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<float> DecodeF32Vec(const QcalSection& sec) {
+  EXPECT_EQ(sec.data.size(),
+            static_cast<size_t>(sec.elem_count) * 4u);
+  std::vector<float> out(sec.elem_count);
+  std::memcpy(out.data(), sec.data.data(), sec.data.size());
+  return out;
+}
+
+float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  EXPECT_EQ(a.size(), b.size());
+  float mx = 0.0f;
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+    mx = std::max(mx, std::fabs(a[i] - b[i]));
+  }
+  return mx;
+}
+
+size_t CountInt8Diffs(const std::vector<int8_t>& a,
+                      const std::vector<int8_t>& b) {
+  if (a.size() != b.size()) return static_cast<size_t>(-1);
+  size_t n = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i] != b[i]) ++n;
+  }
+  return n;
+}
+
+// Reproduce BN fold exactly (same as loader, float32).
+void TestFoldConv(const pblczero::Weights::ConvBlock& cb,
+                 std::vector<float>* w, std::vector<float>* b) {
+  *w = LayerAdapter(cb.weights()).as_vector();
+  *b = LayerAdapter(cb.biases()).as_vector();
+  auto g = LayerAdapter(cb.bn_gammas()).as_vector();
+  auto be = LayerAdapter(cb.bn_betas()).as_vector();
+  auto m = LayerAdapter(cb.bn_means()).as_vector();
+  auto s = LayerAdapter(cb.bn_stddivs()).as_vector();
+  if (w->empty()) return;
+  if (be.empty()) {
+    be.assign(m.size(), 0.0f);
+    g.assign(m.size(), 1.0f);
+  }
+  if (b->empty()) b->assign(m.size(), 0.0f);
+  if (!m.empty()) {
+    for (size_t i = 0; i < s.size(); ++i) {
+      g[i] *= 1.0f / std::sqrt(s[i] + 1e-5f);
+      m[i] -= (*b)[i];
+    }
+    size_t out = b->size();
+    size_t inp = w->size() / out;
+    for (size_t o = 0; o < out; ++o) {
+      for (size_t c = 0; c < inp; ++c) (*w)[o * inp + c] *= g[o];
+      (*b)[o] = -g[o] * m[o] + be[o];
+    }
+  }
+}
+
+std::vector<int8_t> TestQuant(const std::vector<float>& w,
+                              const std::vector<float>& scales) {
+  size_t nout = scales.size();
+  size_t per = w.size() / nout;
+  std::vector<int8_t> out(w.size());
+  for (size_t o = 0; o < nout; ++o) {
+    for (size_t k = 0; k < per; ++k) {
+      float q = std::nearbyint(w[o * per + k] / scales[o]);
+      if (q > 127.0f) q = 127.0f;
+      if (q < -127.0f) q = -127.0f;
+      out[o * per + k] = static_cast<int8_t>(q);
+    }
+  }
+  return out;
+}
+
+}  // namespace QcalV2Gate
+TEST(QcalLoaderV2, T1_P1_DynFinal_BitExact) {
+  using namespace QcalV2Gate;
+  if (!FilesExistForGate()) GTEST_SKIP();
+  auto loaded = LoadWeightsFromFileWithMetadata(kT1Src);
+  const auto sidecar = LoadQcalFile(kT1Qcal);
+  EXPECT_EQ(sidecar.format_version, 2u);
+  EXPECT_EQ(sidecar.tiers_mask, 0x11u);
+  EXPECT_EQ(sidecar.arch, "transformer");
+  EXPECT_EQ(sidecar.site_count, 100u);
+  EXPECT_EQ(sidecar.section_count, 241u);
+  // Keep pristine copy for reference folds.
+  WeightsFile ref = loaded.weights;
+  QcalApplyStats st =
+      ApplyQcalToWeights(sidecar, loaded.proto_sha256, &loaded.weights);
+  EXPECT_EQ(st.sites_applied, 100u);
+  // Index W sections.
+  size_t w_count = 0;
+  for (const auto& s : sidecar.sections) {
+    if (s.tag == 0x0002) ++w_count;
+  }
+  EXPECT_EQ(w_count, 91u);
+  EXPECT_EQ(st.layers_quantized, w_count);
+  // Verify BaseWeights wiring for trunk + smolgen.
+  BaseWeights bw(loaded.weights.weights());
+  ASSERT_EQ(bw.encoder.size(), 10u);
+  for (size_t b = 0; b < 10; ++b) {
+    EXPECT_TRUE(bw.encoder[b].mha.has_qkv_int8) << b;
+    EXPECT_FALSE(bw.encoder[b].mha.qkv_dynamic_act) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.has_dense_int8) << b;
+    EXPECT_TRUE(bw.encoder[b].ffn.has_dense1_int8) << b;
+    EXPECT_TRUE(bw.encoder[b].ffn.has_dense2_int8) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.smolgen.has_compress_int8) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.smolgen.has_dense1_int8) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.smolgen.has_dense2_int8) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.smolgen.compress_dynamic_act) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.smolgen.dense1_dynamic_act) << b;
+    EXPECT_TRUE(bw.encoder[b].mha.smolgen.dense2_dynamic_act) << b;
+  }
+  EXPECT_TRUE(bw.has_smolgen_w_int8);
+  EXPECT_TRUE(bw.smolgen_w_dynamic_act);
+  // Flags preserved: Int8Calibration sites must carry DYNAMIC for smolgen.
+  {
+    bool found_dyn = false;
+    bool found_static = false;
+    for (const auto& site : loaded.weights.weights().int8_calibration().site()) {
+      if (site.kind() == pblczero::Weights::Int8Site::SMOLGEN_COMPRESS) {
+        EXPECT_TRUE(site.has_flags());
+        EXPECT_EQ(site.flags() & 0x0001u, 0x0001u);
+        found_dyn = true;
+      }
+      if (site.kind() == pblczero::Weights::Int8Site::ATTN_IN) {
+        // Trunk static sites have no dynamic flag.
+        EXPECT_TRUE(!site.has_flags() || (site.flags() & 0x0001u) == 0u);
+        found_static = true;
+      }
+    }
+    EXPECT_TRUE(found_dyn);
+    EXPECT_TRUE(found_static);
+  }
+  // Bit-exact INT8 reconstruction vs sidecar scales + source folds.
+  // For each W section, recompute ref independently and compare to loader output.
+  size_t total_int_diffs = 0;
+  float max_ln_diff = 0.0f;
+  float max_bias_diff = 0.0f;
+  // Collect smooth vectors from sidecar for ref.
+  std::map<uint16_t, std::vector<float>> ffn_s, ln1_s, ln2_s;
+  for (const auto& s : sidecar.sections) {
+    if (s.tag != 0x0004) continue;
+    if (s.site_kind == 4) ffn_s[s.block_idx] = DecodeF32Vec(s);
+    if (s.site_kind == 10) ln1_s[s.block_idx] = DecodeF32Vec(s);
+    if (s.site_kind == 11) ln2_s[s.block_idx] = DecodeF32Vec(s);
+  }
+  EXPECT_EQ(ffn_s.size(), 10u);
+  EXPECT_EQ(ln1_s.size(), 10u);
+  EXPECT_EQ(ln2_s.size(), 10u);
+  for (const auto& sec : sidecar.sections) {
+    if (sec.tag != 0x0002) continue;
+    uint8_t kind = sec.site_kind;
+    uint8_t sub = sec.sub_op;
+    uint16_t blk = sec.block_idx;
+    std::vector<float> scales = DecodeF32Vec(sec);
+    // Source FP.
+    std::vector<float> fp_w, fp_b;
+    bool is_smolgen_ln = false;
+    if (kind == 1) {
+      const auto& enc = ref.weights().encoder(blk);
+      const auto* lw = (sub == 1 ? &enc.mha().q_w()
+                                 : (sub == 2 ? &enc.mha().k_w() : &enc.mha().v_w()));
+      const auto* lb = (sub == 1 ? &enc.mha().q_b()
+                                 : (sub == 2 ? &enc.mha().k_b() : &enc.mha().v_b()));
+      fp_w = LayerAdapter(*lw).as_vector();
+      fp_b = LayerAdapter(*lb).as_vector();
+    } else if (kind == 2) {
+      const auto& enc = ref.weights().encoder(blk);
+      fp_w = LayerAdapter(enc.mha().dense_w()).as_vector();
+      fp_b = LayerAdapter(enc.mha().dense_b()).as_vector();
+    } else if (kind == 3) {
+      const auto& enc = ref.weights().encoder(blk);
+      fp_w = LayerAdapter(enc.ffn().dense1_w()).as_vector();
+      fp_b = LayerAdapter(enc.ffn().dense1_b()).as_vector();
+      const auto& s = ffn_s[blk];
+      size_t dff = s.size();
+      size_t din = fp_w.size() / dff;
+      for (size_t c = 0; c < dff; ++c) {
+        float inv = 1.0f / static_cast<float>(std::sqrt(static_cast<double>(s[c])));
+        for (size_t k = 0; k < din; ++k) fp_w[c * din + k] *= inv;
+        fp_b[c] *= inv;
+      }
+    } else if (kind == 4) {
+      const auto& enc = ref.weights().encoder(blk);
+      fp_w = LayerAdapter(enc.ffn().dense2_w()).as_vector();
+      fp_b = LayerAdapter(enc.ffn().dense2_b()).as_vector();
+      const auto& s = ffn_s[blk];
+      size_t dff = s.size();
+      size_t dout = fp_w.size() / dff;
+      for (size_t o = 0; o < dout; ++o) {
+        for (size_t c = 0; c < dff; ++c) fp_w[o * dff + c] *= s[c];
+      }
+    } else if (kind == 8) {
+      const auto& enc = ref.weights().encoder(blk);
+      fp_w = LayerAdapter(enc.mha().smolgen().compress()).as_vector();
+    } else if (kind == 9) {
+      const auto& enc = ref.weights().encoder(blk);
+      fp_w = LayerAdapter(enc.mha().smolgen().dense1_w()).as_vector();
+      fp_b = LayerAdapter(enc.mha().smolgen().dense1_b()).as_vector();
+    } else if (kind == 10) {
+      const auto& enc = ref.weights().encoder(blk);
+      fp_w = LayerAdapter(enc.mha().smolgen().dense2_w()).as_vector();
+      fp_b = LayerAdapter(enc.mha().smolgen().dense2_b()).as_vector();
+      const auto& s = ln1_s[blk];
+      size_t in_ch = s.size();
+      size_t nout = fp_w.size() / in_ch;
+      for (size_t o = 0; o < nout; ++o) {
+        for (size_t j = 0; j < in_ch; ++j) fp_w[o * in_ch + j] *= s[j];
+      }
+      is_smolgen_ln = true;
+    } else if (kind == 11) {
+      fp_w = LayerAdapter(ref.weights().smolgen_w()).as_vector();
+      const auto& s = ln2_s.begin()->second;
+      size_t in_ch = s.size();
+      size_t nout = fp_w.size() / in_ch;
+      for (size_t o = 0; o < nout; ++o) {
+        for (size_t j = 0; j < in_ch; ++j) fp_w[o * in_ch + j] *= s[j];
+      }
+    } else {
+      FAIL() << "unexpected kind " << (int)kind;
+    }
+    // Bias delta.
+    const QcalSection* bd = FindSec(sidecar, 0x0003, kind, sub, blk);
+    std::vector<float> bias_exp = fp_b;
+    if (bias_exp.empty() && (kind == 8 || kind == 11)) {
+      bias_exp.assign(scales.size(), 0.0f);
+    }
+    ASSERT_EQ(bias_exp.size(), scales.size());
+    if (bd != nullptr) {
+      auto d = DecodeF32Vec(*bd);
+      ASSERT_EQ(d.size(), bias_exp.size());
+      for (size_t i = 0; i < bias_exp.size(); ++i) bias_exp[i] += d[i];
+    } else {
+      EXPECT_TRUE(kind == 8 || kind == 11);
+    }
+    // Loader output.
+    const pblczero::Weights::Layer* out_w = nullptr;
+    const pblczero::Weights::Layer* out_b = nullptr;
+    const auto& wout = loaded.weights.weights();
+    if (kind == 1) {
+      const auto& enc = wout.encoder(blk);
+      out_w = (sub == 1 ? &enc.mha().q_w() : (sub == 2 ? &enc.mha().k_w() : &enc.mha().v_w()));
+      out_b = (sub == 1 ? &enc.mha().q_b() : (sub == 2 ? &enc.mha().k_b() : &enc.mha().v_b()));
+    } else if (kind == 2) {
+      out_w = &wout.encoder(blk).mha().dense_w();
+      out_b = &wout.encoder(blk).mha().dense_b();
+    } else if (kind == 3) {
+      out_w = &wout.encoder(blk).ffn().dense1_w();
+      out_b = &wout.encoder(blk).ffn().dense1_b();
+    } else if (kind == 4) {
+      out_w = &wout.encoder(blk).ffn().dense2_w();
+      out_b = &wout.encoder(blk).ffn().dense2_b();
+    } else if (kind == 8) {
+      out_w = &wout.encoder(blk).mha().smolgen().compress();
+    } else if (kind == 9) {
+      out_w = &wout.encoder(blk).mha().smolgen().dense1_w();
+      out_b = &wout.encoder(blk).mha().smolgen().dense1_b();
+    } else if (kind == 10) {
+      out_w = &wout.encoder(blk).mha().smolgen().dense2_w();
+      out_b = &wout.encoder(blk).mha().smolgen().dense2_b();
+    } else if (kind == 11) {
+      out_w = &wout.smolgen_w();
+    }
+    ASSERT_NE(out_w, nullptr);
+    EXPECT_EQ(out_w->encoding(), pblczero::Weights::Layer::INT8);
+    std::vector<int8_t> got_i8 = LayerAdapter(*out_w).as_int8_vector();
+    std::vector<int8_t> ref_i8 = TestQuant(fp_w, scales);
+    size_t diffs = CountInt8Diffs(got_i8, ref_i8);
+    EXPECT_EQ(diffs, 0u) << "kind " << (int)kind << " sub " << (int)sub << " blk " << blk;
+    total_int_diffs += diffs;
+    if (out_b != nullptr) {
+      std::vector<float> got_b = LayerAdapter(*out_b).as_vector();
+      max_bias_diff = std::max(max_bias_diff, MaxAbsDiff(got_b, bias_exp));
+    }
+    (void)is_smolgen_ln;
+  }
+  // LN1/LN2 reconstruction.
+  for (uint16_t b = 0; b < 10; ++b) {
+    const auto& ref_enc = ref.weights().encoder(b);
+    const auto& out_enc = loaded.weights.weights().encoder(b);
+    std::vector<float> ref_g1 = LayerAdapter(ref_enc.mha().smolgen().ln1_gammas()).as_vector();
+    std::vector<float> got_g1 = LayerAdapter(out_enc.mha().smolgen().ln1_gammas()).as_vector();
+    const auto& s1 = ln1_s[b];
+    for (size_t i = 0; i < ref_g1.size(); ++i) ref_g1[i] /= s1[i];
+    max_ln_diff = std::max(max_ln_diff, MaxAbsDiff(got_g1, ref_g1));
+    std::vector<float> ref_g2 = LayerAdapter(ref_enc.mha().smolgen().ln2_gammas()).as_vector();
+    std::vector<float> got_g2 = LayerAdapter(out_enc.mha().smolgen().ln2_gammas()).as_vector();
+    const auto& s2 = ln2_s[b];
+    for (size_t i = 0; i < ref_g2.size(); ++i) ref_g2[i] /= s2[i % 256];
+    max_ln_diff = std::max(max_ln_diff, MaxAbsDiff(got_g2, ref_g2));
+  }
+  EXPECT_EQ(total_int_diffs, 0u);
+  EXPECT_LE(max_bias_diff, 1e-6f) << max_bias_diff;
+  EXPECT_LE(max_ln_diff, 1e-6f) << max_ln_diff;
+}
+
+TEST(QcalLoaderV2, T74_P2_DynFix_BitExact) {
+  using namespace QcalV2Gate;
+  if (!FilesExistForGate()) GTEST_SKIP();
+  auto loaded = LoadWeightsFromFileWithMetadata(kT74Src);
+  const auto sidecar = LoadQcalFile(kT74Qcal);
+  EXPECT_EQ(sidecar.format_version, 2u);
+  EXPECT_EQ(sidecar.tiers_mask, 0x11u);
+  EXPECT_EQ(sidecar.arch, "resnet");
+  EXPECT_EQ(sidecar.site_count, 22u);
+  EXPECT_EQ(sidecar.section_count, 64u);
+  WeightsFile ref = loaded.weights;
+  QcalApplyStats st =
+      ApplyQcalToWeights(sidecar, loaded.proto_sha256, &loaded.weights);
+  EXPECT_EQ(st.sites_applied, 22u);
+  size_t w_count = 0;
+  for (const auto& s : sidecar.sections) {
+    if (s.tag == 0x0002) ++w_count;
+  }
+  EXPECT_EQ(w_count, 22u);
+  EXPECT_EQ(st.layers_quantized, w_count);
+  BaseWeights bw(loaded.weights.weights());
+  LegacyWeights lw(loaded.weights.weights());
+  ASSERT_EQ(bw.residual.size(), 10u);
+  for (size_t b = 0; b < 10; ++b) {
+    EXPECT_TRUE(bw.residual[b].conv1.has_int8) << b;
+    EXPECT_FALSE(bw.residual[b].conv1.dynamic_act) << b;
+    EXPECT_TRUE(bw.residual[b].conv2.has_int8) << b;
+  }
+  EXPECT_TRUE(lw.policy1.has_int8);
+  EXPECT_TRUE(lw.policy1.dynamic_act);
+  EXPECT_TRUE(lw.policy.has_int8);
+  EXPECT_TRUE(lw.policy.dynamic_act);
+  // Flags preserved.
+  for (const auto& site : loaded.weights.weights().int8_calibration().site()) {
+    if (site.kind() == pblczero::Weights::Int8Site::POLICY_CONV1) {
+      EXPECT_EQ(site.flags() & 0x0001u, 0x0001u);
+    }
+    if (site.kind() == pblczero::Weights::Int8Site::RESIDUAL_CONV1) {
+      EXPECT_TRUE(!site.has_flags() || (site.flags() & 0x0001u) == 0u);
+    }
+  }
+  // Bit-exact INT8 + bias <=1e-6.
+  size_t total_diffs = 0;
+  float max_bias = 0.0f;
+  for (const auto& sec : sidecar.sections) {
+    if (sec.tag != 0x0002) continue;
+    uint8_t kind = sec.site_kind;
+    uint8_t sub = sec.sub_op;
+    uint16_t blk = sec.block_idx;
+    std::vector<float> scales = DecodeF32Vec(sec);
+    std::vector<float> fp_w, fp_b;
+    if (kind == 5) {
+      TestFoldConv(ref.weights().residual(blk).conv1(), &fp_w, &fp_b);
+    } else if (kind == 6) {
+      TestFoldConv(ref.weights().residual(blk).conv2(), &fp_w, &fp_b);
+    } else if (kind == 12) {
+      TestFoldConv(ref.weights().policy1(), &fp_w, &fp_b);
+    } else if (kind == 13) {
+      TestFoldConv(ref.weights().policy(), &fp_w, &fp_b);
+    } else {
+      FAIL() << "unexpected kind " << (int)kind;
+    }
+    const QcalSection* bd = FindSec(sidecar, 0x0003, kind, sub, blk);
+    ASSERT_NE(bd, nullptr);
+    auto d = DecodeF32Vec(*bd);
+    ASSERT_EQ(d.size(), fp_b.size());
+    for (size_t i = 0; i < fp_b.size(); ++i) fp_b[i] += d[i];
+    const pblczero::Weights::Layer* out_w = nullptr;
+    const pblczero::Weights::Layer* out_b = nullptr;
+    const auto& wout = loaded.weights.weights();
+    if (kind == 5) {
+      out_w = &wout.residual(blk).conv1().weights();
+      out_b = &wout.residual(blk).conv1().biases();
+    } else if (kind == 6) {
+      out_w = &wout.residual(blk).conv2().weights();
+      out_b = &wout.residual(blk).conv2().biases();
+    } else if (kind == 12) {
+      out_w = &wout.policy1().weights();
+      out_b = &wout.policy1().biases();
+    } else if (kind == 13) {
+      out_w = &wout.policy().weights();
+      out_b = &wout.policy().biases();
+    }
+    ASSERT_NE(out_w, nullptr);
+    auto got_i8 = LayerAdapter(*out_w).as_int8_vector();
+    auto ref_i8 = TestQuant(fp_w, scales);
+    size_t diffs = CountInt8Diffs(got_i8, ref_i8);
+    EXPECT_EQ(diffs, 0u) << "kind " << (int)kind << " blk " << blk;
+    total_diffs += diffs;
+    auto got_b = LayerAdapter(*out_b).as_vector();
+    max_bias = std::max(max_bias, MaxAbsDiff(got_b, fp_b));
+  }
+  EXPECT_EQ(total_diffs, 0u);
+  EXPECT_LE(max_bias, 1e-6f);
+}
+TEST(QcalLoaderV2, T79_P2_DynFix_BitExact) {
+  using namespace QcalV2Gate;
+  if (!FilesExistForGate()) GTEST_SKIP();
+  auto loaded = LoadWeightsFromFileWithMetadata(kT79Src);
+  const auto sidecar = LoadQcalFile(kT79Qcal);
+  EXPECT_EQ(sidecar.format_version, 2u);
+  EXPECT_EQ(sidecar.tiers_mask, 0x11u);
+  EXPECT_EQ(sidecar.arch, "resnet");
+  EXPECT_EQ(sidecar.site_count, 33u);
+  EXPECT_EQ(sidecar.section_count, 96u);
+  WeightsFile ref = loaded.weights;
+  QcalApplyStats st =
+      ApplyQcalToWeights(sidecar, loaded.proto_sha256, &loaded.weights);
+  EXPECT_EQ(st.sites_applied, 33u);
+  size_t w_count = 0;
+  for (const auto& s : sidecar.sections) {
+    if (s.tag == 0x0002) ++w_count;
+  }
+  EXPECT_EQ(w_count, 33u);
+  BaseWeights bw(loaded.weights.weights());
+  LegacyWeights lw(loaded.weights.weights());
+  ASSERT_EQ(bw.residual.size(), 15u);
+  for (size_t b = 0; b < 15; ++b) {
+    EXPECT_TRUE(bw.residual[b].conv1.has_int8) << b;
+    EXPECT_TRUE(bw.residual[b].conv2.has_int8) << b;
+  }
+  EXPECT_TRUE(lw.has_attn_pol_int8);
+  EXPECT_TRUE(lw.attn_pol_dynamic_act);
+  EXPECT_FALSE(lw.ip_pol_w_i8.empty());
+  EXPECT_FALSE(lw.ip2_pol_w_i8.empty());
+  EXPECT_FALSE(lw.ip3_pol_w_i8.empty());
+  // Bit-exact for trunk + attn_pol.
+  size_t total_diffs = 0;
+  float max_bias = 0.0f;
+  for (const auto& sec : sidecar.sections) {
+    if (sec.tag != 0x0002) continue;
+    uint8_t kind = sec.site_kind;
+    uint8_t sub = sec.sub_op;
+    uint16_t blk = sec.block_idx;
+    std::vector<float> scales = DecodeF32Vec(sec);
+    std::vector<float> fp_w, fp_b;
+    if (kind == 5) {
+      TestFoldConv(ref.weights().residual(blk).conv1(), &fp_w, &fp_b);
+    } else if (kind == 6) {
+      TestFoldConv(ref.weights().residual(blk).conv2(), &fp_w, &fp_b);
+    } else if (kind == 14) {
+      fp_w = LayerAdapter(ref.weights().ip_pol_w()).as_vector();
+      fp_b = LayerAdapter(ref.weights().ip_pol_b()).as_vector();
+    } else if (kind == 15 && sub == 1) {
+      fp_w = LayerAdapter(ref.weights().ip2_pol_w()).as_vector();
+      fp_b = LayerAdapter(ref.weights().ip2_pol_b()).as_vector();
+    } else if (kind == 15 && sub == 2) {
+      fp_w = LayerAdapter(ref.weights().ip3_pol_w()).as_vector();
+      fp_b = LayerAdapter(ref.weights().ip3_pol_b()).as_vector();
+    } else {
+      FAIL() << "unexpected kind " << (int)kind << " sub " << (int)sub;
+    }
+    const QcalSection* bd = FindSec(sidecar, 0x0003, kind, sub, blk);
+    ASSERT_NE(bd, nullptr);
+    auto d = DecodeF32Vec(*bd);
+    ASSERT_EQ(d.size(), fp_b.size());
+    for (size_t i = 0; i < fp_b.size(); ++i) fp_b[i] += d[i];
+    const pblczero::Weights::Layer* out_w = nullptr;
+    const pblczero::Weights::Layer* out_b = nullptr;
+    const auto& wout = loaded.weights.weights();
+    if (kind == 5) {
+      out_w = &wout.residual(blk).conv1().weights();
+      out_b = &wout.residual(blk).conv1().biases();
+    } else if (kind == 6) {
+      out_w = &wout.residual(blk).conv2().weights();
+      out_b = &wout.residual(blk).conv2().biases();
+    } else if (kind == 14) {
+      out_w = &wout.ip_pol_w();
+      out_b = &wout.ip_pol_b();
+    } else if (kind == 15 && sub == 1) {
+      out_w = &wout.ip2_pol_w();
+      out_b = &wout.ip2_pol_b();
+    } else if (kind == 15 && sub == 2) {
+      out_w = &wout.ip3_pol_w();
+      out_b = &wout.ip3_pol_b();
+    }
+    ASSERT_NE(out_w, nullptr);
+    auto got_i8 = LayerAdapter(*out_w).as_int8_vector();
+    auto ref_i8 = TestQuant(fp_w, scales);
+    size_t diffs = CountInt8Diffs(got_i8, ref_i8);
+    EXPECT_EQ(diffs, 0u) << "kind " << (int)kind << " sub " << (int)sub;
+    total_diffs += diffs;
+    auto got_b = LayerAdapter(*out_b).as_vector();
+    max_bias = std::max(max_bias, MaxAbsDiff(got_b, fp_b));
+  }
+  EXPECT_EQ(total_diffs, 0u);
+  EXPECT_LE(max_bias, 1e-6f);
+}
+TEST(QcalLoaderV2, RejectsHashMismatchAndCorruptPayload) {
+  using namespace QcalV2Gate;
+  if (!FilesExistForGate()) GTEST_SKIP();
+  auto loaded = LoadWeightsFromFileWithMetadata(kT74Src);
+  const auto sidecar = LoadQcalFile(kT74Qcal);
+  // Hash mismatch must abort without mutating.
+  {
+    WeightsFile copy = loaded.weights;
+    std::string bad_sha(64, '0');
+    EXPECT_THROW(ApplyQcalToWeights(sidecar, bad_sha, &copy), Exception);
+    EXPECT_FALSE(WeightsHaveAnyInt8Layer(copy.weights()));
+  }
+  // Corrupt payload (flip bit) must be rejected at parse time (CRC).
+  {
+    std::string raw;
+    {
+      std::ifstream f(kT74Qcal, std::ios::binary);
+      std::ostringstream ss;
+      ss << f.rdbuf();
+      raw = ss.str();
+    }
+    ASSERT_GT(raw.size(), 500u);
+    raw[raw.size() - 10] ^= 0x01;
+    EXPECT_THROW(ParseQcalBuffer(raw), Exception);
+  }
+  // Truncated payload must be rejected.
+  {
+    std::string raw;
+    {
+      std::ifstream f(kT79Qcal, std::ios::binary);
+      std::ostringstream ss;
+      ss << f.rdbuf();
+      raw = ss.str();
+    }
+    std::string trunc = raw.substr(0, raw.size() - 8);
+    EXPECT_THROW(ParseQcalBuffer(trunc), Exception);
+  }
+}
+
 }  // namespace
 }  // namespace lczero
 

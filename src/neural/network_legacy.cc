@@ -58,7 +58,29 @@ struct IndexedInt8Sites {
   std::vector<const pblczero::Weights::Int8Site*> attn_out;
   std::vector<const pblczero::Weights::Int8Site*> ffn_in;
   std::vector<const pblczero::Weights::Int8Site*> ffn_mid;
+  const pblczero::Weights::Int8Site* input_conv = nullptr;
+  std::vector<const pblczero::Weights::Int8Site*> smolgen_compress;
+  std::vector<const pblczero::Weights::Int8Site*> smolgen_dense1;
+  std::vector<const pblczero::Weights::Int8Site*> smolgen_dense2;
+  const pblczero::Weights::Int8Site* smolgen_global = nullptr;
+  const pblczero::Weights::Int8Site* policy_conv1 = nullptr;
+  const pblczero::Weights::Int8Site* policy_conv2 = nullptr;
+  const pblczero::Weights::Int8Site* attn_pol_emb = nullptr;
+  const pblczero::Weights::Int8Site* attn_pol_qk = nullptr;
+  const pblczero::Weights::Int8Site* ip_emb = nullptr;
+  const pblczero::Weights::Int8Site* ip_emb_ffn_in = nullptr;
+  const pblczero::Weights::Int8Site* ip_emb_ffn_mid = nullptr;
+  const pblczero::Weights::Int8Site* value_head = nullptr;
+  const pblczero::Weights::Int8Site* mlh_head = nullptr;
 };
+
+constexpr uint32_t kFlagDynamicAct = 0x0001u;
+constexpr uint32_t kFlagSq109 = 0x0002u;
+constexpr uint32_t kFlagLnSmooth = 0x0004u;
+
+bool SiteHasDynamicAct(const pblczero::Weights::Int8Site& site) {
+  return site.has_flags() && ((site.flags() & kFlagDynamicAct) != 0u);
+}
 
 void AssignInt8SiteSlot(
     const pblczero::Weights::Int8Site& site, size_t block, size_t limit,
@@ -86,6 +108,9 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
   sites.attn_out.assign(num_enc, nullptr);
   sites.ffn_in.assign(num_enc, nullptr);
   sites.ffn_mid.assign(num_enc, nullptr);
+  sites.smolgen_compress.assign(num_enc, nullptr);
+  sites.smolgen_dense1.assign(num_enc, nullptr);
+  sites.smolgen_dense2.assign(num_enc, nullptr);
   if (!weights.has_int8_calibration()) return sites;
 
   for (const auto& site : weights.int8_calibration().site()) {
@@ -97,6 +122,20 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
       case pblczero::Weights::Int8Site::FFN_MID:
       case pblczero::Weights::Int8Site::RESIDUAL_CONV1:
       case pblczero::Weights::Int8Site::RESIDUAL_CONV2:
+      case pblczero::Weights::Int8Site::INPUT_CONV:
+      case pblczero::Weights::Int8Site::SMOLGEN_COMPRESS:
+      case pblczero::Weights::Int8Site::SMOLGEN_DENSE1:
+      case pblczero::Weights::Int8Site::SMOLGEN_DENSE2:
+      case pblczero::Weights::Int8Site::SMOLGEN_GLOBAL:
+      case pblczero::Weights::Int8Site::POLICY_CONV1:
+      case pblczero::Weights::Int8Site::POLICY_CONV2:
+      case pblczero::Weights::Int8Site::ATTN_POL_EMB:
+      case pblczero::Weights::Int8Site::ATTN_POL_QK:
+      case pblczero::Weights::Int8Site::IP_EMB:
+      case pblczero::Weights::Int8Site::IP_EMB_FFN_IN:
+      case pblczero::Weights::Int8Site::IP_EMB_FFN_MID:
+      case pblczero::Weights::Int8Site::VALUE_HEAD:
+      case pblczero::Weights::Int8Site::MLH_HEAD:
         if (!site.has_block()) {
           throw Exception("INT8 calibration site missing block index");
         }
@@ -130,6 +169,84 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
         break;
       case pblczero::Weights::Int8Site::FFN_MID:
         AssignInt8SiteSlot(site, block, num_enc, "FFN_MID", &sites.ffn_mid);
+        break;
+      case pblczero::Weights::Int8Site::SMOLGEN_COMPRESS:
+        AssignInt8SiteSlot(site, block, num_enc, "SMOLGEN_COMPRESS",
+                           &sites.smolgen_compress);
+        break;
+      case pblczero::Weights::Int8Site::SMOLGEN_DENSE1:
+        AssignInt8SiteSlot(site, block, num_enc, "SMOLGEN_DENSE1",
+                           &sites.smolgen_dense1);
+        break;
+      case pblczero::Weights::Int8Site::SMOLGEN_DENSE2:
+        AssignInt8SiteSlot(site, block, num_enc, "SMOLGEN_DENSE2",
+                           &sites.smolgen_dense2);
+        break;
+      case pblczero::Weights::Int8Site::INPUT_CONV:
+        if (sites.input_conv != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for INPUT_CONV");
+        }
+        sites.input_conv = &site;
+        break;
+      case pblczero::Weights::Int8Site::SMOLGEN_GLOBAL:
+        if (sites.smolgen_global != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for SMOLGEN_GLOBAL");
+        }
+        sites.smolgen_global = &site;
+        break;
+      case pblczero::Weights::Int8Site::POLICY_CONV1:
+        if (sites.policy_conv1 != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for POLICY_CONV1");
+        }
+        sites.policy_conv1 = &site;
+        break;
+      case pblczero::Weights::Int8Site::POLICY_CONV2:
+        if (sites.policy_conv2 != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for POLICY_CONV2");
+        }
+        sites.policy_conv2 = &site;
+        break;
+      case pblczero::Weights::Int8Site::ATTN_POL_EMB:
+        if (sites.attn_pol_emb != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for ATTN_POL_EMB");
+        }
+        sites.attn_pol_emb = &site;
+        break;
+      case pblczero::Weights::Int8Site::ATTN_POL_QK:
+        if (sites.attn_pol_qk != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for ATTN_POL_QK");
+        }
+        sites.attn_pol_qk = &site;
+        break;
+      case pblczero::Weights::Int8Site::IP_EMB:
+        if (sites.ip_emb != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for IP_EMB");
+        }
+        sites.ip_emb = &site;
+        break;
+      case pblczero::Weights::Int8Site::IP_EMB_FFN_IN:
+        if (sites.ip_emb_ffn_in != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for IP_EMB_FFN_IN");
+        }
+        sites.ip_emb_ffn_in = &site;
+        break;
+      case pblczero::Weights::Int8Site::IP_EMB_FFN_MID:
+        if (sites.ip_emb_ffn_mid != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for IP_EMB_FFN_MID");
+        }
+        sites.ip_emb_ffn_mid = &site;
+        break;
+      case pblczero::Weights::Int8Site::VALUE_HEAD:
+        if (sites.value_head != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for VALUE_HEAD");
+        }
+        sites.value_head = &site;
+        break;
+      case pblczero::Weights::Int8Site::MLH_HEAD:
+        if (sites.mlh_head != nullptr) {
+          throw Exception("Duplicate INT8 calibration site for MLH_HEAD");
+        }
+        sites.mlh_head = &site;
         break;
       default:
         break;
@@ -255,7 +372,8 @@ std::string IndexedBlockName(const char* prefix, int block_idx,
 }  // namespace
 
 BaseWeights::BaseWeights(const pblczero::Weights& weights)
-    : input(weights.input()),
+    : input(weights.input(), IndexInt8Sites(weights, false).input_conv,
+            "input"),
       ip_emb_preproc_w(LayerAdapter(weights.ip_emb_preproc_w()).as_vector()),
       ip_emb_preproc_b(LayerAdapter(weights.ip_emb_preproc_b()).as_vector()),
       ip_emb_w(LayerAdapter(weights.ip_emb_w()).as_vector()),
@@ -279,6 +397,22 @@ BaseWeights::BaseWeights(const pblczero::Weights& weights)
       smolgen_w(LayerAdapter(weights.smolgen_w()).as_vector()),
       has_smolgen(weights.has_smolgen_w()) {
   const IndexedInt8Sites sites = IndexInt8Sites(weights, true);
+  // Re-wire input/moves_left with sites when present (avoids double index).
+  // input/moves_left were constructed with a throwaway index above; rebuild
+  // them here with the real sites to keep construction single-sourced.
+  input = ConvBlock(weights.input(), sites.input_conv, "input");
+  // Only wire moves_left conv when it actually carries conv weights; the
+  // transformer MLH sites (kind 20 matmuls) must not attach to an empty conv.
+  const bool has_moves_conv =
+      LayerAdapter(weights.moves_left().weights()).size() != 0;
+  if (has_moves_conv) {
+    moves_left = ConvBlock(weights.moves_left(), sites.mlh_head, "moves_left");
+  }
+  // Wire ip_emb_ffn when QCALv2 sites for kinds 17/18 are present.
+  if (sites.ip_emb_ffn_in != nullptr || sites.ip_emb_ffn_mid != nullptr) {
+    ip_emb_ffn = FFN(weights.ip_emb_ffn(), sites.ip_emb_ffn_in,
+                     sites.ip_emb_ffn_mid, "ip_emb_ffn");
+  }
   for (int i = 0; i < static_cast<int>(weights.residual_size()); ++i) {
     residual.emplace_back(weights.residual(i), sites.residual_conv1[i],
                           sites.residual_conv2[i], i);
@@ -287,7 +421,38 @@ BaseWeights::BaseWeights(const pblczero::Weights& weights)
   for (int i = 0; i < static_cast<int>(weights.encoder_size()); ++i) {
     encoder.emplace_back(weights.encoder(i), sites.attn_in[i],
                          sites.attn_out[i], sites.ffn_in[i], sites.ffn_mid[i],
-                         i);
+                         sites.smolgen_compress[i], sites.smolgen_dense1[i],
+                         sites.smolgen_dense2[i], i);
+  }
+  if (sites.smolgen_global != nullptr &&
+      LayerHasInt8WithScales(weights.smolgen_w())) {
+    std::vector<int8_t> tmp_i8;
+    std::vector<float> tmp_sc;
+    size_t in_ch = 0;
+    TryExtractMatrixInt8(weights.smolgen_w(), "smolgen_w", &tmp_i8, &tmp_sc,
+                         &in_ch);
+    if (SiteHasDynamicAct(*sites.smolgen_global)) {
+      has_smolgen_w_int8 = true;
+      smolgen_w_i8 = std::move(tmp_i8);
+      smolgen_w_scales = std::move(tmp_sc);
+      smolgen_w_dynamic_act = true;
+    } else {
+      std::string reason;
+      float sc = 0.0f;
+      uint8_t zp = 0;
+      if (!TryParseActivationSite(*sites.smolgen_global, in_ch, &sc, &zp,
+                                  &reason)) {
+        CERR << "WARNING: Disabling INT8 for smolgen_w (" << reason
+             << "); running layer in FP32.";
+      } else {
+        has_smolgen_w_int8 = true;
+        smolgen_w_i8 = std::move(tmp_i8);
+        smolgen_w_scales = std::move(tmp_sc);
+        smolgen_w_act_scale = sc;
+        smolgen_w_act_zp = zp;
+        smolgen_w_dynamic_act = false;
+      }
+    }
   }
 }
 
@@ -384,6 +549,13 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
     return;
   }
   const size_t in_channels = row_size / 9;
+  if (SiteHasDynamicAct(*site)) {
+    has_int8 = true;
+    weights_i8 = LayerAdapter(block.weights(), name).as_int8_vector();
+    w_scales = block.weights().scales();
+    dynamic_act = true;
+    return;
+  }
   float candidate_scale = 0.0f;
   uint8_t candidate_zp = 0;
   if (!TryParseActivationSite(*site, in_channels, &candidate_scale,
@@ -398,11 +570,15 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
   w_scales = block.weights().scales();
   act_scale = candidate_scale;
   act_zp = candidate_zp;
+  dynamic_act = false;
 }
 
 BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
                       const pblczero::Weights::Int8Site* attn_in_site,
                       const pblczero::Weights::Int8Site* attn_out_site,
+                      const pblczero::Weights::Int8Site* smolgen_compress_site,
+                      const pblczero::Weights::Int8Site* smolgen_dense1_site,
+                      const pblczero::Weights::Int8Site* smolgen_dense2_site,
                       const char* name)
     : q_w(DecodeLayerWeights(mha.q_w(), mha.q_b(), std::string(name) + ".q_w")),
       q_b(LayerAdapter(mha.q_b()).as_vector()),
@@ -413,7 +589,8 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
       dense_w(DecodeLayerWeights(mha.dense_w(), mha.dense_b(),
                                  std::string(name) + ".dense_w")),
       dense_b(LayerAdapter(mha.dense_b()).as_vector()),
-      smolgen(Smolgen(mha.smolgen())),
+      smolgen(Smolgen(mha.smolgen(), smolgen_compress_site,
+                      smolgen_dense1_site, smolgen_dense2_site, name)),
       has_smolgen(mha.has_smolgen()) {
   if (mha.has_rpe_q() || mha.has_rpe_k() || mha.has_rpe_v()) {
     throw Exception("RPE weights file not supported.");
@@ -436,10 +613,20 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
       std::string reason;
       float qkv_scale = 0.0f;
       uint8_t qkv_zp = 0;
+      const bool qkv_dynamic = SiteHasDynamicAct(*attn_in_site);
       if (q_in != k_in || q_in != v_in) {
         CERR << "WARNING: Disabling INT8 for " << name
              << ".qkv (mismatched Q/K/V input dimensions); running layer in "
                 "FP32.";
+      } else if (qkv_dynamic) {
+        has_qkv_int8 = true;
+        q_w_i8 = std::move(q_i8);
+        k_w_i8 = std::move(k_i8);
+        v_w_i8 = std::move(v_i8);
+        q_w_scales = std::move(q_scales);
+        k_w_scales = std::move(k_scales);
+        v_w_scales = std::move(v_scales);
+        qkv_dynamic_act = true;
       } else if (!TryParseActivationSite(*attn_in_site, q_in, &qkv_scale,
                                          &qkv_zp, &reason)) {
         CERR << "WARNING: Disabling INT8 for " << name << ".qkv (" << reason
@@ -454,6 +641,7 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
         v_w_scales = std::move(v_scales);
         qkv_act_scale = qkv_scale;
         qkv_act_zp = qkv_zp;
+        qkv_dynamic_act = false;
       }
     }
   }
@@ -472,8 +660,13 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
       std::string reason;
       float d_scale = 0.0f;
       uint8_t d_zp = 0;
-      if (!TryParseActivationSite(*attn_out_site, d_in, &d_scale, &d_zp,
-                                  &reason)) {
+      if (SiteHasDynamicAct(*attn_out_site)) {
+        has_dense_int8 = true;
+        dense_w_i8 = std::move(d_i8);
+        dense_w_scales = std::move(d_scales);
+        dense_dynamic_act = true;
+      } else if (!TryParseActivationSite(*attn_out_site, d_in, &d_scale, &d_zp,
+                                         &reason)) {
         CERR << "WARNING: Disabling INT8 for " << name << ".dense (" << reason
              << "); running layer in FP32.";
       } else {
@@ -482,6 +675,7 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
         dense_w_scales = std::move(d_scales);
         dense_act_scale = d_scale;
         dense_act_zp = d_zp;
+        dense_dynamic_act = false;
       }
     }
   }
@@ -511,8 +705,13 @@ BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
       std::string reason;
       float d1_scale = 0.0f;
       uint8_t d1_zp = 0;
-      if (!TryParseActivationSite(*ffn_in_site, d1_in, &d1_scale, &d1_zp,
-                                  &reason)) {
+      if (SiteHasDynamicAct(*ffn_in_site)) {
+        has_dense1_int8 = true;
+        dense1_w_i8 = std::move(d1_i8);
+        dense1_w_scales = std::move(d1_scales);
+        dense1_dynamic_act = true;
+      } else if (!TryParseActivationSite(*ffn_in_site, d1_in, &d1_scale, &d1_zp,
+                                         &reason)) {
         CERR << "WARNING: Disabling INT8 for " << name << ".dense1 (" << reason
              << "); running layer in FP32.";
       } else {
@@ -521,6 +720,7 @@ BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
         dense1_w_scales = std::move(d1_scales);
         dense1_act_scale = d1_scale;
         dense1_act_zp = d1_zp;
+        dense1_dynamic_act = false;
       }
     }
   }
@@ -539,8 +739,13 @@ BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
       std::string reason;
       float d2_scale = 0.0f;
       uint8_t d2_zp = 0;
-      if (!TryParseActivationSite(*ffn_mid_site, d2_in, &d2_scale, &d2_zp,
-                                  &reason)) {
+      if (SiteHasDynamicAct(*ffn_mid_site)) {
+        has_dense2_int8 = true;
+        dense2_w_i8 = std::move(d2_i8);
+        dense2_w_scales = std::move(d2_scales);
+        dense2_dynamic_act = true;
+      } else if (!TryParseActivationSite(*ffn_mid_site, d2_in, &d2_scale, &d2_zp,
+                                         &reason)) {
         CERR << "WARNING: Disabling INT8 for " << name << ".dense2 (" << reason
              << "); running layer in FP32.";
       } else {
@@ -549,6 +754,7 @@ BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
         dense2_w_scales = std::move(d2_scales);
         dense2_act_scale = d2_scale;
         dense2_act_zp = d2_zp;
+        dense2_dynamic_act = false;
       }
     }
   }
@@ -559,8 +765,12 @@ BaseWeights::EncoderLayer::EncoderLayer(
     const pblczero::Weights::Int8Site* attn_in_site,
     const pblczero::Weights::Int8Site* attn_out_site,
     const pblczero::Weights::Int8Site* ffn_in_site,
-    const pblczero::Weights::Int8Site* ffn_mid_site, int block_idx)
-    : mha(encoder.mha(), attn_in_site, attn_out_site,
+    const pblczero::Weights::Int8Site* ffn_mid_site,
+    const pblczero::Weights::Int8Site* smolgen_compress_site,
+    const pblczero::Weights::Int8Site* smolgen_dense1_site,
+    const pblczero::Weights::Int8Site* smolgen_dense2_site, int block_idx)
+    : mha(encoder.mha(), attn_in_site, attn_out_site, smolgen_compress_site,
+          smolgen_dense1_site, smolgen_dense2_site,
           IndexedBlockName("encoder", block_idx, "mha").c_str()),
       ln1_gammas(LayerAdapter(encoder.ln1_gammas()).as_vector()),
       ln1_betas(LayerAdapter(encoder.ln1_betas()).as_vector()),
@@ -569,7 +779,11 @@ BaseWeights::EncoderLayer::EncoderLayer(
       ln2_gammas(LayerAdapter(encoder.ln2_gammas()).as_vector()),
       ln2_betas(LayerAdapter(encoder.ln2_betas()).as_vector()) {}
 
-BaseWeights::Smolgen::Smolgen(const pblczero::Weights::Smolgen& smolgen)
+BaseWeights::Smolgen::Smolgen(
+    const pblczero::Weights::Smolgen& smolgen,
+    const pblczero::Weights::Int8Site* compress_site,
+    const pblczero::Weights::Int8Site* dense1_site,
+    const pblczero::Weights::Int8Site* dense2_site, const char* name)
     : compress(LayerAdapter(smolgen.compress()).as_vector()),
       dense1_w(LayerAdapter(smolgen.dense1_w()).as_vector()),
       dense1_b(LayerAdapter(smolgen.dense1_b()).as_vector()),
@@ -578,7 +792,56 @@ BaseWeights::Smolgen::Smolgen(const pblczero::Weights::Smolgen& smolgen)
       dense2_w(LayerAdapter(smolgen.dense2_w()).as_vector()),
       dense2_b(LayerAdapter(smolgen.dense2_b()).as_vector()),
       ln2_gammas(LayerAdapter(smolgen.ln2_gammas()).as_vector()),
-      ln2_betas(LayerAdapter(smolgen.ln2_betas()).as_vector()) {}
+      ln2_betas(LayerAdapter(smolgen.ln2_betas()).as_vector()) {
+  auto enable_mat = [](const pblczero::Weights::Layer& layer,
+                        const pblczero::Weights::Int8Site* site,
+                        const char* lname, std::vector<int8_t>* out_i8,
+                        Vec* out_scales, bool* out_dynamic,
+                        float* out_scale, uint8_t* out_zp, bool* out_has) {
+    if (site == nullptr) return;
+    if (!LayerHasInt8WithScales(layer)) {
+      CERR << "WARNING: Disabling INT8 for " << lname
+           << " (float weights at INT8 site are not supported by this backend "
+              "yet); running layer in FP32.";
+      return;
+    }
+    std::vector<int8_t> tmp_i8;
+    std::vector<float> tmp_scales;
+    size_t in_ch = 0;
+    TryExtractMatrixInt8(layer, lname, &tmp_i8, &tmp_scales, &in_ch);
+    if (SiteHasDynamicAct(*site)) {
+      *out_has = true;
+      *out_i8 = std::move(tmp_i8);
+      *out_scales = std::move(tmp_scales);
+      *out_dynamic = true;
+      return;
+    }
+    std::string reason;
+    float sc = 0.0f;
+    uint8_t zp = 0;
+    if (!TryParseActivationSite(*site, in_ch, &sc, &zp, &reason)) {
+      CERR << "WARNING: Disabling INT8 for " << lname << " (" << reason
+           << "); running layer in FP32.";
+      return;
+    }
+    *out_has = true;
+    *out_i8 = std::move(tmp_i8);
+    *out_scales = std::move(tmp_scales);
+    *out_scale = sc;
+    *out_zp = zp;
+    *out_dynamic = false;
+  };
+  std::string base(name);
+  enable_mat(smolgen.compress(), compress_site, (base + ".compress").c_str(),
+             &compress_i8, &compress_scales, &compress_dynamic_act,
+             &compress_act_scale, &compress_act_zp, &has_compress_int8);
+  enable_mat(smolgen.dense1_w(), dense1_site, (base + ".dense1_w").c_str(),
+             &dense1_w_i8, &dense1_w_scales, &dense1_dynamic_act,
+             &dense1_act_scale, &dense1_act_zp, &has_dense1_int8);
+  enable_mat(smolgen.dense2_w(), dense2_site, (base + ".dense2_w").c_str(),
+             &dense2_w_i8, &dense2_w_scales, &dense2_dynamic_act,
+             &dense2_act_scale, &dense2_act_zp, &has_dense2_int8);
+}
 
 MultiHeadWeights::PolicyHead::PolicyHead(
     const pblczero::Weights::PolicyHead& policyhead, Vec& w, Vec& b)
@@ -611,6 +874,93 @@ MultiHeadWeights::ValueHead::ValueHead(
       ip_val_err_w(LayerAdapter(valuehead.ip_val_err_w()).as_vector()),
       ip_val_err_b(LayerAdapter(valuehead.ip_val_err_b()).as_vector()) {}
 
+namespace {
+void TryEnableAttnPolInt8(const pblczero::Weights& weights,
+                          const IndexedInt8Sites& sites, const char* owner,
+                          bool* has_attn, std::vector<int8_t>* ip_i8,
+                          std::vector<int8_t>* ip2_i8,
+                          std::vector<int8_t>* ip3_i8,
+                          std::vector<int8_t>* ip4_i8, BaseWeights::Vec* ip_sc,
+                          BaseWeights::Vec* ip2_sc, BaseWeights::Vec* ip3_sc,
+                          BaseWeights::Vec* ip4_sc, bool* dyn, float* sc,
+                          uint8_t* zp) {
+  const auto* emb_site = sites.attn_pol_emb;
+  const auto* qk_site = sites.attn_pol_qk;
+  const pblczero::Weights::Int8Site* site =
+      (emb_site != nullptr ? emb_site : qk_site);
+  if (site == nullptr) return;
+  // Require all present weight layers to be INT8; otherwise fall back.
+  bool any_int8 = LayerHasInt8WithScales(weights.ip_pol_w()) ||
+                  LayerHasInt8WithScales(weights.ip2_pol_w()) ||
+                  LayerHasInt8WithScales(weights.ip3_pol_w()) ||
+                  LayerHasInt8WithScales(weights.ip4_pol_w());
+  if (!any_int8) return;
+  auto get_scales = [](const pblczero::Weights::Layer& l) {
+    return l.scales();
+  };
+  // Populate per-layer i8/scales for layers that are INT8; leave others empty.
+  if (LayerHasInt8WithScales(weights.ip_pol_w())) {
+    size_t in_ch = 0;
+    TryExtractMatrixInt8(weights.ip_pol_w(), "ip_pol_w", ip_i8, ip_sc, &in_ch);
+    (void)get_scales;
+  }
+  if (LayerHasInt8WithScales(weights.ip2_pol_w())) {
+    size_t in_ch = 0;
+    std::vector<int8_t> t8;
+    BaseWeights::Vec tsc;
+    TryExtractMatrixInt8(weights.ip2_pol_w(), "ip2_pol_w", &t8, &tsc, &in_ch);
+    *ip2_i8 = std::move(t8);
+    *ip2_sc = std::move(tsc);
+  }
+  if (LayerHasInt8WithScales(weights.ip3_pol_w())) {
+    size_t in_ch = 0;
+    std::vector<int8_t> t8;
+    BaseWeights::Vec tsc;
+    TryExtractMatrixInt8(weights.ip3_pol_w(), "ip3_pol_w", &t8, &tsc, &in_ch);
+    *ip3_i8 = std::move(t8);
+    *ip3_sc = std::move(tsc);
+  }
+  if (LayerHasInt8WithScales(weights.ip4_pol_w())) {
+    size_t in_ch = 0;
+    std::vector<int8_t> t8;
+    BaseWeights::Vec tsc;
+    TryExtractMatrixInt8(weights.ip4_pol_w(), "ip4_pol_w", &t8, &tsc, &in_ch);
+    *ip4_i8 = std::move(t8);
+    *ip4_sc = std::move(tsc);
+  }
+  size_t in_ch = 0;
+  if (LayerHasInt8WithScales(weights.ip_pol_w())) {
+    TryExtractMatrixInt8(weights.ip_pol_w(), "ip_pol_w", ip_i8, ip_sc, &in_ch);
+  } else if (LayerHasInt8WithScales(weights.ip2_pol_w())) {
+    TryExtractMatrixInt8(weights.ip2_pol_w(), "ip2_pol_w", ip_i8, ip_sc,
+                         &in_ch);
+  } else {
+    return;
+  }
+  if (SiteHasDynamicAct(*site)) {
+    *has_attn = true;
+    *dyn = true;
+    return;
+  }
+  std::string reason;
+  float csc = 0.0f;
+  uint8_t czp = 0;
+  if (!TryParseActivationSite(*site, in_ch, &csc, &czp, &reason)) {
+    CERR << "WARNING: Disabling INT8 for " << owner << ".attn_pol (" << reason
+         << "); running layer in FP32.";
+    ip_i8->clear();
+    ip2_i8->clear();
+    ip3_i8->clear();
+    ip4_i8->clear();
+    return;
+  }
+  *has_attn = true;
+  *dyn = false;
+  *sc = csc;
+  *zp = czp;
+}
+}  // namespace
+
 LegacyWeights::LegacyWeights(const pblczero::Weights& weights)
     : BaseWeights(weights),
       policy1(weights.policy1()),
@@ -633,6 +983,25 @@ LegacyWeights::LegacyWeights(const pblczero::Weights& weights)
   for (const auto& enc : weights.pol_encoder()) {
     pol_encoder.emplace_back(enc);
   }
+  const IndexedInt8Sites lsites = IndexInt8Sites(weights, true);
+  if (lsites.policy_conv1 != nullptr &&
+      LayerAdapter(weights.policy1().weights()).size() != 0) {
+    policy1 = ConvBlock(weights.policy1(), lsites.policy_conv1, "policy1");
+  }
+  if (lsites.policy_conv2 != nullptr &&
+      LayerAdapter(weights.policy().weights()).size() != 0) {
+    policy = ConvBlock(weights.policy(), lsites.policy_conv2, "policy");
+  }
+  if (lsites.value_head != nullptr &&
+      LayerAdapter(weights.value().weights()).size() != 0) {
+    value = ConvBlock(weights.value(), lsites.value_head, "value");
+  }
+  TryEnableAttnPolInt8(weights, lsites, "legacy", &has_attn_pol_int8,
+                       &ip_pol_w_i8, &ip2_pol_w_i8, &ip3_pol_w_i8,
+                       &ip4_pol_w_i8, &ip_pol_w_scales, &ip2_pol_w_scales,
+                       &ip3_pol_w_scales, &ip4_pol_w_scales,
+                       &attn_pol_dynamic_act, &attn_pol_act_scale,
+                       &attn_pol_act_zp);
 }
 
 MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
@@ -671,20 +1040,83 @@ MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
   } else {
     if (weights.has_policy() || weights.has_policy1() ||
         weights.has_ip_pol_w()) {
+      const IndexedInt8Sites msites = IndexInt8Sites(weights, true);
       auto& vanilla = policy_heads.at("vanilla");
-      vanilla.policy1 = ConvBlock(weights.policy1());
-      vanilla.policy = ConvBlock(weights.policy());
+      if (msites.policy_conv1 != nullptr &&
+          LayerAdapter(weights.policy1().weights()).size() != 0) {
+        vanilla.policy1 =
+            ConvBlock(weights.policy1(), msites.policy_conv1, "policy1");
+      } else {
+        vanilla.policy1 = ConvBlock(weights.policy1());
+      }
+      if (msites.policy_conv2 != nullptr &&
+          LayerAdapter(weights.policy().weights()).size() != 0) {
+        vanilla.policy =
+            ConvBlock(weights.policy(), msites.policy_conv2, "policy");
+      } else {
+        vanilla.policy = ConvBlock(weights.policy());
+      }
       vanilla.ip2_pol_w = LayerAdapter(weights.ip2_pol_w()).as_vector();
       vanilla.ip2_pol_b = LayerAdapter(weights.ip2_pol_b()).as_vector();
       vanilla.ip3_pol_w = LayerAdapter(weights.ip3_pol_w()).as_vector();
       vanilla.ip3_pol_b = LayerAdapter(weights.ip3_pol_b()).as_vector();
       vanilla.ip4_pol_w = LayerAdapter(weights.ip4_pol_w()).as_vector();
+      // Populate attn_pol INT8 for the vanilla head from top-level weights.
+      TryEnableAttnPolInt8(weights, msites, "vanilla", &vanilla.has_attn_pol_int8,
+                           &vanilla.ip_pol_w_i8, &vanilla.ip2_pol_w_i8,
+                           &vanilla.ip3_pol_w_i8, &vanilla.ip4_pol_w_i8,
+                           &vanilla.ip_pol_w_scales, &vanilla.ip2_pol_w_scales,
+                           &vanilla.ip3_pol_w_scales, &vanilla.ip4_pol_w_scales,
+                           &vanilla.attn_pol_dynamic_act,
+                           &vanilla.attn_pol_act_scale,
+                           &vanilla.attn_pol_act_zp);
+      // Also wire per-head policy convs when the head carries its own.
+      // (Single-head fallback already handled above via top-level sites.)
       vanilla.pol_encoder_head_count = weights.pol_headcount();
       for (const auto& enc : weights.pol_encoder()) {
         vanilla.pol_encoder.emplace_back(enc);
       }
     } else {
       throw Exception("Could not find valid policy head weights.");
+    }
+  }
+  // When multi-head protos carry their own policy heads, wire each head's
+  // convs if global QCALv2 sites exist and the head's layers are INT8.
+  {
+    const IndexedInt8Sites gsites = IndexInt8Sites(weights, false);
+    if (weights.has_policy_heads()) {
+      const auto& ph = weights.policy_heads();
+      auto wire_head = [&](const pblczero::Weights::PolicyHead& proto,
+                           PolicyHead* head) {
+        if (gsites.policy_conv1 != nullptr &&
+            LayerAdapter(proto.policy1().weights()).size() != 0 &&
+            LayerHasInt8WithScales(proto.policy1().weights())) {
+          head->policy1 =
+              ConvBlock(proto.policy1(), gsites.policy_conv1, "policy1");
+        }
+        if (gsites.policy_conv2 != nullptr &&
+            LayerAdapter(proto.policy().weights()).size() != 0 &&
+            LayerHasInt8WithScales(proto.policy().weights())) {
+          head->policy =
+              ConvBlock(proto.policy(), gsites.policy_conv2, "policy");
+        }
+      };
+      auto it = policy_heads.find("vanilla");
+      if (it != policy_heads.end()) wire_head(ph.vanilla(), &it->second);
+      if (ph.has_optimistic_st()) {
+        auto jt = policy_heads.find("optimistic");
+        if (jt != policy_heads.end())
+          wire_head(ph.optimistic_st(), &jt->second);
+      }
+      if (ph.has_soft()) {
+        auto jt = policy_heads.find("soft");
+        if (jt != policy_heads.end()) wire_head(ph.soft(), &jt->second);
+      }
+      if (ph.has_opponent()) {
+        auto jt = policy_heads.find("opponent");
+        if (jt != policy_heads.end())
+          wire_head(ph.opponent(), &jt->second);
+      }
     }
   }
 
@@ -719,6 +1151,31 @@ bool ConvBlockHasInt8(const pblczero::Weights::ConvBlock& block,
   return site != nullptr && LayerHasInt8WithScales(block.weights());
 }
 
+bool SmolgenHasInt8(const pblczero::Weights::MHA& mha,
+                    const pblczero::Weights::Int8Site* c,
+                    const pblczero::Weights::Int8Site* d1,
+                    const pblczero::Weights::Int8Site* d2) {
+  if (c != nullptr && LayerHasInt8WithScales(mha.smolgen().compress()))
+    return true;
+  if (d1 != nullptr && LayerHasInt8WithScales(mha.smolgen().dense1_w()))
+    return true;
+  if (d2 != nullptr && LayerHasInt8WithScales(mha.smolgen().dense2_w()))
+    return true;
+  return false;
+}
+
+bool AttnPolHasInt8(const pblczero::Weights& w,
+                    const pblczero::Weights::Int8Site* emb,
+                    const pblczero::Weights::Int8Site* qk) {
+  const pblczero::Weights::Int8Site* site =
+      (emb != nullptr ? emb : qk);
+  if (site == nullptr) return false;
+  return LayerHasInt8WithScales(w.ip_pol_w()) ||
+         LayerHasInt8WithScales(w.ip2_pol_w()) ||
+         LayerHasInt8WithScales(w.ip3_pol_w()) ||
+         LayerHasInt8WithScales(w.ip4_pol_w());
+}
+
 bool MhaHasInt8(const pblczero::Weights::MHA& mha,
                 const pblczero::Weights::Int8Site* attn_in_site,
                 const pblczero::Weights::Int8Site* attn_out_site) {
@@ -751,6 +1208,30 @@ bool WeightsHaveInt8Residual(const pblczero::Weights& weights) {
       return true;
     }
   }
+  if (sites.input_conv != nullptr &&
+      LayerHasInt8WithScales(weights.input().weights()))
+    return true;
+  if (sites.policy_conv1 != nullptr &&
+      LayerHasInt8WithScales(weights.policy1().weights()))
+    return true;
+  if (sites.policy_conv2 != nullptr &&
+      LayerHasInt8WithScales(weights.policy().weights()))
+    return true;
+  if (sites.value_head != nullptr &&
+      LayerHasInt8WithScales(weights.value().weights()))
+    return true;
+  if (sites.mlh_head != nullptr &&
+      (LayerHasInt8WithScales(weights.moves_left().weights()) ||
+       LayerHasInt8WithScales(weights.ip_mov_w()) ||
+       LayerHasInt8WithScales(weights.ip1_mov_w())))
+    return true;
+  if (AttnPolHasInt8(weights, sites.attn_pol_emb, sites.attn_pol_qk))
+    return true;
+  if (sites.smolgen_global != nullptr &&
+      LayerHasInt8WithScales(weights.smolgen_w()))
+    return true;
+  if (sites.ip_emb != nullptr && LayerHasInt8WithScales(weights.ip_emb_w()))
+    return true;
   return false;
 }
 
@@ -759,7 +1240,9 @@ bool WeightsHaveInt8Encoders(const pblczero::Weights& weights) {
   for (size_t i = 0; i < weights.encoder_size(); ++i) {
     const auto& enc = weights.encoder(i);
     if (MhaHasInt8(enc.mha(), sites.attn_in[i], sites.attn_out[i]) ||
-        FfnHasInt8(enc.ffn(), sites.ffn_in[i], sites.ffn_mid[i])) {
+        FfnHasInt8(enc.ffn(), sites.ffn_in[i], sites.ffn_mid[i]) ||
+        SmolgenHasInt8(enc.mha(), sites.smolgen_compress[i],
+                       sites.smolgen_dense1[i], sites.smolgen_dense2[i])) {
       return true;
     }
   }

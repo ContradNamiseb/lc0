@@ -137,7 +137,6 @@ common_files += [
   'src/neural/encoder.cc',
   'src/neural/factory.cc',
   'src/neural/loader.cc',
-  'src/neural/qcal_loader.cc',
   'src/neural/register.cc',
   'src/neural/shared_params.cc',
   'src/neural/wrapper.cc',
@@ -155,7 +154,6 @@ common_files += [
   'src/utils/optionsparser.cc',
   'src/utils/random.cc',
   'src/utils/string.cc',
-  'src/utils/weights_adapter.cc',
   'src/version.cc',
 ]
 
@@ -1180,11 +1178,33 @@ if is_variable('onnx_files')
   deps += onnx_deps
 endif
 
+# QCAL precise FP library: bit-exact folding for the QCAL sidecar loader.
+# Uses strict FP (/fp:precise, no FMA contraction) so C++ folds match the
+# Python emitter/verifier bit-for-bit. Declared after all add_project_arguments
+# (meson forbids add_project_arguments after any target).
+qcal_precise_args = []
+if cc.get_id() == 'msvc' or cc.get_id() == 'intel-llvm' or cc.get_id() == 'intel-cl'
+  qcal_precise_args = ['/fp:precise', '/Qfma-']
+  qcal_precise_args += cc.get_supported_arguments(['-Wno-overriding-option'])
+else
+  qcal_precise_args = cc.get_supported_arguments(['-ffp-model=precise', '-ffp-contract=off'])
+endif
+qcal_precise_net_hdr = gen.process('proto/net.proto',
+  preserve_path_from : meson.current_source_dir())
+qcal_precise_lib = static_library('qcal_precise',
+  'src/neural/qcal_loader.cc',
+  'src/utils/weights_adapter.cc',
+  qcal_precise_net_hdr,
+  cpp_args: qcal_precise_args,
+  include_directories: includes,
+  dependencies: deps,
+  install: false)
+
 if get_option('lc0')
   files += common_files
   executable('lc0', 'src/main.cc',
        files, include_directories: includes, dependencies: deps, install: true,
-       objects: backend_objects)
+       objects: backend_objects, link_with: qcal_precise_lib)
 endif
 
 #############################################################################
@@ -1195,7 +1215,8 @@ if get_option('rescorer')
   gaviota_dep = subproject('gaviotatb').get_variable('gaviotatb_dep')
   executable('rescorer', 'src/rescorer_main.cc',
        [common_files, 'src/trainingdata/rescorer.cc'],
-       include_directories: includes, dependencies: [deps, gaviota_dep], install: true)
+       include_directories: includes, dependencies: [deps, gaviota_dep], install: true,
+       link_with: qcal_precise_lib)
 endif
 
 #############################################################################
@@ -1205,7 +1226,8 @@ endif
 if get_option('gtest')
   gtest = dependency('gtest', fallback: ['gtest', 'gtest_dep'])
   gmock = dependency('gmock', fallback: ['gtest', 'gmock_dep'])
-  lc0_lib = library('lc0_lib', common_files, include_directories: includes, dependencies: deps)
+  lc0_lib = library('lc0_lib', common_files, include_directories: includes, dependencies: deps,
+                    link_whole: qcal_precise_lib)
 
   test('ChessBoard',
     executable('chessboard_test', 'src/chess/board_test.cc',
