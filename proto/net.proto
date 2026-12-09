@@ -207,6 +207,71 @@ message Weights {
     // map<string, ValueHead> value_head_map = 4;
     repeated ValueHeadMap value_head_map = 4;
   }
+  // BT6: THIS net's int8 recipe (per checkpoint: the analyser fits it on the
+  // served trunk). With the float weights it rebuilds the int8 program
+  // exactly, so a FLOAT32 file + this message serves FP16 or int8.
+  // For site (block, kind) with weight matrix W [in, out], where
+  // ATTN_IN = [q | k | v | output_gate] kernels, ATTN_OUT = dense_w,
+  // FFN_IN = [dense_gate_w | dense1_w] and FFN_MID = dense2_w:
+  //   W' = s_j W[j, n];  step_n = max_j |W'[j, n]| / 127 (1 if 0);
+  //   codes = round_half_even(W' / step_n) clamped to [-127, 127];
+  //   the activation codes are floor((x_j - m_j) r_j + 0.5) clamped to
+  //   [-127, 127], with m_j = 0 when m is absent (unit step: r_j s_j = 1 / D,
+  //   so this is (x_j - m_j) / s_j at step D);
+  //   the output scale is step_n D with the offset correction added back:
+  //   acc_n step_n D + sum_j m_j W[j, n] ~ sum_j x_j W[j, n].
+  message Int8Site {
+    enum Kind {
+      KIND_UNKNOWN = 0;
+      ATTN_IN = 1;
+      ATTN_OUT = 2;
+      FFN_IN = 3;
+      FFN_MID = 4;
+      RESIDUAL_CONV1 = 5;  // residual[block].conv1
+      RESIDUAL_CONV2 = 6;  // residual[block].conv2
+      INPUT_CONV = 7;  // input conv
+      SMOLGEN_COMPRESS = 8;  // encoder smolgen compress (biasless)
+      SMOLGEN_DENSE1 = 9;  // encoder smolgen dense1
+      SMOLGEN_DENSE2 = 10;  // encoder smolgen dense2 (LN1 smooth)
+      SMOLGEN_GLOBAL = 11;  // shared smolgen_w (biasless, LN2 smooth)
+      POLICY_CONV1 = 12;  // policy1 conv
+      POLICY_CONV2 = 13;  // policy conv
+      ATTN_POL_EMB = 14;  // ip_pol_w policy embedding
+      ATTN_POL_QK = 15;  // ip2_pol_w (sub 1), ip3_pol_w (sub 2), ip4 promotion (sub 3)
+      IP_EMB = 16;  // ip_emb_w (SQ109 plane 109)
+      IP_EMB_FFN_IN = 17;  // ip_emb_ffn dense1
+      IP_EMB_FFN_MID = 18;  // ip_emb_ffn dense2
+      VALUE_HEAD = 19;  // value head (sub 0 conv/embed, sub 1 dense1, sub 2 dense2)
+      MLH_HEAD = 20;  // moves-left head (sub 0 conv/embed, sub 1 dense1, sub 2 dense2)
+    }
+    optional uint32 block = 1;
+    optional Kind kind = 2;
+    optional Layer s = 3;     // [in] smoothing prescale
+    optional Layer r = 4;     // [in] activation reciprocal
+    optional Layer amax = 5;  // [in] calibration absmax
+    optional Layer m = 6;     // [in] activation offset
+    // QCALv2 per-site flags: 0x0001=DYNAMIC_ACT, 0x0002=SQ109, 0x0004=LN_SMOOTH.
+    optional uint32 flags = 7;
+  }
+  // BT6: D1, a value head's WDL layer refit to the int8 trunk; it replaces
+  // ip2_val_w / ip2_val_b in the int8 program only. w_start / b_start = the
+  // float layer the refit started from (must equal the head's own).
+  message ValueHeadRefit {
+    required string key = 1;  // value head name
+    optional Layer w = 2;     // [hidden, 3]
+    optional Layer b = 3;     // [3]
+    optional Layer w_start = 4;
+    optional Layer b_start = 5;
+    optional uint64 samples = 6;
+    optional string variant = 7;
+  }
+  message Int8Calibration {
+    optional string recipe = 1;  // e.g. "q1 prescale alpha 0.65, D folded"
+    optional float alpha = 2;
+    repeated Int8Site site = 3;
+    repeated ValueHeadRefit d1 = 4;
+    optional string source = 5;  // provenance: the files' sha256[0:8]
+  }
 
   // Input convnet.
   optional ConvBlock input = 1;
@@ -285,32 +350,6 @@ message Weights {
   optional Layer smolgen_w = 35;
   optional Layer smolgen_b = 36;
 
-  // Per-site activation calibration for INT8 layers. The activation codes are
-  // floor((x_j - m_j) * r_j + 0.5) clamped to [-127, 127], with m_j = 0 when m
-  // is absent; the output scale is the per-row weight step times D.
-  message Int8Site {
-    enum Kind {
-      KIND_UNKNOWN = 0;
-      ATTN_IN = 1;
-      ATTN_OUT = 2;
-      FFN_IN = 3;
-      FFN_MID = 4;
-      RESIDUAL_CONV1 = 5;  // residual[block].conv1
-      RESIDUAL_CONV2 = 6;  // residual[block].conv2
-    }
-    optional uint32 block = 1;
-    optional Kind kind = 2;
-    optional Layer s = 3;     // [in] smoothing prescale
-    optional Layer r = 4;     // [in] activation reciprocal
-    optional Layer amax = 5;  // [in] calibration absmax
-    optional Layer m = 6;     // [in] activation offset
-  }
-  message Int8Calibration {
-    optional string recipe = 1;
-    optional float alpha = 2;
-    repeated Int8Site site = 3;
-    optional string source = 5;
-  }
   optional Int8Calibration int8_calibration = 103;
 }
 

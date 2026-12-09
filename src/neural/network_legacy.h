@@ -33,7 +33,7 @@ struct BaseWeights {
   struct ConvBlock {
     explicit ConvBlock(const pblczero::Weights::ConvBlock& block,
                        const pblczero::Weights::Int8Site* site = nullptr,
-                       const char* name = nullptr);
+                       const char* name = "conv");
 
     Vec weights;
     Vec biases;
@@ -48,6 +48,7 @@ struct BaseWeights {
     Vec w_scales;
     float act_scale = 0.0f;
     uint8_t act_zp = 0;
+    bool dynamic_act = false;
   };
 
   struct SEunit {
@@ -62,7 +63,8 @@ struct BaseWeights {
     explicit Residual(
         const pblczero::Weights::Residual& residual,
         const pblczero::Weights::Int8Site* conv1_site = nullptr,
-        const pblczero::Weights::Int8Site* conv2_site = nullptr);
+        const pblczero::Weights::Int8Site* conv2_site = nullptr,
+        int block_idx = -1);
     ConvBlock conv1;
     ConvBlock conv2;
     SEunit se;
@@ -70,7 +72,11 @@ struct BaseWeights {
   };
 
   struct Smolgen {
-    explicit Smolgen(const pblczero::Weights::Smolgen& smolgen);
+    explicit Smolgen(const pblczero::Weights::Smolgen& smolgen,
+                     const pblczero::Weights::Int8Site* compress_site = nullptr,
+                     const pblczero::Weights::Int8Site* dense1_site = nullptr,
+                     const pblczero::Weights::Int8Site* dense2_site = nullptr,
+                     const char* name = "smolgen");
     Vec compress;
     Vec dense1_w;
     Vec dense1_b;
@@ -80,12 +86,34 @@ struct BaseWeights {
     Vec dense2_b;
     Vec ln2_gammas;
     Vec ln2_betas;
+    bool has_compress_int8 = false;
+    bool has_dense1_int8 = false;
+    bool has_dense2_int8 = false;
+    std::vector<int8_t> compress_i8;
+    std::vector<int8_t> dense1_w_i8;
+    std::vector<int8_t> dense2_w_i8;
+    Vec compress_scales;
+    Vec dense1_w_scales;
+    Vec dense2_w_scales;
+    bool compress_dynamic_act = false;
+    bool dense1_dynamic_act = false;
+    bool dense2_dynamic_act = false;
+    float compress_act_scale = 0.0f;
+    uint8_t compress_act_zp = 0;
+    float dense1_act_scale = 0.0f;
+    uint8_t dense1_act_zp = 0;
+    float dense2_act_scale = 0.0f;
+    uint8_t dense2_act_zp = 0;
   };
 
   struct MHA {
     explicit MHA(const pblczero::Weights::MHA& mha,
                  const pblczero::Weights::Int8Site* attn_in_site = nullptr,
-                 const pblczero::Weights::Int8Site* attn_out_site = nullptr);
+                 const pblczero::Weights::Int8Site* attn_out_site = nullptr,
+                 const pblczero::Weights::Int8Site* smolgen_compress_site = nullptr,
+                 const pblczero::Weights::Int8Site* smolgen_dense1_site = nullptr,
+                 const pblczero::Weights::Int8Site* smolgen_dense2_site = nullptr,
+                 const char* name = "mha");
     Vec q_w;
     Vec q_b;
     Vec k_w;
@@ -98,7 +126,11 @@ struct BaseWeights {
     bool has_smolgen;
 
     // Optional W8A8 static INT8 quantization payloads (when weights use INT8 encoding).
+    // has_int8 is the SYCL unified gate (all four projections); has_qkv_int8 /
+    // has_dense_int8 are the Stage-3 per-site gates. Both are populated.
     bool has_int8 = false;
+    bool has_qkv_int8 = false;
+    bool has_dense_int8 = false;
     std::vector<int8_t> q_w_i8;
     std::vector<int8_t> k_w_i8;
     std::vector<int8_t> v_w_i8;
@@ -111,19 +143,26 @@ struct BaseWeights {
     uint8_t qkv_act_zp = 0;
     float dense_act_scale = 0.0f;
     uint8_t dense_act_zp = 0;
+    bool qkv_dynamic_act = false;
+    bool dense_dynamic_act = false;
   };
 
   struct FFN {
-    explicit FFN(const pblczero::Weights::FFN& mha,
+    explicit FFN(const pblczero::Weights::FFN& ffn,
                  const pblczero::Weights::Int8Site* ffn_in_site = nullptr,
-                 const pblczero::Weights::Int8Site* ffn_mid_site = nullptr);
+                 const pblczero::Weights::Int8Site* ffn_mid_site = nullptr,
+                 const char* name = "ffn");
     Vec dense1_w;
     Vec dense1_b;
     Vec dense2_w;
     Vec dense2_b;
 
     // Optional W8A8 static INT8 quantization payloads (when weights use INT8 encoding).
+    // has_int8 is the SYCL unified gate (both projections); has_dense1_int8 /
+    // has_dense2_int8 are the Stage-3 per-site gates. Both are populated.
     bool has_int8 = false;
+    bool has_dense1_int8 = false;
+    bool has_dense2_int8 = false;
     std::vector<int8_t> dense1_w_i8;
     std::vector<int8_t> dense2_w_i8;
     Vec dense1_w_scales;
@@ -132,6 +171,8 @@ struct BaseWeights {
     uint8_t dense1_act_zp = 0;
     float dense2_act_scale = 0.0f;
     uint8_t dense2_act_zp = 0;
+    bool dense1_dynamic_act = false;
+    bool dense2_dynamic_act = false;
   };
 
   struct EncoderLayer {
@@ -140,7 +181,11 @@ struct BaseWeights {
         const pblczero::Weights::Int8Site* attn_in_site = nullptr,
         const pblczero::Weights::Int8Site* attn_out_site = nullptr,
         const pblczero::Weights::Int8Site* ffn_in_site = nullptr,
-        const pblczero::Weights::Int8Site* ffn_mid_site = nullptr);
+        const pblczero::Weights::Int8Site* ffn_mid_site = nullptr,
+        const pblczero::Weights::Int8Site* smolgen_compress_site = nullptr,
+        const pblczero::Weights::Int8Site* smolgen_dense1_site = nullptr,
+        const pblczero::Weights::Int8Site* smolgen_dense2_site = nullptr,
+        int block_idx = -1);
     MHA mha;
     Vec ln1_gammas;
     Vec ln1_betas;
@@ -193,6 +238,12 @@ struct BaseWeights {
   // Smolgen global weights
   Vec smolgen_w;
   bool has_smolgen;
+  bool has_smolgen_w_int8 = false;
+  std::vector<int8_t> smolgen_w_i8;
+  Vec smolgen_w_scales;
+  bool smolgen_w_dynamic_act = false;
+  float smolgen_w_act_scale = 0.0f;
+  uint8_t smolgen_w_act_zp = 0;
 };
 
 struct LegacyWeights : public BaseWeights {
@@ -210,6 +261,18 @@ struct LegacyWeights : public BaseWeights {
   Vec ip3_pol_w;
   Vec ip3_pol_b;
   Vec ip4_pol_w;
+  bool has_attn_pol_int8 = false;
+  std::vector<int8_t> ip_pol_w_i8;
+  std::vector<int8_t> ip2_pol_w_i8;
+  std::vector<int8_t> ip3_pol_w_i8;
+  std::vector<int8_t> ip4_pol_w_i8;
+  Vec ip_pol_w_scales;
+  Vec ip2_pol_w_scales;
+  Vec ip3_pol_w_scales;
+  Vec ip4_pol_w_scales;
+  bool attn_pol_dynamic_act = false;
+  float attn_pol_act_scale = 0.0f;
+  uint8_t attn_pol_act_zp = 0;
   int pol_encoder_head_count;
   std::vector<EncoderLayer> pol_encoder;
 
@@ -248,6 +311,18 @@ struct MultiHeadWeights : public BaseWeights {
     Vec ip3_pol_w;
     Vec ip3_pol_b;
     Vec ip4_pol_w;
+    bool has_attn_pol_int8 = false;
+    std::vector<int8_t> ip_pol_w_i8;
+    std::vector<int8_t> ip2_pol_w_i8;
+    std::vector<int8_t> ip3_pol_w_i8;
+    std::vector<int8_t> ip4_pol_w_i8;
+    Vec ip_pol_w_scales;
+    Vec ip2_pol_w_scales;
+    Vec ip3_pol_w_scales;
+    Vec ip4_pol_w_scales;
+    bool attn_pol_dynamic_act = false;
+    float attn_pol_act_scale = 0.0f;
+    uint8_t attn_pol_act_zp = 0;
     int pol_encoder_head_count;
     std::vector<EncoderLayer> pol_encoder;
   };
