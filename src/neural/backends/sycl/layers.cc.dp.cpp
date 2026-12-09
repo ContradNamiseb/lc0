@@ -1596,7 +1596,8 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
       attention_body_(attention_body),
       // Old networks without attention body (e.g. T79) use hardcoded SELU
       // activations.
-      act_(attention_body ? act : ACTIVATION_SELU) {
+      act_(attention_body ? act : ACTIVATION_SELU),
+      max_batch_size_(max_batch_size) {
   embedding_op_size_ = weights.ip_pol_b.size();
   wq_op_size_ = weights.ip2_pol_b.size();
   wk_op_size_ = weights.ip3_pol_b.size();
@@ -1633,6 +1634,77 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
 
   allocAndUpload<DataType>(&ip4_pol_w_, weights.ip4_pol_w, scratch, sycl_queue_);
 
+  // QCALv2 attention-policy INT8 (kinds 14/15). Trigger on has_attn_pol_int8.
+  // Consume calibrated w_i8/w_scales/FBC biases directly; 100% GPU.
+  if (weights.has_attn_pol_int8) {
+    use_attn_pol_int8_ = true;
+    auto upload_s8 = [&](const std::vector<int8_t>& src) -> int8_t* {
+      int8_t* ptr = sycl::malloc_device<int8_t>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size()).wait();
+      return ptr;
+    };
+    auto upload_f = [&](const std::vector<float>& src) -> float* {
+      float* ptr = sycl::malloc_device<float>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size() * sizeof(float)).wait();
+      return ptr;
+    };
+    auto upload_comb = [&](const std::vector<float>& w_sc,
+                            float act_sc) -> float* {
+      std::vector<float> comb(w_sc.size());
+      for (size_t i = 0; i < w_sc.size(); ++i) comb[i] = w_sc[i] * act_sc;
+      float* ptr = sycl::malloc_device<float>(comb.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, comb.data(), comb.size() * sizeof(float)).wait();
+      return ptr;
+    };
+    ip_pol_s8_ = upload_s8(weights.ip_pol_w_i8);
+    ip_pol_w_scales_ = upload_f(weights.ip_pol_w_scales);
+    ip_pol_comb_scales_ =
+        upload_comb(weights.ip_pol_w_scales, weights.attn_pol_act_scale);
+    ip_pol_inv_act_scale_ = weights.attn_pol_act_scale > 0.0f
+                                ? 1.0f / weights.attn_pol_act_scale
+                                : 0.0f;
+    ip_pol_act_zp_ = weights.attn_pol_act_zp;
+    ip_pol_dynamic_ = weights.attn_pol_dynamic_act;
+    // Fuse ip2+ip3 (wq+wk) like FP wqk.
+    {
+      std::vector<int8_t> wqk_i8;
+      wqk_i8.reserve(weights.ip2_pol_w_i8.size() +
+                     weights.ip3_pol_w_i8.size());
+      wqk_i8.insert(wqk_i8.end(), weights.ip2_pol_w_i8.begin(),
+                    weights.ip2_pol_w_i8.end());
+      wqk_i8.insert(wqk_i8.end(), weights.ip3_pol_w_i8.begin(),
+                    weights.ip3_pol_w_i8.end());
+      wqk_s8_ = upload_s8(wqk_i8);
+      std::vector<float> wqk_sc;
+      wqk_sc.reserve(weights.ip2_pol_w_scales.size() +
+                     weights.ip3_pol_w_scales.size());
+      wqk_sc.insert(wqk_sc.end(), weights.ip2_pol_w_scales.begin(),
+                    weights.ip2_pol_w_scales.end());
+      wqk_sc.insert(wqk_sc.end(), weights.ip3_pol_w_scales.begin(),
+                    weights.ip3_pol_w_scales.end());
+      wqk_w_scales_ = upload_f(wqk_sc);
+      wqk_comb_scales_ =
+          upload_comb(wqk_sc, weights.attn_pol_act_scale);
+      wqk_inv_act_scale_ = ip_pol_inv_act_scale_;
+      wqk_act_zp_ = weights.attn_pol_act_zp;
+      wqk_dynamic_ = weights.attn_pol_dynamic_act;
+    }
+    attn_pol_row_scales_ = sycl::malloc_device<float>(
+        static_cast<size_t>(max_batch_size) * 64, sycl_queue_);
+    // Persistent INT8 scratch for policy GEMMs (100% GPU, no per-Eval malloc).
+    {
+      size_t max_act = static_cast<size_t>(max_batch_size) * 64 *
+                       static_cast<size_t>(embedding_op_size_);
+      size_t max_s32 = static_cast<size_t>(max_batch_size) * 64 *
+                       static_cast<size_t>(policy_d_model_ * 2);
+      attn_int8_buf_ = sycl::malloc_device<uint8_t>(max_act, sycl_queue_);
+      attn_s32_buf_ =
+          sycl::malloc_device<int32_t>(max_s32, sycl_queue_);
+      attn_zero_ = sycl::malloc_device<int32_t>(1, sycl_queue_);
+      sycl_queue_.memset(attn_zero_, 0, sizeof(int32_t)).wait();
+    }
+  }
+
   for (const auto& enc : weights.pol_encoder) {
     EncoderBlock<DataType>* pW = new EncoderBlock<DataType>(
         enc, scratch, encoder_heads_, embedding_op_size_,
@@ -1652,7 +1724,7 @@ EncoderBlock<DataType>::EncoderBlock(
     int size, float alpha, DataType* smolgen_global_scratch,
     int smolgen_global_size, int max_batch_size, ActivationFunction smolgen_act,
     ActivationFunction ffn_act, float default_eps, sycl::queue &sycl_queue,
-    bool use_int8)
+    bool use_int8, const BaseWeights* base_weights)
     : embedding_op_size_(size),
       encoder_heads_(heads),
       alpha_(alpha),
@@ -1798,6 +1870,87 @@ EncoderBlock<DataType>::EncoderBlock(
         cpu_weights.ffn.dense2_w_scales, cpu_weights.ffn.dense2_act_scale);
     ffn_dense2_inv_act_scale_ = 1.0f / cpu_weights.ffn.dense2_act_scale;
     ffn_dense2_act_zp_ = cpu_weights.ffn.dense2_act_zp;
+  }
+  // Smolgen W8A8 INT8 (QCALv2 kinds 8/9/10). Trigger on per-layer has_*_int8.
+  // Consume QCALv2-calibrated w_i8/w_scales/LN gammas/betas/FBC biases directly.
+  if (use_int8 && cpu_weights.mha.smolgen.has_compress_int8 &&
+      cpu_weights.mha.smolgen.has_dense1_int8 &&
+      cpu_weights.mha.smolgen.has_dense2_int8) {
+    use_smolgen_int8_ = true;
+    auto upload_s8 = [&](const std::vector<int8_t>& src) -> int8_t* {
+      int8_t* ptr = sycl::malloc_device<int8_t>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size()).wait();
+      return ptr;
+    };
+    auto upload_f = [&](const std::vector<float>& src) -> float* {
+      float* ptr = sycl::malloc_device<float>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size() * sizeof(float)).wait();
+      return ptr;
+    };
+    auto upload_comb = [&](const std::vector<float>& w_sc,
+                            float act_sc) -> float* {
+      std::vector<float> comb(w_sc.size());
+      for (size_t i = 0; i < w_sc.size(); ++i) comb[i] = w_sc[i] * act_sc;
+      float* ptr = sycl::malloc_device<float>(comb.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, comb.data(), comb.size() * sizeof(float)).wait();
+      return ptr;
+    };
+    const auto& sg = cpu_weights.mha.smolgen;
+    smol_compress_s8_ = upload_s8(sg.compress_i8);
+    smol_compress_w_scales_ = upload_f(sg.compress_scales);
+    smol_compress_comb_scales_ =
+        upload_comb(sg.compress_scales, sg.compress_act_scale);
+    smol_compress_inv_act_scale_ =
+        sg.compress_act_scale > 0.0f ? 1.0f / sg.compress_act_scale : 0.0f;
+    smol_compress_act_zp_ = sg.compress_act_zp;
+    smol_compress_dynamic_ = sg.compress_dynamic_act;
+    smol_dense1_s8_ = upload_s8(sg.dense1_w_i8);
+    smol_dense1_w_scales_ = upload_f(sg.dense1_w_scales);
+    smol_dense1_comb_scales_ =
+        upload_comb(sg.dense1_w_scales, sg.dense1_act_scale);
+    smol_dense1_inv_act_scale_ =
+        sg.dense1_act_scale > 0.0f ? 1.0f / sg.dense1_act_scale : 0.0f;
+    smol_dense1_act_zp_ = sg.dense1_act_zp;
+    smol_dense1_dynamic_ = sg.dense1_dynamic_act;
+    smol_dense2_s8_ = upload_s8(sg.dense2_w_i8);
+    smol_dense2_w_scales_ = upload_f(sg.dense2_w_scales);
+    smol_dense2_comb_scales_ =
+        upload_comb(sg.dense2_w_scales, sg.dense2_act_scale);
+    smol_dense2_inv_act_scale_ =
+        sg.dense2_act_scale > 0.0f ? 1.0f / sg.dense2_act_scale : 0.0f;
+    smol_dense2_act_zp_ = sg.dense2_act_zp;
+    smol_dense2_dynamic_ = sg.dense2_dynamic_act;
+    smol_row_scales_ = sycl::malloc_device<float>(
+        static_cast<size_t>(max_batch_size_) * 64, sycl_queue_);
+  }
+  // Shared global smolgen_w INT8 (QCALv2 kind 11). 100% GPU, no re-quant.
+  if (use_int8 && base_weights != nullptr && base_weights->has_smolgen_w_int8) {
+    use_smol_global_int8_ = true;
+    auto upload_s8g = [&](const std::vector<int8_t>& src) -> int8_t* {
+      int8_t* ptr = sycl::malloc_device<int8_t>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size()).wait();
+      return ptr;
+    };
+    auto upload_fg = [&](const std::vector<float>& src) -> float* {
+      float* ptr = sycl::malloc_device<float>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size() * sizeof(float)).wait();
+      return ptr;
+    };
+    smol_global_s8_ = upload_s8g(base_weights->smolgen_w_i8);
+    smol_global_w_scales_ = upload_fg(base_weights->smolgen_w_scales);
+    {
+      std::vector<float> comb(base_weights->smolgen_w_scales.size());
+      for (size_t i = 0; i < comb.size(); ++i)
+        comb[i] = base_weights->smolgen_w_scales[i] *
+                  base_weights->smolgen_w_act_scale;
+      smol_global_comb_scales_ = upload_fg(comb);
+    }
+    smol_global_inv_act_scale_ =
+        base_weights->smolgen_w_act_scale > 0.0f
+            ? 1.0f / base_weights->smolgen_w_act_scale
+            : 0.0f;
+    smol_global_act_zp_ = base_weights->smolgen_w_act_zp;
+    smol_global_dynamic_ = base_weights->smolgen_w_dynamic_act;
   }
 #endif
 }
@@ -2092,6 +2245,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // Calculate smolgen weights. Do this first so we can make use of
   // scratch, buffer1 and buffer2.
   if (has_smolgen_) {
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+    const bool run_smol_int8 =
+        use_smolgen_int8_ && int8_act_buf != nullptr &&
+        int32_gemm_buf != nullptr && int32_zero_co != nullptr;
+#else
+    constexpr bool run_smol_int8 = false;
+#endif
     {
       // Compress.
       // input shape: N, 64, d_model
@@ -2099,10 +2259,45 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_inputs = d_model;
       const int num_outputs = smol_compress_size_;
       const int batch = N * 64;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (run_smol_int8) {
+        if (smol_compress_dynamic_) {
+          quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_,
+                                    in_out_tensor, batch, num_inputs,
+                                    sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_compress_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs, int8_t(128),
+              0.0f, int32_gemm_buf, num_outputs, int32_zero_co);
+          dequantRowScaled(scratch, int32_gemm_buf, smol_row_scales_,
+                           smol_compress_w_scales_, (DataType*)nullptr, batch,
+                           num_outputs, sycl_queue);
+        } else {
+          quantizeToU8<DataType>(int8_act_buf, in_out_tensor,
+                                 batch * num_inputs,
+                                 smol_compress_inv_act_scale_,
+                                 smol_compress_act_zp_, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_compress_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs,
+              static_cast<int8_t>(smol_compress_act_zp_), 0.0f,
+              int32_gemm_buf, num_outputs, int32_zero_co);
+          dequantS32ToDataType<DataType>(scratch, int32_gemm_buf,
+                                         smol_compress_comb_scales_, batch,
+                                         num_outputs, sycl_queue);
+        }
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose,
           transpose_type_notranspose, num_outputs, batch, num_inputs,
           1.0f, (const DataType*)smol_compress, num_inputs, in_out_tensor,
           num_inputs, 0.0f, scratch, num_outputs, sycl_queue);
+      }
     }
 
     {
@@ -2112,6 +2307,40 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_inputs = 64 * smol_compress_size_;
       const int num_outputs = smol_dense_1_size_;
       const int batch = N;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (run_smol_int8) {
+        if (smol_dense1_dynamic_) {
+          quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
+                                    batch, num_inputs, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_dense1_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs, int8_t(128),
+              0.0f, int32_gemm_buf, num_outputs, int32_zero_co);
+          dequantRowScaled(buffer1, int32_gemm_buf, smol_row_scales_,
+                           smol_dense1_w_scales_, smol_dense1_b, batch,
+                           num_outputs, sycl_queue);
+        } else {
+          quantizeToU8<DataType>(int8_act_buf, scratch, batch * num_inputs,
+                                 smol_dense1_inv_act_scale_,
+                                 smol_dense1_act_zp_, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_dense1_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs,
+              static_cast<int8_t>(smol_dense1_act_zp_), 0.0f, int32_gemm_buf,
+              num_outputs, int32_zero_co);
+          dequantS32ToDataType<DataType>(buffer1, int32_gemm_buf,
+                                         smol_dense1_comb_scales_, batch,
+                                         num_outputs, sycl_queue);
+          addBiasBatched<DataType>(buffer1, buffer1, smol_dense1_b, 1, batch,
+                                   num_outputs, ACTIVATION_NONE, sycl_queue);
+        }
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose,
                             transpose_type_notranspose, num_outputs,
                             batch, num_inputs, 1.0f,
@@ -2121,6 +2350,16 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       LayerNorm<DataType>(batch, num_outputs, scratch, buffer1, smol_dense1_b,
                           (DataType*)nullptr, smol_ln1_gammas, smol_ln1_betas,
                           1e-3, 1.0, smolgen_activation_, sycl_queue);
+      }
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (run_smol_int8) {
+        // Bias already added in INT8 path; still need LN with smoothed gammas.
+        LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
+                            (DataType*)nullptr, (DataType*)nullptr,
+                            smol_ln1_gammas, smol_ln1_betas, 1e-3, 1.0,
+                            smolgen_activation_, sycl_queue);
+      }
+#endif
     }
 
     {
@@ -2130,6 +2369,40 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_inputs = smol_dense_1_size_;
       const int num_outputs = smol_dense_2_size_;
       const int batch = N;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (run_smol_int8) {
+        if (smol_dense2_dynamic_) {
+          quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
+                                    batch, num_inputs, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_dense2_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs, int8_t(128),
+              0.0f, int32_gemm_buf, num_outputs, int32_zero_co);
+          dequantRowScaled(buffer1, int32_gemm_buf, smol_row_scales_,
+                           smol_dense2_w_scales_, smol_dense2_b, batch,
+                           num_outputs, sycl_queue);
+        } else {
+          quantizeToU8<DataType>(int8_act_buf, scratch, batch * num_inputs,
+                                 smol_dense2_inv_act_scale_,
+                                 smol_dense2_act_zp_, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_dense2_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs,
+              static_cast<int8_t>(smol_dense2_act_zp_), 0.0f, int32_gemm_buf,
+              num_outputs, int32_zero_co);
+          dequantS32ToDataType<DataType>(buffer1, int32_gemm_buf,
+                                         smol_dense2_comb_scales_, batch,
+                                         num_outputs, sycl_queue);
+          addBiasBatched<DataType>(buffer1, buffer1, smol_dense2_b, 1, batch,
+                                   num_outputs, ACTIVATION_NONE, sycl_queue);
+        }
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose,
                             transpose_type_notranspose, num_outputs,
                             batch, num_inputs, 1.0f,
@@ -2139,6 +2412,15 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       LayerNorm<DataType>(batch, num_outputs, scratch, buffer1, smol_dense2_b,
                           (DataType*)nullptr, smol_ln2_gammas, smol_ln2_betas,
                           1e-3, 1.0, smolgen_activation_, sycl_queue);
+      }
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (run_smol_int8) {
+        LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
+                            (DataType*)nullptr, (DataType*)nullptr,
+                            smol_ln2_gammas, smol_ln2_betas, 1e-3, 1.0,
+                            smolgen_activation_, sycl_queue);
+      }
+#endif
     }
 
     {
@@ -2152,11 +2434,44 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_outputs = smol_global_size_; /* hwhw: 64 * 64 */
       const int batch = N * encoder_heads_;
 
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (run_smol_int8 && use_smol_global_int8_) {
+        if (smol_global_dynamic_) {
+          quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
+                                    batch, num_inputs, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_global_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs, int8_t(128),
+              0.0f, int32_gemm_buf, num_outputs, int32_zero_co);
+          dequantRowScaled(buffer2, int32_gemm_buf, smol_row_scales_,
+                           smol_global_w_scales_, (DataType*)nullptr, batch,
+                           num_outputs, sycl_queue);
+        } else {
+          quantizeToU8<DataType>(int8_act_buf, scratch, batch * num_inputs,
+                                 smol_global_inv_act_scale_,
+                                 smol_global_act_zp_, sycl_queue);
+          oneapi::mkl::blas::column_major::gemm_bias(
+              sycl_queue, transpose_type_transpose,
+              transpose_type_notranspose, oneapi::mkl::offset::fix,
+              num_outputs, batch, num_inputs, 1.0f, smol_global_s8_,
+              num_inputs, int8_t(0), int8_act_buf, num_inputs,
+              static_cast<int8_t>(smol_global_act_zp_), 0.0f, int32_gemm_buf,
+              num_outputs, int32_zero_co);
+          dequantS32ToDataType<DataType>(buffer2, int32_gemm_buf,
+                                         smol_global_comb_scales_, batch,
+                                         num_outputs, sycl_queue);
+        }
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose,
                             transpose_type_notranspose, num_outputs,
                             batch, num_inputs, 1.0f,
                             (const DataType*)smol_global, num_inputs, scratch,
                             num_inputs, 0.0f, buffer2, num_outputs, sycl_queue);
+      }
     }
   }
 
@@ -2421,6 +2736,39 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
     const int num_outputs = embedding_op_size_;
     const int num_inputs = inputC;
     const int batch = N * 64;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+    if (use_attn_pol_int8_) {
+      const DataType* in_ptr = attention_body_ ? input : (DataType*)scratch;
+      if (ip_pol_dynamic_) {
+        quantizeSymmetricS8PerRow(attn_int8_buf_, attn_pol_row_scales_,
+                                  in_ptr, batch, num_inputs, sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
+            ip_pol_s8_, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            int8_t(128), 0.0f, attn_s32_buf_, num_outputs, attn_zero_);
+        dequantRowScaled(pol_embedding, attn_s32_buf_, attn_pol_row_scales_,
+                         ip_pol_w_scales_, (DataType*)nullptr, batch,
+                         num_outputs, sycl_queue);
+      } else {
+        quantizeToU8<DataType>(attn_int8_buf_, in_ptr, batch * num_inputs,
+                               ip_pol_inv_act_scale_, ip_pol_act_zp_,
+                               sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
+            ip_pol_s8_, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            static_cast<int8_t>(ip_pol_act_zp_), 0.0f, attn_s32_buf_,
+            num_outputs, attn_zero_);
+        dequantS32ToDataType<DataType>(pol_embedding, attn_s32_buf_,
+                                       ip_pol_comb_scales_, batch, num_outputs,
+                                       sycl_queue);
+      }
+      addBiasBatched(pol_embedding, pol_embedding, ip_pol_b_, 1, batch,
+                     num_outputs, act_, sycl_queue);
+    } else
+#endif
+    {
     cublasXgemm<DataType>(
         transpose_type_transpose, transpose_type_notranspose,
         num_outputs, batch, num_inputs, 1.0f, (const DataType*)ip_pol_w_,
@@ -2429,6 +2777,7 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
 
     addBiasBatched(pol_embedding, pol_embedding, ip_pol_b_, 1, batch,
                    num_outputs, act_, sycl_queue);
+    }
   }
 
   // 2. Encoder layers
@@ -2445,6 +2794,40 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
     wq = (DataType*)scratch;
     wk = wq + num_outputs * batch;
 
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+    if (use_attn_pol_int8_) {
+      // Fused wq+wk (ip2+ip3) like MHA QKV: 2*outputs in one GEMM.
+      const int fused_outputs = 2 * num_outputs;
+      if (wqk_dynamic_) {
+        quantizeSymmetricS8PerRow(attn_int8_buf_, attn_pol_row_scales_,
+                                  input2_tensor, batch, num_inputs,
+                                  sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, fused_outputs, batch, num_inputs, 1.0f,
+            wqk_s8_, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            int8_t(128), 0.0f, attn_s32_buf_, fused_outputs, attn_zero_);
+        dequantRowScaled(wq, attn_s32_buf_, attn_pol_row_scales_,
+                         wqk_w_scales_, (DataType*)nullptr, batch,
+                         fused_outputs, sycl_queue);
+      } else {
+        quantizeToU8<DataType>(attn_int8_buf_, input2_tensor,
+                               batch * num_inputs, wqk_inv_act_scale_,
+                               wqk_act_zp_, sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, fused_outputs, batch, num_inputs, 1.0f,
+            wqk_s8_, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            static_cast<int8_t>(wqk_act_zp_), 0.0f, attn_s32_buf_,
+            fused_outputs, attn_zero_);
+        dequantS32ToDataType<DataType>(wq, attn_s32_buf_, wqk_comb_scales_,
+                                       batch, fused_outputs, sycl_queue);
+      }
+      addBiasBatched<DataType>(wq, wq, wqk_b_, 2, batch, num_outputs,
+                               ACTIVATION_NONE, sycl_queue);
+    } else
+#endif
+    {
     cublasXGemmStridedBatched<DataType>(
         transpose_type_transpose, transpose_type_notranspose,
         num_outputs, batch, num_inputs, 1.0f, wqk_w_, num_inputs,
@@ -2453,6 +2836,7 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
 
     addBiasBatched<DataType>(wq, wq, wqk_b_, 2, batch, num_outputs,
                              ACTIVATION_NONE, sycl_queue);
+    }
   }
 
   // dk = tf.math.sqrt(tf.cast(tf.shape(keys)[-1], self.model_dtype))
@@ -2493,6 +2877,18 @@ AttentionPolicyHead<DataType>::~AttentionPolicyHead() {
       sycl::free(ip3_pol_b_, sycl_queue_);
       sycl::free(ip4_pol_w_, sycl_queue_);
       sycl::free(wqk_w_, sycl_queue_);
+  if (use_attn_pol_int8_) {
+      sycl::free(ip_pol_s8_, sycl_queue_);
+      sycl::free(ip_pol_w_scales_, sycl_queue_);
+      sycl::free(ip_pol_comb_scales_, sycl_queue_);
+      sycl::free(wqk_s8_, sycl_queue_);
+      sycl::free(wqk_w_scales_, sycl_queue_);
+      sycl::free(wqk_comb_scales_, sycl_queue_);
+      sycl::free(attn_pol_row_scales_, sycl_queue_);
+      sycl::free(attn_int8_buf_, sycl_queue_);
+      sycl::free(attn_s32_buf_, sycl_queue_);
+      sycl::free(attn_zero_, sycl_queue_);
+  }
       sycl::free(wqk_b_, sycl_queue_);
   for (const auto pEnc : encoder_weights_) delete pEnc;
 }
@@ -2537,6 +2933,23 @@ EncoderBlock<DataType>::~EncoderBlock() {
       sycl::free(ffn_dense1_comb_scales_, sycl_queue_);
       sycl::free(ffn_dense2_w_s8_, sycl_queue_);
       sycl::free(ffn_dense2_comb_scales_, sycl_queue_);
+  }
+  if (use_smolgen_int8_) {
+      sycl::free(smol_compress_s8_, sycl_queue_);
+      sycl::free(smol_compress_w_scales_, sycl_queue_);
+      sycl::free(smol_compress_comb_scales_, sycl_queue_);
+      sycl::free(smol_dense1_s8_, sycl_queue_);
+      sycl::free(smol_dense1_w_scales_, sycl_queue_);
+      sycl::free(smol_dense1_comb_scales_, sycl_queue_);
+      sycl::free(smol_dense2_s8_, sycl_queue_);
+      sycl::free(smol_dense2_w_scales_, sycl_queue_);
+      sycl::free(smol_dense2_comb_scales_, sycl_queue_);
+      sycl::free(smol_row_scales_, sycl_queue_);
+  }
+  if (use_smol_global_int8_) {
+      sycl::free(smol_global_s8_, sycl_queue_);
+      sycl::free(smol_global_w_scales_, sycl_queue_);
+      sycl::free(smol_global_comb_scales_, sycl_queue_);
   }
 }
 
@@ -2651,7 +3064,8 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
         enc, scratch, encoder_head_count_, embedding_op_size_, alpha,
         smolgen_global_, smolgen_global_size_, max_batch_size,
         activations_.smolgen_activation, activations_.ffn_activation,
-        is_pe_dense_embedding_ ? 1e-3 : 1e-6, sycl_queue_, use_int8);
+        is_pe_dense_embedding_ ? 1e-3 : 1e-6, sycl_queue_, use_int8,
+        &weights);
 
     if (pW->uses_int8()) {
       has_int8_encoders_ = true;

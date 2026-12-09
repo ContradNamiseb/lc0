@@ -2597,6 +2597,82 @@ template void dequantBiasActQuantizeU8<sycl::half>(
     ActivationFunction act, float next_inv_scale, int next_zp,
     sycl::queue& sycl_queue);
 
+template <typename SrcType>
+void quantizeSymmetricS8PerRow(uint8_t* dst_u8, float* row_scales,
+                               const SrcType* src, int rows, int cols,
+                               sycl::queue& sycl_queue) {
+  // One work-item per row: absmax, scale, quantize. 100% GPU.
+  sycl_queue.parallel_for(
+      sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> idx) {
+        const int r = static_cast<int>(idx[0]);
+        const SrcType* row_in = src + static_cast<size_t>(r) * cols;
+        uint8_t* row_out = dst_u8 + static_cast<size_t>(r) * cols;
+        float absmax = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+          float v = static_cast<float>(row_in[c]);
+          float a = sycl::fabs(v);
+          if (a > absmax) absmax = a;
+        }
+        float scale = absmax / 127.0f;
+        if (!(scale >= 1e-6f)) scale = 1e-6f;
+        row_scales[r] = scale;
+        float inv = 1.0f / scale;
+        for (int c = 0; c < cols; ++c) {
+          float v = static_cast<float>(row_in[c]);
+          float qf = sycl::rint(v * inv);
+          if (qf > 127.0f) qf = 127.0f;
+          if (qf < -127.0f) qf = -127.0f;
+          int qi = static_cast<int>(qf) + 128;
+          row_out[c] = static_cast<uint8_t>(qi);
+        }
+      });
+}
+
+template <typename DstType>
+void dequantRowScaled(DstType* dst, const int32_t* s32_in,
+                      const float* row_scales, const float* w_scales,
+                      const DstType* bias, int rows, int cols,
+                      sycl::queue& sycl_queue) {
+  // out[r,c] = acc*row_scale[r]*w_scale[c]+bias[c]. 100% GPU.
+  const int kBlockSize = 256;
+  const int total = rows * cols;
+  const int blocks = DivUp(total, kBlockSize);
+  sycl_queue.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(blocks * kBlockSize),
+                        sycl::range<1>(kBlockSize)),
+      [=](sycl::nd_item<1> item) {
+        const int tid = static_cast<int>(item.get_global_linear_id());
+        if (tid >= total) return;
+        const int r = tid / cols;
+        const int c = tid - r * cols;
+        float val = static_cast<float>(s32_in[tid]) * row_scales[r] *
+                    w_scales[c];
+        if (bias != nullptr) val += static_cast<float>(bias[c]);
+        dst[tid] = static_cast<DstType>(val);
+      });
+}
+
+template void quantizeSymmetricS8PerRow<float>(uint8_t* dst_u8,
+                                               float* row_scales,
+                                               const float* src, int rows,
+                                               int cols,
+                                               sycl::queue& sycl_queue);
+template void quantizeSymmetricS8PerRow<sycl::half>(
+    uint8_t* dst_u8, float* row_scales, const sycl::half* src, int rows,
+    int cols, sycl::queue& sycl_queue);
+
+template void dequantRowScaled<float>(float* dst, const int32_t* s32_in,
+                                     const float* row_scales,
+                                     const float* w_scales, const float* bias,
+                                     int rows, int cols,
+                                     sycl::queue& sycl_queue);
+template void dequantRowScaled<sycl::half>(sycl::half* dst,
+                                          const int32_t* s32_in,
+                                          const float* row_scales,
+                                          const float* w_scales,
+                                          const sycl::half* bias, int rows,
+                                          int cols, sycl::queue& sycl_queue);
+
 template void transposeNCHWtoNHWC_Int8Tower<float>(
     float* dst_nhwc, const float* src_nchw, int N_real, int N_pad, int C,
     sycl::queue& sycl_queue);

@@ -292,7 +292,8 @@ class EncoderBlock {
                DataType* smolgen_global_scratch, int smolgen_global_size,
                int max_batch_size, ActivationFunction smolgen_act,
                ActivationFunction ffn_act, float default_eps, sycl::queue &sycl_queue,
-               bool use_int8 = false);
+               bool use_int8 = false,
+               const BaseWeights* base_weights = nullptr);
   ~EncoderBlock();
 
   void Eval(int N, DataType* inpop, DataType* scratch0, DataType* scratch1,
@@ -306,7 +307,7 @@ class EncoderBlock {
             float next_qkv_inv_scale = 0.0f, int next_qkv_zp = 0,
             bool use_int8_ln_fusion = true);
 
-  bool uses_int8() const { return use_int8_; }
+  bool uses_int8() const { return use_int8_ || use_smolgen_int8_ || use_smol_global_int8_; }
   int d_model() const { return mha_q_size_; }
   int d_ff() const { return ffn_dense1_size_; }
   float qkv_inv_scale() const { return qkv_inv_act_scale_; }
@@ -354,6 +355,39 @@ class EncoderBlock {
   float* ffn_dense2_comb_scales_ = nullptr;
   float ffn_dense2_inv_act_scale_ = 0.0f;
   uint8_t ffn_dense2_act_zp_ = 0;
+
+  // Smolgen W8A8 INT8 (QCALv2 kinds 8/9/10, static or dynamic_act).
+  // Consume QCALv2 FP32-calibrated w_i8/w_scales/LN gammas/betas/FBC biases
+  // directly; no runtime weight re-quantization. 100% GPU.
+  bool use_smolgen_int8_ = false;
+  int8_t* smol_compress_s8_ = nullptr;
+  float* smol_compress_w_scales_ = nullptr;
+  float* smol_compress_comb_scales_ = nullptr;
+  float smol_compress_inv_act_scale_ = 0.0f;
+  uint8_t smol_compress_act_zp_ = 0;
+  bool smol_compress_dynamic_ = false;
+  int8_t* smol_dense1_s8_ = nullptr;
+  float* smol_dense1_w_scales_ = nullptr;
+  float* smol_dense1_comb_scales_ = nullptr;
+  float smol_dense1_inv_act_scale_ = 0.0f;
+  uint8_t smol_dense1_act_zp_ = 0;
+  bool smol_dense1_dynamic_ = false;
+  int8_t* smol_dense2_s8_ = nullptr;
+  float* smol_dense2_w_scales_ = nullptr;
+  float* smol_dense2_comb_scales_ = nullptr;
+  float smol_dense2_inv_act_scale_ = 0.0f;
+  uint8_t smol_dense2_act_zp_ = 0;
+  bool smol_dense2_dynamic_ = false;
+  // Per-row scales for dynamic_act GEMMs (max rows = max_batch*64).
+  float* smol_row_scales_ = nullptr;
+  // Shared global smolgen_w INT8 (QCALv2 kind 11, static or dynamic).
+  bool use_smol_global_int8_ = false;
+  int8_t* smol_global_s8_ = nullptr;
+  float* smol_global_w_scales_ = nullptr;
+  float* smol_global_comb_scales_ = nullptr;
+  float smol_global_inv_act_scale_ = 0.0f;
+  uint8_t smol_global_act_zp_ = 0;
+  bool smol_global_dynamic_ = false;
 
   int mha_q_size_;
   int mha_k_size_;
@@ -416,6 +450,27 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   DataType *ip4_pol_w_;               // "ppo" in policy attention
 
   DataType *wqk_w_, *wqk_b_;  // allocation containing both "wq" and "wq"
+
+  // QCALv2 attention-policy INT8 (kinds 14/15, static or dynamic_act).
+  // Consume calibrated w_i8/w_scales/FBC biases directly; 100% GPU.
+  bool use_attn_pol_int8_ = false;
+  int8_t *ip_pol_s8_ = nullptr;
+  float *ip_pol_w_scales_ = nullptr;
+  float *ip_pol_comb_scales_ = nullptr;
+  float ip_pol_inv_act_scale_ = 0.0f;
+  uint8_t ip_pol_act_zp_ = 0;
+  bool ip_pol_dynamic_ = false;
+  int8_t *wqk_s8_ = nullptr;
+  float *wqk_w_scales_ = nullptr;
+  float *wqk_comb_scales_ = nullptr;
+  float wqk_inv_act_scale_ = 0.0f;
+  uint8_t wqk_act_zp_ = 0;
+  bool wqk_dynamic_ = false;
+  float *attn_pol_row_scales_ = nullptr;
+  uint8_t *attn_int8_buf_ = nullptr;
+  int32_t *attn_s32_buf_ = nullptr;
+  int32_t *attn_zero_ = nullptr;
+  int max_batch_size_ = 0;
 
   int embedding_op_size_;
   int wq_op_size_;

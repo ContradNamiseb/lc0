@@ -175,6 +175,22 @@ void dequantBiasActQuantizeU8(uint8_t* dst_u8, const int32_t* s32_in,
                               ActivationFunction act, float next_inv_scale,
                               int next_zp, sycl::queue& sycl_queue);
 
+// Dynamic per-row symmetric INT8 quantization for QCALv2 dynamic_act sites.
+// Contract: scale[r] = max(row_absmax[r], 1e-6)/127,
+//   q = clamp(nearbyint(x/scale), -127, 127), stored as u8 q+128 for
+//   oneMKL gemm_bias (bo=128). 100% GPU, no CPU offload.
+template <typename SrcType>
+void quantizeSymmetricS8PerRow(uint8_t* dst_u8, float* row_scales,
+                               const SrcType* src, int rows, int cols,
+                               sycl::queue& sycl_queue);
+
+// Dynamic row-scaled dequant epilogue: out = acc*row_scale[r]*w_scale[c]+bias[c].
+template <typename DstType>
+void dequantRowScaled(DstType* dst, const int32_t* s32_in,
+                      const float* row_scales, const float* w_scales,
+                      const DstType* bias, int rows, int cols,
+                      sycl::queue& sycl_queue);
+
 // NCHW <-> NHWC helpers and fused FP32-accumulated NHWC SE + Skip + Act
 // for Int8ResidualTower (oneDNN SYCL DP4A conv1+conv2 bridge).
 template <typename DataType>
