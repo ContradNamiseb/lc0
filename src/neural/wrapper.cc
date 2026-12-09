@@ -31,6 +31,8 @@
 #include <numeric>
 
 #include "neural/encoder.h"
+#include "neural/loader.h"
+#include "neural/qcal_loader.h"
 #include "neural/shared_params.h"
 #include "utils/atomic_vector.h"
 #include "utils/fastmath.h"
@@ -186,7 +188,13 @@ std::unique_ptr<Backend> NetworkAsBackendFactory::Create(
 
   std::string net_path =
       options.Get<std::string>(SharedBackendParams::kWeightsId);
-  std::optional<WeightsFile> weights = LoadWeights(net_path);
+  std::optional<WeightsFile> weights;
+  auto loaded = LoadWeightsWithMetadata(net_path);
+  if (loaded.has_value()) {
+    MaybeApplyQcalSidecar(&loaded->weights, loaded->resolved_path,
+                          loaded->proto_sha256, &network_options);
+    weights = std::move(loaded->weights);
+  }
   std::unique_ptr<Network> network =
       factory_(std::move(weights), network_options);
   network_options.CheckAllOptionsRead(name_);

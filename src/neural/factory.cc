@@ -31,6 +31,7 @@
 
 #include "default_backend.h"
 #include "neural/loader.h"
+#include "neural/qcal_loader.h"
 #include "neural/shared_params.h"
 #include "utils/commandline.h"
 #include "utils/logging.h"
@@ -101,10 +102,18 @@ std::unique_ptr<Network> NetworkFactory::LoadNetwork(
   const std::string backend_options =
       options.Get<std::string>(SharedBackendParams::kBackendOptionsId);
 
-  std::optional<WeightsFile> weights;
-  if (!net_path.empty()) weights = LoadWeights(net_path);
   OptionsDict network_options(&options);
   network_options.AddSubdictFromString(backend_options);
+
+  std::optional<WeightsFile> weights;
+  if (!net_path.empty()) {
+    auto loaded = LoadWeightsWithMetadata(net_path);
+    if (loaded.has_value()) {
+      MaybeApplyQcalSidecar(&loaded->weights, loaded->resolved_path,
+                            loaded->proto_sha256, &network_options);
+      weights = std::move(loaded->weights);
+    }
+  }
 
   auto ptr = NetworkFactory::Get()->Create(backend, std::move(weights),
                                            network_options);

@@ -137,6 +137,7 @@ common_files += [
   'src/neural/encoder.cc',
   'src/neural/factory.cc',
   'src/neural/loader.cc',
+  'src/neural/qcal_loader.cc',
   'src/neural/register.cc',
   'src/neural/shared_params.cc',
   'src/neural/wrapper.cc',
@@ -154,6 +155,7 @@ common_files += [
   'src/utils/optionsparser.cc',
   'src/utils/random.cc',
   'src/utils/string.cc',
+  'src/utils/weights_adapter.cc',
   'src/version.cc',
 ]
 
@@ -199,7 +201,6 @@ files += [
   'src/tools/onnx2leela.cc',
   'src/utils/histogram.cc',
   'src/utils/numa.cc',
-  'src/utils/weights_adapter.cc',
 ]
 
 files += [
@@ -1218,7 +1219,13 @@ if get_option('gtest')
 
   test('Int8Weights',
     executable('int8_weights_test', 'src/neural/int8_weights_test.cc',
-    'src/neural/network_legacy.cc', 'src/utils/weights_adapter.cc', pb_files,
+    'src/neural/network_legacy.cc', pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]
+  ), timeout: 90)
+
+  test('QcalLoader',
+    executable('qcal_loader_test', 'src/neural/qcal_loader_test.cc',
+    'src/neural/network_legacy.cc', pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]
   ), timeout: 90)
 
