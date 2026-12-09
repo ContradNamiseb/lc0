@@ -318,6 +318,20 @@ message Weights {
       FFN_MID = 4;
       RESIDUAL_CONV1 = 5;  // residual[block].conv1
       RESIDUAL_CONV2 = 6;  // residual[block].conv2
+      INPUT_CONV = 7;  // input conv
+      SMOLGEN_COMPRESS = 8;  // encoder smolgen compress (biasless)
+      SMOLGEN_DENSE1 = 9;  // encoder smolgen dense1
+      SMOLGEN_DENSE2 = 10;  // encoder smolgen dense2 (LN1 smooth)
+      SMOLGEN_GLOBAL = 11;  // shared smolgen_w (biasless, LN2 smooth)
+      POLICY_CONV1 = 12;  // policy1 conv
+      POLICY_CONV2 = 13;  // policy conv
+      ATTN_POL_EMB = 14;  // ip_pol_w policy embedding
+      ATTN_POL_QK = 15;  // ip2_pol_w (sub 1), ip3_pol_w (sub 2), ip4 promotion (sub 3)
+      IP_EMB = 16;  // ip_emb_w (SQ109 plane 109)
+      IP_EMB_FFN_IN = 17;  // ip_emb_ffn dense1
+      IP_EMB_FFN_MID = 18;  // ip_emb_ffn dense2
+      VALUE_HEAD = 19;  // value head (sub 0 conv/embed, sub 1 dense1, sub 2 dense2)
+      MLH_HEAD = 20;  // moves-left head (sub 0 conv/embed, sub 1 dense1, sub 2 dense2)
     }
     optional uint32 block = 1;
     optional Kind kind = 2;
@@ -325,6 +339,8 @@ message Weights {
     optional Layer r = 4;     // [in] activation reciprocal
     optional Layer amax = 5;  // [in] calibration absmax
     optional Layer m = 6;     // [in] activation offset
+    // QCALv2 per-site flags: 0x0001=DYNAMIC_ACT, 0x0002=SQ109, 0x0004=LN_SMOOTH.
+    optional uint32 flags = 7;
   }
   message ValueHeadRefit {
     required string key = 1;  // value head name
