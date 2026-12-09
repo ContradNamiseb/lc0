@@ -198,7 +198,6 @@ files += [
   'src/tools/onnx2leela.cc',
   'src/utils/histogram.cc',
   'src/utils/numa.cc',
-  'src/utils/weights_adapter.cc',
 ]
 
 files += [
@@ -985,6 +984,28 @@ endif
 configure_file(output : 'default_backend.h',
                configuration : default_backend_h)
 
+# QCALv1 bit-exact INT8 rounding and LINEAR16 weight unpacking require strict
+# IEEE-754 floating-point semantics even on compilers that default to
+# fast-math (e.g. Intel icx's default -ffp-model=fast).
+qcal_fp_args = []
+if cc.get_id() == 'intel-llvm-cl'
+  qcal_fp_args += ['/fp:precise', '/Qfma-', '-Wno-overriding-option']
+elif cc.get_id() == 'msvc'
+  qcal_fp_args += ['/fp:precise']
+elif cc.get_id() == 'intel-llvm'
+  qcal_fp_args += ['-ffp-model=precise', '-ffp-contract=off']
+else
+  qcal_fp_args += cc.get_supported_arguments(['-fno-fast-math', '-ffp-contract=off'])
+endif
+qcal_precise_lib = static_library(
+  'qcal_precise',
+  ['src/neural/qcal_loader.cc', 'src/utils/weights_adapter.cc', pb_files],
+  include_directories: includes,
+  cpp_args: qcal_fp_args,
+  dependencies: deps,
+)
+deps += declare_dependency(link_with: qcal_precise_lib)
+
 if get_option('lc0')
   files += common_files
   executable('lc0', 'src/main.cc',
@@ -1020,6 +1041,12 @@ if get_option('gtest')
     executable('fp16_test', 'src/utils/fp16_utils_test.cc',
     include_directories: includes, link_with: lc0_lib, dependencies: gtest
   ), args: '--gtest_output=xml:fp16.xml', timeout: 90)
+
+  test('QcalLoader',
+    executable('qcal_loader_test', 'src/neural/qcal_loader_test.cc',
+    'src/neural/network_legacy.cc', pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]
+  ), timeout: 90)
 
   test('HashCat',
     executable('hashcat_test', 'src/utils/hashcat_test.cc',

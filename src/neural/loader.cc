@@ -37,6 +37,7 @@
 #include <sstream>
 #include <string>
 
+#include "neural/qcal_loader.h"
 #include "neural/shared_params.h"
 #include "proto/net.pb.h"
 #include "utils/commandline.h"
@@ -192,8 +193,7 @@ WeightsFile ParseWeightsProto(const std::string& buffer) {
 
 }  // namespace
 
-WeightsFile LoadWeightsFromFile(const std::string& filename) {
-  FloatVectors vecs;
+LoadedWeights LoadWeightsFromFileWithMetadata(const std::string& filename) {
   auto buffer = DecompressGzip(filename);
 
   if (buffer.size() < 2) {
@@ -208,10 +208,19 @@ WeightsFile LoadWeightsFromFile(const std::string& filename) {
         "tool to convert it to the new format.");
   }
 
-  return ParseWeightsProto(buffer);
+  LoadedWeights result;
+  result.resolved_path = filename;
+  result.proto_sha256 = ComputeSha256Hex(buffer);
+  result.weights = ParseWeightsProto(buffer);
+  return result;
 }
 
-std::optional<WeightsFile> LoadWeights(std::string_view location) {
+WeightsFile LoadWeightsFromFile(const std::string& filename) {
+  return LoadWeightsFromFileWithMetadata(filename).weights;
+}
+
+std::optional<LoadedWeights> LoadWeightsWithMetadata(
+    std::string_view location) {
   std::string net_path = std::string(location);
   if (net_path == SharedBackendParams::kAutoDiscover) {
     net_path = DiscoverWeightsFile();
@@ -224,7 +233,13 @@ std::optional<WeightsFile> LoadWeights(std::string_view location) {
   } else {
     CERR << "Loading weights file from: " << net_path;
   }
-  return LoadWeightsFromFile(net_path);
+  return LoadWeightsFromFileWithMetadata(net_path);
+}
+
+std::optional<WeightsFile> LoadWeights(std::string_view location) {
+  auto loaded = LoadWeightsWithMetadata(location);
+  if (!loaded.has_value()) return std::nullopt;
+  return std::move(loaded->weights);
 }
 
 std::string DiscoverWeightsFile() {
