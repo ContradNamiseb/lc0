@@ -137,16 +137,41 @@ ConvLayer<use_eigen>::ConvLayer(const MultiHeadWeights::ConvBlock& weights,
   const bool int8_direct_supported =
       (int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2());
-  if (dynamic_int8_nhwc && raw_int8_weights != nullptr && filter_size == 3 &&
-      int8_direct_supported &&
-      raw_int8_weights->size() == output_channels_ * input_channels_ * 9) {
-    dyn_int8_conv_.emplace(raw_int8_weights->data(), output_channels_,
-                           input_channels_, int8_kernel);
-    return;
+  const size_t conv_row_len = output_channels_ * input_channels_ * 9;
+  if (dynamic_int8_nhwc && filter_size == 3 && int8_direct_supported) {
+    // QCALv2-calibrated dynamic conv (e.g. T74 conv policy): the per-board
+    // dynamic activation path is unchanged, FBC biases flow through
+    // weights_ at Eval time.
+    if (weights_.has_int8 && weights_.dynamic_act &&
+        weights_.weights_i8.size() == conv_row_len &&
+        weights_.w_scales.size() == output_channels_) {
+      dyn_int8_conv_.emplace(weights_.weights_i8, weights_.w_scales,
+                             output_channels_, input_channels_, int8_kernel);
+      return;
+    }
+    if (raw_int8_weights != nullptr &&
+        raw_int8_weights->size() == conv_row_len) {
+      dyn_int8_conv_.emplace(raw_int8_weights->data(), output_channels_,
+                             input_channels_, int8_kernel);
+      return;
+    }
   }
-  if (raw_int8_weights != nullptr && filter_size == 3 &&
-      int8_direct_supported &&
-      raw_int8_weights->size() == output_channels_ * input_channels_ * 9) {
+  // QCALv2-calibrated static conv: consumes the loader's act_scale/act_zp
+  // directly (SQ109 already folded into the calibrated weights, so no
+  // plane-109 rescaling here).
+  if (filter_size == 3 && int8_direct_supported && weights_.has_int8 &&
+      !weights_.dynamic_act && weights_.act_scale > 0.0f &&
+      weights_.weights_i8.size() == conv_row_len &&
+      weights_.w_scales.size() == output_channels_) {
+    int8_conv_.emplace(
+        weights_.weights_i8, weights_.w_scales, weights_.act_scale,
+        weights_.act_zp, int8_kernel,
+        /*is_conv3x3=*/true,
+        /*allow_nr48=*/
+        (int8_kernel == Int8Kernel::kVnniAvx512 && output_channels_ % 48 == 0));
+  } else if (raw_int8_weights != nullptr && filter_size == 3 &&
+             int8_direct_supported &&
+             raw_int8_weights->size() == conv_row_len) {
     const size_t row_len = input_channels_ * 9;
     int8_w_storage_.assign(raw_int8_weights->size(), 0);
     int8_s_storage_.assign(output_channels_, 0.0f);
@@ -537,12 +562,38 @@ EncoderBlock<use_eigen>::EncoderBlock(
     const size_t hidden_channels = mha.smolgen.compress.size() / embedding_size;
     const size_t hidden_size = mha.smolgen.dense1_b.size();
     const size_t generated_size = mha.smolgen.dense2_b.size();
-    smolgen_compress_int8_.emplace(mha.smolgen.compress.data(), hidden_channels,
-                                   embedding_size, int8_kernel);
-    smolgen_dense1_int8_.emplace(mha.smolgen.dense1_w.data(), hidden_size,
-                                 kSquares * hidden_channels, int8_kernel);
-    smolgen_dense2_int8_.emplace(mha.smolgen.dense2_w.data(), generated_size,
-                                 hidden_size, int8_kernel);
+    // Prefer QCALv2-calibrated weights for dynamic sites; the per-row
+    // dynamic activation path is unchanged and static act params are
+    // skipped. Static smolgen sites keep the runtime-quantized path.
+    const auto& sg = mha.smolgen;
+    if (sg.has_compress_int8 && sg.compress_dynamic_act &&
+        sg.compress_i8.size() == hidden_channels * embedding_size &&
+        sg.compress_scales.size() == hidden_channels) {
+      smolgen_compress_int8_.emplace(sg.compress_i8, sg.compress_scales,
+                                     int8_kernel);
+    } else {
+      smolgen_compress_int8_.emplace(mha.smolgen.compress.data(),
+                                     hidden_channels, embedding_size,
+                                     int8_kernel);
+    }
+    if (sg.has_dense1_int8 && sg.dense1_dynamic_act &&
+        sg.dense1_w_i8.size() == hidden_size * kSquares * hidden_channels &&
+        sg.dense1_w_scales.size() == hidden_size) {
+      smolgen_dense1_int8_.emplace(sg.dense1_w_i8, sg.dense1_w_scales,
+                                   int8_kernel);
+    } else {
+      smolgen_dense1_int8_.emplace(mha.smolgen.dense1_w.data(), hidden_size,
+                                   kSquares * hidden_channels, int8_kernel);
+    }
+    if (sg.has_dense2_int8 && sg.dense2_dynamic_act &&
+        sg.dense2_w_i8.size() == generated_size * hidden_size &&
+        sg.dense2_w_scales.size() == generated_size) {
+      smolgen_dense2_int8_.emplace(sg.dense2_w_i8, sg.dense2_w_scales,
+                                   int8_kernel);
+    } else {
+      smolgen_dense2_int8_.emplace(mha.smolgen.dense2_w.data(), generated_size,
+                                   hidden_size, int8_kernel);
+    }
   }
   const auto& ffn = weights.ffn;
   if (ffn.has_dense1_int8) {
@@ -1327,9 +1378,18 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
     }
     if (any_int8_smolgen && gen_per_head > 0 &&
         weights.smolgen_w.size() == kSquares * kSquares * gen_per_head) {
-      smolgen_global_int8_.emplace(weights.smolgen_w.data(),
-                                   kSquares * kSquares, gen_per_head,
-                                   int8_kernel);
+      // Prefer QCALv2-calibrated global weights for dynamic sites; the
+      // per-row dynamic activation path is unchanged.
+      if (weights.has_smolgen_w_int8 && weights.smolgen_w_dynamic_act &&
+          weights.smolgen_w_i8.size() == kSquares * kSquares * gen_per_head &&
+          weights.smolgen_w_scales.size() == kSquares * kSquares) {
+        smolgen_global_int8_.emplace(weights.smolgen_w_i8,
+                                     weights.smolgen_w_scales, int8_kernel);
+      } else {
+        smolgen_global_int8_.emplace(weights.smolgen_w.data(),
+                                     kSquares * kSquares, gen_per_head,
+                                     int8_kernel);
+      }
       smolgen_global_ptr = &(*smolgen_global_int8_);
     }
     bool any_int8_enc = false;
@@ -1759,12 +1819,38 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
       !weights.ip_pol_w.empty()) {
     const size_t policy_d_model = weights.ip2_pol_b.size();
-    ip_pol_int8_.emplace(weights.ip_pol_w.data(), policy_embedding_size,
-                         input_channels_, int8_kernel);
-    ip2_pol_int8_.emplace(weights.ip2_pol_w.data(), policy_d_model,
-                          policy_embedding_size, int8_kernel);
-    ip3_pol_int8_.emplace(weights.ip3_pol_w.data(), policy_d_model,
-                          policy_embedding_size, int8_kernel);
+    // Prefer QCALv2-calibrated weights for dynamic attention-policy sites;
+    // the per-row dynamic activation path is unchanged. FBC-updated biases
+    // flow through the existing weights_ references at Eval time.
+    const bool use_calibrated =
+        weights.has_attn_pol_int8 && weights.attn_pol_dynamic_act;
+    if (use_calibrated &&
+        weights.ip_pol_w_i8.size() == policy_embedding_size * input_channels_ &&
+        weights.ip_pol_w_scales.size() == policy_embedding_size) {
+      ip_pol_int8_.emplace(weights.ip_pol_w_i8, weights.ip_pol_w_scales,
+                           int8_kernel);
+    } else {
+      ip_pol_int8_.emplace(weights.ip_pol_w.data(), policy_embedding_size,
+                           input_channels_, int8_kernel);
+    }
+    if (use_calibrated &&
+        weights.ip2_pol_w_i8.size() == policy_d_model * policy_embedding_size &&
+        weights.ip2_pol_w_scales.size() == policy_d_model) {
+      ip2_pol_int8_.emplace(weights.ip2_pol_w_i8, weights.ip2_pol_w_scales,
+                            int8_kernel);
+    } else {
+      ip2_pol_int8_.emplace(weights.ip2_pol_w.data(), policy_d_model,
+                            policy_embedding_size, int8_kernel);
+    }
+    if (use_calibrated &&
+        weights.ip3_pol_w_i8.size() == policy_d_model * policy_embedding_size &&
+        weights.ip3_pol_w_scales.size() == policy_d_model) {
+      ip3_pol_int8_.emplace(weights.ip3_pol_w_i8, weights.ip3_pol_w_scales,
+                            int8_kernel);
+    } else {
+      ip3_pol_int8_.emplace(weights.ip3_pol_w.data(), policy_d_model,
+                            policy_embedding_size, int8_kernel);
+    }
   }
   for (const auto& layer : weights.pol_encoder) {
     encoders_.emplace_back(

@@ -1504,6 +1504,37 @@ DynamicInt8Weights::DynamicInt8Weights(const float* weights_fp32,
   }
 }
 
+DynamicInt8Weights::DynamicInt8Weights(const std::vector<int8_t>& weights_i8,
+                                       const std::vector<float>& weight_scales,
+                                       Int8Kernel kernel)
+    : inputs_(0),
+      outputs_(weight_scales.size()),
+      kernel_(kernel),
+      weight_scales_(weight_scales),
+      weight_sum_scaled_(weight_scales.size(), 0.0f) {
+  if (outputs_ == 0 || weights_i8.size() % outputs_ != 0) {
+    throw Exception("Calibrated INT8 weights don't match their scales.");
+  }
+  for (float s : weight_scales_) {
+    if (!std::isfinite(s) || s <= 0.0f) {
+      throw Exception("Calibrated INT8 weight scale is invalid.");
+    }
+  }
+  inputs_ = weights_i8.size() / outputs_;
+  for (size_t o = 0; o < outputs_; ++o) {
+    int32_t w_sum = 0;
+    const int8_t* row = weights_i8.data() + o * inputs_;
+    for (size_t k = 0; k < inputs_; ++k) w_sum += row[k];
+    weight_sum_scaled_[o] = weight_scales_[o] * static_cast<float>(w_sum);
+  }
+  if (kernel_ == Int8Kernel::kAvx2) {
+    PackGemmWeightsInt16(weights_i8.data(), outputs_, inputs_, 16,
+                         packed_weights_i16_);
+  } else {
+    PackGemmWeights(weights_i8.data(), outputs_, inputs_, 32, packed_weights_);
+  }
+}
+
 void DynamicInt8Weights::PrepareDynamicRows(size_t rows, const float* input,
                                             Int8Scratch& scratch) const {
 #if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
@@ -1765,6 +1796,40 @@ DynamicConv3x3Int8::DynamicConv3x3Int8(const float* weights_oihw,
                             packed_weights_i16_);
   } else {
     PackConv3x3Weights(w_q.data(), output_channels_, input_channels_, 32,
+                       packed_weights_);
+  }
+}
+
+DynamicConv3x3Int8::DynamicConv3x3Int8(const std::vector<int8_t>& weights_i8,
+                                       const std::vector<float>& weight_scales,
+                                       size_t output_channels,
+                                       size_t input_channels, Int8Kernel kernel)
+    : input_channels_(input_channels),
+      output_channels_(output_channels),
+      kernel_(kernel),
+      weight_scales_(weight_scales),
+      weight_sums_(output_channels, 0) {
+  const size_t row_len = input_channels * kFilterTaps;
+  if (weight_scales.size() != output_channels ||
+      weights_i8.size() != output_channels * row_len) {
+    throw Exception("Calibrated INT8 conv weights don't match their scales.");
+  }
+  for (float s : weight_scales_) {
+    if (!std::isfinite(s) || s <= 0.0f) {
+      throw Exception("Calibrated INT8 conv weight scale is invalid.");
+    }
+  }
+  for (size_t o = 0; o < output_channels; ++o) {
+    int32_t w_sum = 0;
+    const int8_t* row = weights_i8.data() + o * row_len;
+    for (size_t i = 0; i < row_len; ++i) w_sum += row[i];
+    weight_sums_[o] = w_sum;
+  }
+  if (kernel_ == Int8Kernel::kAvx2) {
+    PackConv3x3WeightsInt16(weights_i8.data(), output_channels_,
+                            input_channels_, 16, packed_weights_i16_);
+  } else {
+    PackConv3x3Weights(weights_i8.data(), output_channels_, input_channels_, 32,
                        packed_weights_);
   }
 }

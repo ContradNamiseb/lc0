@@ -42,6 +42,49 @@ namespace lczero {
 namespace blas_backend {
 namespace {
 
+// Number of dynamic layers consuming QCALv2-calibrated INT8 weights
+// (mirrors the calibrated branches in layers.cc: a layer counts when its
+// site is dynamic and a VNNI/AVX2 dynamic kernel can run on this CPU).
+size_t CountCalibratedDynamicLayers(
+    const MultiHeadWeights& weights,
+    const MultiHeadWeights::PolicyHead& policy_head, Int8Kernel int8_kernel,
+    bool conv_policy_nhwc) {
+  const bool kernel_ok =
+      (int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+      (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2());
+  if (!kernel_ok) return 0;
+  size_t layers = 0;
+  for (const auto& encoder : weights.encoder) {
+    const auto& mha = encoder.mha;
+    if ((mha.has_qkv_int8 || mha.has_dense_int8) && mha.has_smolgen) {
+      const auto& sg = mha.smolgen;
+      layers += sg.has_compress_int8 && sg.compress_dynamic_act;
+      layers += sg.has_dense1_int8 && sg.dense1_dynamic_act;
+      layers += sg.has_dense2_int8 && sg.dense2_dynamic_act;
+    }
+  }
+  bool any_int8_smolgen = false;
+  for (const auto& encoder : weights.encoder) {
+    if ((encoder.mha.has_qkv_int8 || encoder.mha.has_dense_int8) &&
+        encoder.mha.has_smolgen) {
+      any_int8_smolgen = true;
+      break;
+    }
+  }
+  layers += any_int8_smolgen && weights.has_smolgen_w_int8 &&
+            weights.smolgen_w_dynamic_act;
+  if (policy_head.has_attn_pol_int8 && policy_head.attn_pol_dynamic_act) {
+    layers += !policy_head.ip_pol_w_i8.empty();
+    layers += !policy_head.ip2_pol_w_i8.empty();
+    layers += !policy_head.ip3_pol_w_i8.empty();
+  }
+  if (conv_policy_nhwc) {
+    layers += policy_head.policy1.has_int8 && policy_head.policy1.dynamic_act;
+    layers += policy_head.policy.has_int8 && policy_head.policy.dynamic_act;
+  }
+  return layers;
+}
+
 // Number of layers stored with INT8 weights.
 size_t CountInt8Layers(const MultiHeadWeights& weights,
                        const MultiHeadWeights::PolicyHead& policy_head) {
@@ -754,6 +797,12 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (int8_layers > 0 && use_int8) {
     CERR << "Using W8A8 INT8 for " << int8_layers << " layers ("
          << Int8KernelName(int8_kernel_) << ").";
+    const size_t calibrated_dynamic_layers = CountCalibratedDynamicLayers(
+        weights_, policy_weights, int8_kernel_, use_int8_conv_policy_);
+    if (calibrated_dynamic_layers > 0) {
+      CERR << "Using QCALv2 calibrated INT8 for " << calibrated_dynamic_layers
+           << " dynamic layers.";
+    }
   } else if (int8_layers > 0 && effective_precision == BlasPrecision::kFp32) {
     CERR << "The net has " << int8_layers
          << " INT8 layers; running them in FP32 from the dequantized weights ("

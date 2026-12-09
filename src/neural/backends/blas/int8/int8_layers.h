@@ -212,6 +212,17 @@ class DynamicInt8Weights {
   DynamicInt8Weights(const float* weights_fp32, size_t outputs, size_t inputs,
                      Int8Kernel kernel);
 
+  // Calibrated QCALv2 weights: packs the given per-output-channel int8
+  // weights and scales directly instead of re-quantizing FP32 weights at
+  // load time. `weights_i8` is row-major [outputs][inputs] and
+  // `weight_scales` has one scale per output row; both are copied into
+  // packed buffers, so they only need to outlive this constructor call.
+  // The dynamic per-row activation path is unchanged; callers with
+  // `dynamic_act` sites skip the static `act_scale`/`act_zp`.
+  DynamicInt8Weights(const std::vector<int8_t>& weights_i8,
+                     const std::vector<float>& weight_scales,
+                     Int8Kernel kernel);
+
   size_t inputs() const { return inputs_; }
   size_t outputs() const { return outputs_; }
   Int8Kernel kernel() const { return kernel_; }
@@ -247,6 +258,15 @@ class DynamicConv3x3Int8 {
  public:
   DynamicConv3x3Int8(const float* weights_oihw, size_t output_channels,
                      size_t input_channels, Int8Kernel kernel);
+
+  // Calibrated QCALv2 weights: packs the given per-output-channel int8
+  // weights ([outputs][inputs][3][3] flattened row-major) and scales
+  // directly instead of re-quantizing FP32 weights at load time. The
+  // per-board dynamic activation path is unchanged.
+  DynamicConv3x3Int8(const std::vector<int8_t>& weights_i8,
+                     const std::vector<float>& weight_scales,
+                     size_t output_channels, size_t input_channels,
+                     Int8Kernel kernel);
 
   Int8Kernel kernel() const { return kernel_; }
 

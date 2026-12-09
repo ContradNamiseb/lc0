@@ -1485,6 +1485,158 @@ TEST(BlasInt8VnniTest, Avx2DynamicGemmAndConv3Parity) {
   }
 }
 
+TEST(BlasInt8VnniTest, CalibratedDynamicWeightsParity) {
+  std::vector<Int8Kernel> kernels;
+  if (CpuSupportsAvx512Vnni()) kernels.push_back(Int8Kernel::kVnniAvx512);
+  if (CpuSupportsAvx2()) kernels.push_back(Int8Kernel::kAvx2);
+  if (kernels.empty()) GTEST_SKIP();
+  std::mt19937 rng(20261210);
+  std::uniform_real_distribution<float> f_dist(-2.0f, 2.0f);
+  Int8ThreadPool pool(4);
+
+  // Replicates the FP32 DynamicInt8Weights/DynamicConv3x3Int8 per-row
+  // max/127 quantization so the calibrated constructor must pack
+  // bit-identical weights.
+  auto quantize_rows = [](const std::vector<float>& w, size_t outputs,
+                          std::vector<int8_t>* q, std::vector<float>* scales) {
+    const size_t row_len = w.size() / outputs;
+    q->assign(w.size(), 0);
+    scales->assign(outputs, 0.0f);
+    for (size_t o = 0; o < outputs; ++o) {
+      float max_abs = 0.0f;
+      for (size_t k = 0; k < row_len; ++k) {
+        max_abs = std::max(max_abs, std::abs(w[o * row_len + k]));
+      }
+      if (max_abs == 0.0f) continue;
+      (*scales)[o] = max_abs / 127.0f;
+      const float inv = 127.0f / max_abs;
+      for (size_t k = 0; k < row_len; ++k) {
+        const float qf = std::clamp(w[o * row_len + k] * inv, -127.0f, 127.0f);
+        (*q)[o * row_len + k] = static_cast<int8_t>(std::lround(qf));
+      }
+    }
+  };
+
+  for (Int8Kernel kernel : kernels) {
+    // 1. DynamicInt8Weights: calibrated ctor matches the FP32 ctor exactly.
+    for (auto [rows, inputs, outputs] :
+         std::vector<std::tuple<size_t, size_t, size_t>>{
+             {16, 256, 512}, {17, 192, 100}, {8, 2048, 256}}) {
+      std::vector<float> w(outputs * inputs), b(outputs), x(rows * inputs);
+      for (auto& v : w) v = f_dist(rng) * 0.25f;
+      for (auto& v : b) v = f_dist(rng) * 0.1f;
+      for (auto& v : x) v = f_dist(rng);
+
+      DynamicInt8Weights from_fp32(w.data(), outputs, inputs, kernel);
+      std::vector<int8_t> w_i8;
+      std::vector<float> w_scales;
+      quantize_rows(w, outputs, &w_i8, &w_scales);
+      DynamicInt8Weights calibrated(w_i8, w_scales, kernel);
+
+      Int8Scratch scratch;
+      scratch.pool = &pool;
+      std::vector<float> ref(rows * outputs, -999.0f),
+          got(rows * outputs, 0.0f);
+      from_fp32.Forward(rows, x.data(), b.data(), ACTIVATION_SWISH, ref.data(),
+                        scratch);
+      calibrated.Forward(rows, x.data(), b.data(), ACTIVATION_SWISH, got.data(),
+                         scratch);
+      for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_EQ(got[i], ref[i]) << "idx=" << i;
+      }
+    }
+
+    // 2. DynamicConv3x3Int8: calibrated ctor matches the FP32 ctor exactly.
+    {
+      const size_t batch = 2, in_c = 96, out_c = 80;
+      std::vector<float> w(out_c * in_c * 9), bias(out_c);
+      for (auto& v : w) v = f_dist(rng) * 0.1f;
+      for (auto& v : bias) v = f_dist(rng) * 0.2f;
+      std::vector<float> x_nhwc(batch * kSquares * in_c);
+      for (auto& v : x_nhwc) v = std::max(0.0f, f_dist(rng));
+
+      DynamicConv3x3Int8 from_fp32(w.data(), out_c, in_c, kernel);
+      std::vector<int8_t> w_i8;
+      std::vector<float> w_scales;
+      quantize_rows(w, out_c, &w_i8, &w_scales);
+      DynamicConv3x3Int8 calibrated(w_i8, w_scales, out_c, in_c, kernel);
+
+      Int8Scratch scratch;
+      scratch.pool = &pool;
+      std::vector<float> ref(batch * kSquares * out_c, -999.0f),
+          got(batch * kSquares * out_c, 0.0f);
+      from_fp32.ForwardNhwc(batch, x_nhwc.data(), bias.data(), ACTIVATION_NONE,
+                            ref.data(), scratch);
+      calibrated.ForwardNhwc(batch, x_nhwc.data(), bias.data(), ACTIVATION_NONE,
+                             got.data(), scratch);
+      for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_EQ(got[i], ref[i]) << "idx=" << i;
+      }
+    }
+
+    // 3. QCALv2-style scales (independent per-row calibration, not max/127
+    // of the runtime weights) still run and stay close to FP32.
+    {
+      const size_t rows = 32, inputs = 256, outputs = 128;
+      std::vector<float> w(outputs * inputs), b(outputs), x(rows * inputs);
+      for (auto& v : w) v = f_dist(rng) * 0.25f;
+      for (auto& v : b) v = f_dist(rng) * 0.1f;
+      for (auto& v : x) v = f_dist(rng);
+      std::vector<float> ref(rows * outputs, 0.0f);
+      for (size_t r = 0; r < rows; ++r) {
+        for (size_t o = 0; o < outputs; ++o) {
+          float acc = b[o];
+          for (size_t k = 0; k < inputs; ++k) {
+            acc += x[r * inputs + k] * w[o * inputs + k];
+          }
+          ref[r * outputs + o] = acc;
+        }
+      }
+      // Simulate smoothed/calibrated scales at 0.9x the runtime scale with
+      // freshly quantized weights.
+      std::vector<int8_t> w_i8;
+      std::vector<float> w_scales;
+      quantize_rows(w, outputs, &w_i8, &w_scales);
+      for (auto& s : w_scales) s *= 0.9f;
+      for (size_t o = 0; o < outputs; ++o) {
+        for (size_t k = 0; k < inputs; ++k) {
+          const float qf =
+              std::clamp(w[o * inputs + k] / w_scales[o], -127.0f, 127.0f);
+          w_i8[o * inputs + k] = static_cast<int8_t>(std::nearbyint(qf));
+        }
+      }
+      DynamicInt8Weights calibrated(w_i8, w_scales, kernel);
+      Int8Scratch scratch;
+      scratch.pool = &pool;
+      std::vector<float> got(rows * outputs, 0.0f);
+      calibrated.Forward(rows, x.data(), b.data(), ACTIVATION_NONE, got.data(),
+                         scratch);
+      double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        sum_sq_err += d * d;
+        sum_sq_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+      }
+      // Sanity bound only (re-quantization at a shifted scale clips some
+      // weights); exactness is covered by parts 1-2 above.
+      EXPECT_LT(std::sqrt(sum_sq_err / (sum_sq_ref + 1e-12)), 0.05);
+    }
+  }
+
+  // 4. Constructor validation.
+  EXPECT_THROW(
+      DynamicInt8Weights(std::vector<int8_t>(10), std::vector<float>(3, 1.0f),
+                         Int8Kernel::kAvx2),
+      Exception);
+  EXPECT_THROW(DynamicInt8Weights(std::vector<int8_t>(12),
+                                  std::vector<float>(0), Int8Kernel::kAvx2),
+               Exception);
+  EXPECT_THROW(DynamicConv3x3Int8(std::vector<int8_t>(80 * 96 * 9),
+                                  std::vector<float>(79, 1.0f), 80, 96,
+                                  Int8Kernel::kAvx2),
+               Exception);
+}
+
 TEST(BlasInt8VnniTest, Avx2LayerNormSoftmaxMhaGemmFp32AndPrepParity) {
   if (!CpuSupportsAvx2()) GTEST_SKIP();
   std::mt19937 rng(20261128);
