@@ -4449,6 +4449,20 @@ Int8ConvPolicy<DataType>::Int8ConvPolicy(
   zero_ = sycl::malloc_device<int32_t>(1, sycl_queue_);
   sycl_queue_.memset(zero_, 0, sizeof(int32_t)).wait();
   row_scales_ = sycl::malloc_device<float>(rows, sycl_queue_);
+  row_zps_ = sycl::malloc_device<float>(rows, sycl_queue_);
+  // Per-output zp-correction factor w_scale*w_sum for the asymmetric path.
+  {
+    std::vector<float> wsum(static_cast<size_t>(K), 0.0f);
+    for (int k = 0; k < K; ++k) {
+      int64_t acc = 0;
+      const int8_t* wrow =
+          block.weights_i8.data() + static_cast<size_t>(k) * cols;
+      for (size_t j = 0; j < cols; ++j) acc += wrow[j];
+      wsum[static_cast<size_t>(k)] =
+          block.w_scales[static_cast<size_t>(k)] * static_cast<float>(acc);
+    }
+    wsum_scaled_ = upload_f(wsum);
+  }
 }
 
 template <typename DataType>
@@ -4461,6 +4475,8 @@ Int8ConvPolicy<DataType>::~Int8ConvPolicy() {
   sycl::free(s32_buf_, sycl_queue_);
   sycl::free(zero_, sycl_queue_);
   sycl::free(row_scales_, sycl_queue_);
+  sycl::free(row_zps_, sycl_queue_);
+  sycl::free(wsum_scaled_, sycl_queue_);
 }
 
 template <typename DataType>
@@ -4474,16 +4490,18 @@ void Int8ConvPolicy<DataType>::Eval(
   const int inC = this->input_->GetC();
   const int rows = N * 64;
   const int kCols = inC * 9;
-  im2colNCHW3x3(col_buf_, row_scales_, input, N, inC,
+  im2colNCHW3x3(col_buf_, row_scales_, row_zps_, input, N, inC,
                 dynamic_act_ ? 128 : static_cast<int>(act_zp_),
                 dynamic_act_ ? 0.0f : inv_act_scale_, dynamic_act_,
                 sycl_queue);
   const int num_outputs = K;
   if (dynamic_act_) {
+    // Asymmetric activations stored raw 0..255; zp correction folds into
+    // dequant: out=acc*row_scale*w_scale-row_zp*wsum_scaled+bias.
     oneapi::mkl::blas::column_major::gemm_bias(
         sycl_queue, transpose_type_transpose, transpose_type_notranspose,
         oneapi::mkl::offset::fix, num_outputs, rows, kCols, 1.0f, w_s8_,
-        kCols, int8_t(0), col_buf_, kCols, int8_t(128), 0.0f, s32_buf_,
+        kCols, int8_t(0), col_buf_, kCols, int8_t(0), 0.0f, s32_buf_,
         num_outputs, zero_);
     // Dequant to NCHW [N,K,8,8] via row-major [rows,K] then transpose? Our
     // dequant writes row-major [rows,K] which matches NCHW flattened [N,K,8,8]
@@ -4504,7 +4522,9 @@ void Int8ConvPolicy<DataType>::Eval(
     {
       auto* s32_p = s32_buf_;
       auto* rscales_p = row_scales_;
+      auto* rzps_p = row_zps_;
       auto* wsc_p = w_scales_;
+      auto* wsum_p = wsum_scaled_;
       auto* out_p = output;
       sycl_queue.parallel_for(
           sycl::range<1>(static_cast<size_t>(rows) * num_outputs),
@@ -4516,8 +4536,9 @@ void Int8ConvPolicy<DataType>::Eval(
             const int hw = r - n * 64;
             const int h = hw / 8;
             const int w = hw - h * 8;
-            float v = static_cast<float>(s32_p[tid]) * rscales_p[r] *
-                      wsc_p[k];
+            float v = rscales_p[r] * (static_cast<float>(s32_p[tid]) *
+                                          wsc_p[k] -
+                                      rzps_p[r] * wsum_p[k]);
             // bias added via addBias below (to reuse act handling).
             out_p[static_cast<size_t>(n) * num_outputs * 64 +
                   static_cast<size_t>(k) * 64 + h * 8 + w] =

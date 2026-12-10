@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 
 #include "sycl_common.h"
 #include "neural/backends/shared/activation.h"
@@ -2771,14 +2772,97 @@ template void dequantRowScaled<sycl::half>(sycl::half* dst,
                                           int cols, sycl::queue& sycl_queue);
 
 template <typename SrcType>
-void im2colNCHW3x3(uint8_t* dst_u8, float* row_scales, const SrcType* src,
-                   int N, int C, int zp, float inv_scale, bool dynamic_act,
-                   sycl::queue& sycl_queue) {
+void im2colNCHW3x3(uint8_t* dst_u8, float* row_scales, float* row_zps,
+                   const SrcType* src, int N, int C, int zp, float inv_scale,
+                   bool dynamic_act, sycl::queue& sycl_queue) {
   // Input [N,C,8,8] NCHW, output col [N*64, C*9] + per-position scales.
-  // Per-position symmetric quantize when dynamic_act, else static u8.
+  // Per-position asymmetric quantize when dynamic_act, else static u8.
   // 100% GPU, no CPU offload.
   const int rows = N * 64;
   const int cols = C * 9;
+  if (dynamic_act) {
+    // Work-group-per-row im2col + asymmetric quantize. Post-activation
+    // inputs are one-sided, so symmetric wastes half its range; asymmetric
+    // min/max uses the full [0,255]. Same occupancy rationale as the
+    // symmetric row quantizer (full occupancy at game batch sizes).
+    // Numerics: span=max-min, scale=max(span,1e-6)/255, zp=-min/scale,
+    // q=clamp(rint(x/scale+zp),0,255); pairs with row-zp-aware dequant
+    // out=acc*row_scale*w_scale-row_zp*wsum_scaled+bias.
+    if (rows <= 0 || cols <= 0 || row_zps == nullptr) return;
+    constexpr int kWG = 256;
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    sycl_queue.submit([&](sycl::handler& cgh) {
+      sycl::local_accessor<float, 1> red(sycl::range<1>(2 * kWG), cgh);
+      cgh.parallel_for(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWG),
+                            sycl::range<1>(kWG)),
+          [=](sycl::nd_item<1> item) {
+            const int r = static_cast<int>(item.get_group(0));
+            const int lid = static_cast<int>(item.get_local_id(0));
+            const int n = r / 64;
+            const int hw = r - n * 64;
+            const int h = hw / 8;
+            const int w = hw - h * 8;
+            const SrcType* src_n = src + static_cast<size_t>(n) * C * 64;
+            uint8_t* dst_r = dst_u8 + static_cast<size_t>(r) * cols;
+            // Phase 1: strided min/max over the gathered 3x3 patch.
+            float pmax = -kInf;
+            float pmin = kInf;
+            for (int o = lid; o < cols; o += kWG) {
+              const int c = o / 9;
+              const int rem = o - c * 9;
+              const int ih = h + rem / 3 - 1;
+              const int iw = w + rem % 3 - 1;
+              float v = 0.0f;
+              if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
+                v = static_cast<float>(
+                    src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
+              }
+              if (v > pmax) pmax = v;
+              if (v < pmin) pmin = v;
+            }
+            red[lid] = pmax;
+            red[kWG + lid] = pmin;
+            item.barrier(sycl::access::fence_space::local_space);
+            for (int stride = kWG >> 1; stride > 0; stride >>= 1) {
+              if (lid < stride) {
+                const float omax = red[lid + stride];
+                if (omax > red[lid]) red[lid] = omax;
+                const float omin = red[kWG + lid + stride];
+                if (omin < red[kWG + lid]) red[kWG + lid] = omin;
+              }
+              item.barrier(sycl::access::fence_space::local_space);
+            }
+            const float span = red[0] - red[kWG];
+            float scale = span / 255.0f;
+            if (!(scale >= 1e-6f)) scale = 1e-6f;
+            const float zpf = -red[kWG] / scale;
+            if (lid == 0) {
+              row_scales[r] = scale;
+              row_zps[r] = zpf;
+            }
+            const float inv = 1.0f / scale;
+            // Phase 2: strided gather + quantize.
+            for (int o = lid; o < cols; o += kWG) {
+              const int c = o / 9;
+              const int rem = o - c * 9;
+              const int ih = h + rem / 3 - 1;
+              const int iw = w + rem % 3 - 1;
+              float v = 0.0f;
+              if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
+                v = static_cast<float>(
+                    src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
+              }
+              float qf = sycl::rint(v * inv + zpf);
+              if (qf > 255.0f) qf = 255.0f;
+              if (qf < 0.0f) qf = 0.0f;
+              dst_r[o] = static_cast<uint8_t>(static_cast<int>(qf));
+            }
+          });
+    });
+    return;
+  }
+  // Static path (unchanged): q = clamp(rint(x*inv_scale)+zp).
   sycl_queue.parallel_for(
       sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> idx) {
         const int r = static_cast<int>(idx[0]);
@@ -2788,73 +2872,24 @@ void im2colNCHW3x3(uint8_t* dst_u8, float* row_scales, const SrcType* src,
         const int w = hw - h * 8;
         const SrcType* src_n = src + static_cast<size_t>(n) * C * 64;
         uint8_t* dst_r = dst_u8 + static_cast<size_t>(r) * cols;
-        // Gather 3x3 with pad=1.
-        // For dynamic, first compute absmax over gathered patch.
-        float absmax = 0.0f;
-        // Static path writes directly; dynamic needs two passes (gather to
-        // registers, then quantize). C*9 <= 384*9=3456, fits in registers
-        // per work-item? Use local array via private memory (may spill, but
-        // N*64 rows, each independent, 100% GPU).
-        // To avoid large stack, do two passes over input (re-gather).
-        if (dynamic_act) {
-          for (int c = 0; c < C; ++c) {
-            for (int kh = 0; kh < 3; ++kh) {
-              const int ih = h + kh - 1;
-              for (int kw = 0; kw < 3; ++kw) {
-                const int iw = w + kw - 1;
-                float v = 0.0f;
-                if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
-                  v = static_cast<float>(
-                      src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
-                }
-                float a = sycl::fabs(v);
-                if (a > absmax) absmax = a;
+        float fzp = static_cast<float>(zp);
+        int o = 0;
+        // Row scale for static = act_scale (1/inv_scale); store for
+        // row-scaled dequant compatibility (dequant uses row*w_scale).
+        row_scales[r] = 1.0f / inv_scale;
+        for (int c = 0; c < C; ++c) {
+          for (int kh = 0; kh < 3; ++kh) {
+            const int ih = h + kh - 1;
+            for (int kw = 0; kw < 3; ++kw, ++o) {
+              const int iw = w + kw - 1;
+              float v = 0.0f;
+              if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
+                v = static_cast<float>(
+                    src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
               }
-            }
-          }
-          float scale = absmax / 127.0f;
-          if (!(scale >= 1e-6f)) scale = 1e-6f;
-          row_scales[r] = scale;
-          float inv = 1.0f / scale;
-          int o = 0;
-          for (int c = 0; c < C; ++c) {
-            for (int kh = 0; kh < 3; ++kh) {
-              const int ih = h + kh - 1;
-              for (int kw = 0; kw < 3; ++kw, ++o) {
-                const int iw = w + kw - 1;
-                float v = 0.0f;
-                if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
-                  v = static_cast<float>(
-                      src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
-                }
-                float qf = sycl::rint(v * inv);
-                if (qf > 127.0f) qf = 127.0f;
-                if (qf < -127.0f) qf = -127.0f;
-                dst_r[o] = static_cast<uint8_t>(static_cast<int>(qf) + 128);
-              }
-            }
-          }
-        } else {
-          // Static: q = clamp(rint(x*inv_scale)+zp).
-          float fzp = static_cast<float>(zp);
-          int o = 0;
-          // Row scale for static = act_scale (1/inv_scale); store for
-          // row-scaled dequant compatibility (dequant uses row*w_scale).
-          row_scales[r] = 1.0f / inv_scale;
-          for (int c = 0; c < C; ++c) {
-            for (int kh = 0; kh < 3; ++kh) {
-              const int ih = h + kh - 1;
-              for (int kw = 0; kw < 3; ++kw, ++o) {
-                const int iw = w + kw - 1;
-                float v = 0.0f;
-                if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
-                  v = static_cast<float>(
-                      src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
-                }
-                float qf = sycl::clamp(sycl::rint(v * inv_scale + fzp), 0.0f,
-                                       255.0f);
-                dst_r[o] = static_cast<uint8_t>(qf);
-              }
+              float qf = sycl::clamp(sycl::rint(v * inv_scale + fzp), 0.0f,
+                                     255.0f);
+              dst_r[o] = static_cast<uint8_t>(qf);
             }
           }
         }
@@ -2862,12 +2897,13 @@ void im2colNCHW3x3(uint8_t* dst_u8, float* row_scales, const SrcType* src,
 }
 
 template void im2colNCHW3x3<float>(uint8_t* dst_u8, float* row_scales,
-                                   const float* src, int N, int C, int zp,
-                                   float inv_scale, bool dynamic_act,
+                                   float* row_zps, const float* src, int N,
+                                   int C, int zp, float inv_scale,
+                                   bool dynamic_act,
                                    sycl::queue& sycl_queue);
 template void im2colNCHW3x3<sycl::half>(uint8_t* dst_u8, float* row_scales,
-                                        const sycl::half* src, int N, int C,
-                                        int zp, float inv_scale,
+                                        float* row_zps, const sycl::half* src,
+                                        int N, int C, int zp, float inv_scale,
                                         bool dynamic_act,
                                         sycl::queue& sycl_queue);
 

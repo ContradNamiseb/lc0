@@ -673,6 +673,10 @@ class Int8ConvPolicy : public BaseLayer<DataType> {
   int32_t* s32_buf_ = nullptr;
   int32_t* zero_ = nullptr;
   float* row_scales_ = nullptr;
+  // Asymmetric dynamic path: per-row float zp (-min/scale, unclamped) and
+  // per-output w_scale*w_sum for the zp correction term.
+  float* row_zps_ = nullptr;
+  float* wsum_scaled_ = nullptr;
   int max_batch_ = 0;
 };
 
