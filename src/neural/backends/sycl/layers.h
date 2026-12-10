@@ -617,6 +617,46 @@ class ValueHead : public BaseLayer<DataType> {
 };
 
 #ifdef USE_SYCL_DNNL
+// T74 policy-head W8A8 INT8 3x3 conv (policy1/policy, QCALv2 kinds 12/13).
+// im2col (per-position symmetric int8 quantize) + oneMKL INT8 GEMM
+// (s8*s8->s32) + row-scaled dequant epilogue. 100% GPU, no CPU offload.
+// Consumes QCALv2-calibrated w_i8/w_scales/FBC biases directly.
+template <typename DataType>
+class Int8ConvPolicy : public BaseLayer<DataType> {
+  using BaseLayer<DataType>::C;
+  using BaseLayer<DataType>::H;
+  using BaseLayer<DataType>::W;
+  using BaseLayer<DataType>::GetC;
+  using BaseLayer<DataType>::GetH;
+  using BaseLayer<DataType>::GetW;
+  using BaseLayer<DataType>::sycl_queue_;
+
+ public:
+  Int8ConvPolicy(BaseLayer<DataType>* ip, const BaseWeights::ConvBlock& block,
+                 ActivationFunction act, int max_batch_size,
+                 sycl::queue& sycl_queue);
+  ~Int8ConvPolicy();
+
+  void Eval(int N, DataType* output, const DataType* input,
+            const DataType* input2, void* scratch, size_t scratch_size,
+            sycl::queue& sycl_queue, DataType*** = nullptr) override;
+
+ private:
+  int8_t* w_s8_ = nullptr;
+  float* w_scales_ = nullptr;
+  float* comb_scales_ = nullptr;
+  float inv_act_scale_ = 0.0f;
+  uint8_t act_zp_ = 0;
+  bool dynamic_act_ = false;
+  DataType* bias_ = nullptr;
+  ActivationFunction act_ = ACTIVATION_NONE;
+  uint8_t* col_buf_ = nullptr;
+  int32_t* s32_buf_ = nullptr;
+  int32_t* zero_ = nullptr;
+  float* row_scales_ = nullptr;
+  int max_batch_ = 0;
+};
+
 // W8A8 static INT8 residual tower backed by oneDNN SYCL direct INT8 convolutions
 // (Variant C: fused NHWC f16->blocked u8 reorder, conv1+act, conv2->NHWC f16)
 // bridged directly into FP32-accumulated NHWC SE + skip + activation.

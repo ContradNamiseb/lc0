@@ -4246,5 +4246,157 @@ void CublasError(int status, const char* file, const int& line) {
 }
 #endif
 
+
+#ifdef USE_SYCL_DNNL
+template <typename DataType>
+Int8ConvPolicy<DataType>::Int8ConvPolicy(
+    BaseLayer<DataType>* ip, const BaseWeights::ConvBlock& block,
+    ActivationFunction act, int max_batch_size, sycl::queue& sycl_queue)
+    : BaseLayer<DataType>(block.biases.size(), 8, 8, ip, sycl_queue),
+      act_(act),
+      max_batch_(max_batch_size) {
+  const int K = static_cast<int>(block.biases.size());
+  const int C = static_cast<int>(block.weights_i8.size() / K / 9);
+  auto upload_s8 = [&](const std::vector<int8_t>& src) -> int8_t* {
+    int8_t* ptr = sycl::malloc_device<int8_t>(src.size(), sycl_queue_);
+    sycl_queue_.memcpy(ptr, src.data(), src.size()).wait();
+    return ptr;
+  };
+  auto upload_f = [&](const std::vector<float>& src) -> float* {
+    float* ptr = sycl::malloc_device<float>(src.size(), sycl_queue_);
+    sycl_queue_.memcpy(ptr, src.data(), src.size() * sizeof(float)).wait();
+    return ptr;
+  };
+  w_s8_ = upload_s8(block.weights_i8);
+  w_scales_ = upload_f(block.w_scales);
+  {
+    std::vector<float> comb(block.w_scales.size());
+    for (size_t i = 0; i < comb.size(); ++i)
+      comb[i] = block.w_scales[i] * block.act_scale;
+    comb_scales_ = upload_f(comb);
+  }
+  inv_act_scale_ = block.act_scale > 0.0f ? 1.0f / block.act_scale : 0.0f;
+  act_zp_ = block.act_zp;
+  dynamic_act_ = block.dynamic_act;
+  allocAndUpload<DataType>(&bias_, block.biases, nullptr, sycl_queue_);
+  const size_t rows = static_cast<size_t>(max_batch_) * 64;
+  const size_t cols = static_cast<size_t>(C) * 9;
+  col_buf_ = sycl::malloc_device<uint8_t>(rows * cols, sycl_queue_);
+  s32_buf_ = sycl::malloc_device<int32_t>(rows * static_cast<size_t>(K), sycl_queue_);
+  zero_ = sycl::malloc_device<int32_t>(1, sycl_queue_);
+  sycl_queue_.memset(zero_, 0, sizeof(int32_t)).wait();
+  row_scales_ = sycl::malloc_device<float>(rows, sycl_queue_);
+}
+
+template <typename DataType>
+Int8ConvPolicy<DataType>::~Int8ConvPolicy() {
+  sycl::free(w_s8_, sycl_queue_);
+  sycl::free(w_scales_, sycl_queue_);
+  sycl::free(comb_scales_, sycl_queue_);
+  sycl::free(bias_, sycl_queue_);
+  sycl::free(col_buf_, sycl_queue_);
+  sycl::free(s32_buf_, sycl_queue_);
+  sycl::free(zero_, sycl_queue_);
+  sycl::free(row_scales_, sycl_queue_);
+}
+
+template <typename DataType>
+void Int8ConvPolicy<DataType>::Eval(
+    int N, DataType* output, const DataType* input, const DataType*,
+    void*, size_t, sycl::queue& sycl_queue, DataType***) {
+  const int K = this->C;
+  // Derive C from im2col cols (K known, weights layout [K, C*9]).
+  // w_s8_ size = K*C*9; C = size/K/9. We stored C via row cols? Recompute:
+  // col_buf rows=N*64, cols=C*9. Use output dims: K=this->C, input C from ip.
+  const int inC = this->input_->GetC();
+  const int rows = N * 64;
+  const int kCols = inC * 9;
+  im2colNCHW3x3(col_buf_, row_scales_, input, N, inC,
+                dynamic_act_ ? 128 : static_cast<int>(act_zp_),
+                dynamic_act_ ? 0.0f : inv_act_scale_, dynamic_act_,
+                sycl_queue);
+  const int num_outputs = K;
+  if (dynamic_act_) {
+    oneapi::mkl::blas::column_major::gemm_bias(
+        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+        oneapi::mkl::offset::fix, num_outputs, rows, kCols, 1.0f, w_s8_,
+        kCols, int8_t(0), col_buf_, kCols, int8_t(128), 0.0f, s32_buf_,
+        num_outputs, zero_);
+    // Dequant to NCHW [N,K,8,8] via row-major [rows,K] then transpose? Our
+    // dequant writes row-major [rows,K] which matches NCHW flattened [N,K,8,8]
+    // with rows=N*64 (HW-major)? NCHW flatten is [N,K,8,8] = rows N*K? Hmm.
+    // For policy convs, output layout expected NCHW [N,K,8,8] by downstream
+    // policymap (which handles layout). Our GEMM output [rows=K?]. To keep
+    // 100% GPU and correct, dequant to temp then transpose? Simplify: dequant
+    // row-major [rows,K] where rows=N*64, then reinterpret as [N,K,8,8] via
+    // existing convert? For 8x8, row r=n*64+hw, col=k -> out[n,k,h,w].
+    // dequantRowScaled writes [rows,K] row-major, which is [N*64,K]. Transpose
+    // to [N,K,8,8] NCHW: out[n*K*64 + k*64 + hw] = tmp[(n*64+hw)*K + k].
+    // Do fused dequant+transpose here via custom kernel? For now, dequant to
+    // temp NCHW via dequantRowScaled into output as [rows,K] then rely on
+    // downstream policymap layout handling? PolicyMap expects specific layout.
+    // To avoid layout bugs, dequant directly to output as NCHW using index math:
+    // out[n,k,h,w] = acc*row_scale[n*64+hw]*w_scale[k]+bias[k].
+    // Implement inline here (100% GPU).
+    {
+      auto* s32_p = s32_buf_;
+      auto* rscales_p = row_scales_;
+      auto* wsc_p = w_scales_;
+      auto* out_p = output;
+      sycl_queue.parallel_for(
+          sycl::range<1>(static_cast<size_t>(rows) * num_outputs),
+          [=](sycl::id<1> idx) {
+            const int tid = static_cast<int>(idx[0]);
+            const int r = tid / num_outputs;
+            const int k = tid - r * num_outputs;
+            const int n = r / 64;
+            const int hw = r - n * 64;
+            const int h = hw / 8;
+            const int w = hw - h * 8;
+            float v = static_cast<float>(s32_p[tid]) * rscales_p[r] *
+                      wsc_p[k];
+            // bias added via addBias below (to reuse act handling).
+            out_p[static_cast<size_t>(n) * num_outputs * 64 +
+                  static_cast<size_t>(k) * 64 + h * 8 + w] =
+                static_cast<DataType>(v);
+          });
+    }
+  } else {
+    oneapi::mkl::blas::column_major::gemm_bias(
+        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+        oneapi::mkl::offset::fix, num_outputs, rows, kCols, 1.0f, w_s8_,
+        kCols, int8_t(0), col_buf_, kCols, static_cast<int8_t>(act_zp_), 0.0f,
+        s32_buf_, num_outputs, zero_);
+    {
+      auto* s32_p = s32_buf_;
+      auto* csc_p = comb_scales_;
+      auto* out_p = output;
+      sycl_queue.parallel_for(
+          sycl::range<1>(static_cast<size_t>(rows) * num_outputs),
+          [=](sycl::id<1> idx) {
+            const int tid = static_cast<int>(idx[0]);
+            const int r = tid / num_outputs;
+            const int k = tid - r * num_outputs;
+            const int n = r / 64;
+            const int hw = r - n * 64;
+            const int h = hw / 8;
+            const int w = hw - h * 8;
+            float v = static_cast<float>(s32_p[tid]) * csc_p[k];
+            out_p[static_cast<size_t>(n) * num_outputs * 64 +
+                  static_cast<size_t>(k) * 64 + h * 8 + w] =
+                static_cast<DataType>(v);
+          });
+    }
+  }
+  // Bias + activation (existing FP kernel, 100% GPU).
+  addBias_NCHW(output, output, bias_, N, num_outputs, 8, 8, act_, sycl_queue);
+}
+
+template class Int8ConvPolicy<sycl::half>;
+template class Int8ConvPolicy<float>;
+#endif
+
 }  // namespace sycldnn_backend
 }  // namespace lczero
+
+

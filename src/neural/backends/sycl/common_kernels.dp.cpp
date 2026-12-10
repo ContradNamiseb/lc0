@@ -2673,6 +2673,107 @@ template void dequantRowScaled<sycl::half>(sycl::half* dst,
                                           const sycl::half* bias, int rows,
                                           int cols, sycl::queue& sycl_queue);
 
+template <typename SrcType>
+void im2colNCHW3x3(uint8_t* dst_u8, float* row_scales, const SrcType* src,
+                   int N, int C, int zp, float inv_scale, bool dynamic_act,
+                   sycl::queue& sycl_queue) {
+  // Input [N,C,8,8] NCHW, output col [N*64, C*9] + per-position scales.
+  // Per-position symmetric quantize when dynamic_act, else static u8.
+  // 100% GPU, no CPU offload.
+  const int rows = N * 64;
+  const int cols = C * 9;
+  sycl_queue.parallel_for(
+      sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> idx) {
+        const int r = static_cast<int>(idx[0]);
+        const int n = r / 64;
+        const int hw = r - n * 64;
+        const int h = hw / 8;
+        const int w = hw - h * 8;
+        const SrcType* src_n = src + static_cast<size_t>(n) * C * 64;
+        uint8_t* dst_r = dst_u8 + static_cast<size_t>(r) * cols;
+        // Gather 3x3 with pad=1.
+        // For dynamic, first compute absmax over gathered patch.
+        float absmax = 0.0f;
+        // Static path writes directly; dynamic needs two passes (gather to
+        // registers, then quantize). C*9 <= 384*9=3456, fits in registers
+        // per work-item? Use local array via private memory (may spill, but
+        // N*64 rows, each independent, 100% GPU).
+        // To avoid large stack, do two passes over input (re-gather).
+        if (dynamic_act) {
+          for (int c = 0; c < C; ++c) {
+            for (int kh = 0; kh < 3; ++kh) {
+              const int ih = h + kh - 1;
+              for (int kw = 0; kw < 3; ++kw) {
+                const int iw = w + kw - 1;
+                float v = 0.0f;
+                if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
+                  v = static_cast<float>(
+                      src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
+                }
+                float a = sycl::fabs(v);
+                if (a > absmax) absmax = a;
+              }
+            }
+          }
+          float scale = absmax / 127.0f;
+          if (!(scale >= 1e-6f)) scale = 1e-6f;
+          row_scales[r] = scale;
+          float inv = 1.0f / scale;
+          int o = 0;
+          for (int c = 0; c < C; ++c) {
+            for (int kh = 0; kh < 3; ++kh) {
+              const int ih = h + kh - 1;
+              for (int kw = 0; kw < 3; ++kw, ++o) {
+                const int iw = w + kw - 1;
+                float v = 0.0f;
+                if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
+                  v = static_cast<float>(
+                      src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
+                }
+                float qf = sycl::rint(v * inv);
+                if (qf > 127.0f) qf = 127.0f;
+                if (qf < -127.0f) qf = -127.0f;
+                dst_r[o] = static_cast<uint8_t>(static_cast<int>(qf) + 128);
+              }
+            }
+          }
+        } else {
+          // Static: q = clamp(rint(x*inv_scale)+zp).
+          float fzp = static_cast<float>(zp);
+          int o = 0;
+          // Row scale for static = act_scale (1/inv_scale); store for
+          // row-scaled dequant compatibility (dequant uses row*w_scale).
+          row_scales[r] = 1.0f / inv_scale;
+          for (int c = 0; c < C; ++c) {
+            for (int kh = 0; kh < 3; ++kh) {
+              const int ih = h + kh - 1;
+              for (int kw = 0; kw < 3; ++kw, ++o) {
+                const int iw = w + kw - 1;
+                float v = 0.0f;
+                if (ih >= 0 && ih < 8 && iw >= 0 && iw < 8) {
+                  v = static_cast<float>(
+                      src_n[static_cast<size_t>(c) * 64 + ih * 8 + iw]);
+                }
+                float qf = sycl::clamp(sycl::rint(v * inv_scale + fzp), 0.0f,
+                                       255.0f);
+                dst_r[o] = static_cast<uint8_t>(qf);
+              }
+            }
+          }
+        }
+      });
+}
+
+template void im2colNCHW3x3<float>(uint8_t* dst_u8, float* row_scales,
+                                   const float* src, int N, int C, int zp,
+                                   float inv_scale, bool dynamic_act,
+                                   sycl::queue& sycl_queue);
+template void im2colNCHW3x3<sycl::half>(uint8_t* dst_u8, float* row_scales,
+                                        const sycl::half* src, int N, int C,
+                                        int zp, float inv_scale,
+                                        bool dynamic_act,
+                                        sycl::queue& sycl_queue);
+
 template void transposeNCHWtoNHWC_Int8Tower<float>(
     float* dst_nhwc, const float* src_nchw, int N_real, int N_pad, int C,
     sycl::queue& sycl_queue);

@@ -566,6 +566,22 @@ class SyclNetwork : public Network {
       } else {
         if (conv_policy_) {
           assert(!attn_body_);  // not supported with attention body
+          // T74 Conv Policy INT8: policy1 (kind 12) + policy (kind 13) via
+          // im2col + oneMKL INT8 GEMM, per-position symmetric quantize.
+          // Trigger on QCALv2-calibrated has_int8; else FP32 Winograd.
+          if (head.policy1.has_int8 && head.policy.has_int8) {
+            CERR << "Using SYCL W8A8 INT8 policy convs (policy1+policy).";
+            auto conv1 = std::make_unique<Int8ConvPolicy<BufferType>>(
+                resi_last_, head.policy1, act, max_batch_size_,
+                *sycl_queue_);
+            network_.emplace_back(std::move(conv1));
+            auto pol_channels = head.policy.biases.size();
+            (void)pol_channels;
+            auto conv2 = std::make_unique<Int8ConvPolicy<BufferType>>(
+                getLastLayer(), head.policy, ACTIVATION_NONE,
+                max_batch_size_, *sycl_queue_);
+            network_.emplace_back(std::move(conv2));
+          } else {
           auto conv1 = std::make_unique<FusedWinogradConvSELayer<BufferType>>(
               resi_last_, kNumFilters, 8, 8, kNumFilters, act, true, false,
               false, 0, *sycl_queue_);
@@ -582,6 +598,7 @@ class SyclNetwork : public Network {
           conv2->LoadWeights(&head.policy.weights[0], &head.policy.biases[0],
                              scratch_mem_);
           network_.emplace_back(std::move(conv2));
+          }
 
           auto policymap = std::make_unique<PolicyMapLayer<BufferType>>(
               getLastLayer(), kNumOutputPolicy, 1, 1, 73 * 8 * 8, false, *sycl_queue_);

@@ -191,6 +191,13 @@ void dequantRowScaled(DstType* dst, const int32_t* s32_in,
                       const DstType* bias, int rows, int cols,
                       sycl::queue& sycl_queue);
 
+// im2col for 3x3 stride-1 pad-1 policy convs (NCHW 8x8, 100% GPU).
+// Input [N,C,8,8] -> col [N*64, C*9] row-major.
+template <typename SrcType>
+void im2colNCHW3x3(uint8_t* dst_u8, float* row_scales, const SrcType* src,
+                   int N, int C, int zp, float inv_scale, bool dynamic_act,
+                   sycl::queue& sycl_queue);
+
 // NCHW <-> NHWC helpers and fused FP32-accumulated NHWC SE + Skip + Act
 // for Int8ResidualTower (oneDNN SYCL DP4A conv1+conv2 bridge).
 template <typename DataType>
