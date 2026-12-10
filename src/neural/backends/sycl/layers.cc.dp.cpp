@@ -2331,7 +2331,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
               num_inputs, int8_t(0), int8_act_buf, num_inputs, int8_t(128),
               0.0f, int32_gemm_buf, num_outputs, int32_zero_co);
           dequantRowScaled(buffer1, int32_gemm_buf, smol_row_scales_,
-                           smol_dense1_w_scales_, smol_dense1_b, batch,
+                           smol_dense1_w_scales_, (DataType*)nullptr, batch,
                            num_outputs, sycl_queue);
         } else {
           quantizeToU8<DataType>(int8_act_buf, scratch, batch * num_inputs,
@@ -2347,8 +2347,6 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
           dequantS32ToDataType<DataType>(buffer1, int32_gemm_buf,
                                          smol_dense1_comb_scales_, batch,
                                          num_outputs, sycl_queue);
-          addBiasBatched<DataType>(buffer1, buffer1, smol_dense1_b, 1, batch,
-                                   num_outputs, ACTIVATION_NONE, sycl_queue);
         }
       } else
 #endif
@@ -2365,9 +2363,9 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       }
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       if (run_smol_int8) {
-        // Bias already added in INT8 path; still need LN with smoothed gammas.
+        // Dequant is bias-free; LayerNorm applies FBC bias + LN smoothing.
         LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
-                            (DataType*)nullptr, (DataType*)nullptr,
+                            smol_dense1_b, (DataType*)nullptr,
                             smol_ln1_gammas, smol_ln1_betas, 1e-3, 1.0,
                             smolgen_activation_, sycl_queue);
       }
@@ -2393,7 +2391,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
               num_inputs, int8_t(0), int8_act_buf, num_inputs, int8_t(128),
               0.0f, int32_gemm_buf, num_outputs, int32_zero_co);
           dequantRowScaled(buffer1, int32_gemm_buf, smol_row_scales_,
-                           smol_dense2_w_scales_, smol_dense2_b, batch,
+                           smol_dense2_w_scales_, (DataType*)nullptr, batch,
                            num_outputs, sycl_queue);
         } else {
           quantizeToU8<DataType>(int8_act_buf, scratch, batch * num_inputs,
@@ -2409,8 +2407,6 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
           dequantS32ToDataType<DataType>(buffer1, int32_gemm_buf,
                                          smol_dense2_comb_scales_, batch,
                                          num_outputs, sycl_queue);
-          addBiasBatched<DataType>(buffer1, buffer1, smol_dense2_b, 1, batch,
-                                   num_outputs, ACTIVATION_NONE, sycl_queue);
         }
       } else
 #endif
@@ -2427,8 +2423,9 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       }
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       if (run_smol_int8) {
+        // Dequant is bias-free; LayerNorm applies FBC bias + LN smoothing.
         LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
-                            (DataType*)nullptr, (DataType*)nullptr,
+                            smol_dense2_b, (DataType*)nullptr,
                             smol_ln2_gammas, smol_ln2_betas, 1e-3, 1.0,
                             smolgen_activation_, sycl_queue);
       }
