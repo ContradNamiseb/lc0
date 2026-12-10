@@ -2294,6 +2294,10 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     const bool run_smol_int8 =
         use_smolgen_int8_ && int8_act_buf != nullptr &&
         int32_gemm_buf != nullptr && int32_zero_co != nullptr;
+    // Debug bisect (LC0_SYCL_SMOL_MASK bits 1/2/4/8 = compress/dense1/dense2/
+    // global; default 15 = all INT8; 0 = all FP).
+    int smol_mask = 15;
+    if (const char* e = std::getenv("LC0_SYCL_SMOL_MASK")) smol_mask = atoi(e);
 #else
     constexpr bool run_smol_int8 = false;
 #endif
@@ -2305,7 +2309,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_outputs = smol_compress_size_;
       const int batch = N * 64;
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
-      if (run_smol_int8) {
+      if (run_smol_int8 && (smol_mask & 1)) {
         if (smol_compress_dynamic_) {
           quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_,
                                     in_out_tensor, batch, num_inputs,
@@ -2353,7 +2357,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_outputs = smol_dense_1_size_;
       const int batch = N;
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
-      if (run_smol_int8) {
+      if (run_smol_int8 && (smol_mask & 2)) {
         if (smol_dense1_dynamic_) {
           quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
                                     batch, num_inputs, sycl_queue);
@@ -2395,7 +2399,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
                           1e-3, 1.0, smolgen_activation_, sycl_queue);
       }
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
-      if (run_smol_int8) {
+      if (run_smol_int8 && (smol_mask & 2)) {
         // Dequant is bias-free; LayerNorm applies FBC bias + LN smoothing.
         LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
                             smol_dense1_b, (DataType*)nullptr,
@@ -2413,7 +2417,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_outputs = smol_dense_2_size_;
       const int batch = N;
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
-      if (run_smol_int8) {
+      if (run_smol_int8 && (smol_mask & 4)) {
         if (smol_dense2_dynamic_) {
           quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
                                     batch, num_inputs, sycl_queue);
@@ -2455,7 +2459,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
                           1e-3, 1.0, smolgen_activation_, sycl_queue);
       }
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
-      if (run_smol_int8) {
+      if (run_smol_int8 && (smol_mask & 4)) {
         // Dequant is bias-free; LayerNorm applies FBC bias + LN smoothing.
         LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
                             smol_dense2_b, (DataType*)nullptr,
@@ -2477,7 +2481,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int batch = N * encoder_heads_;
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
-      if (run_smol_int8 && use_smol_global_int8_) {
+      if (run_smol_int8 && use_smol_global_int8_ && (smol_mask & 8)) {
         if (smol_global_dynamic_) {
           quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
                                     batch, num_inputs, sycl_queue);
