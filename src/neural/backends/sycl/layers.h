@@ -649,7 +649,7 @@ class Int8ConvPolicy : public BaseLayer<DataType> {
  public:
   Int8ConvPolicy(BaseLayer<DataType>* ip, const BaseWeights::ConvBlock& block,
                  ActivationFunction act, int max_batch_size,
-                 sycl::queue& sycl_queue);
+                 sycl::queue& sycl_queue, void* scratch);
   ~Int8ConvPolicy();
 
   void Eval(int N, DataType* output, const DataType* input,

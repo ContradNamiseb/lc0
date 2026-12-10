@@ -573,13 +573,13 @@ class SyclNetwork : public Network {
             CERR << "Using SYCL W8A8 INT8 policy convs (policy1+policy).";
             auto conv1 = std::make_unique<Int8ConvPolicy<BufferType>>(
                 resi_last_, head.policy1, act, max_batch_size_,
-                *sycl_queue_);
+                *sycl_queue_, scratch_mem_);
             network_.emplace_back(std::move(conv1));
             auto pol_channels = head.policy.biases.size();
             (void)pol_channels;
             auto conv2 = std::make_unique<Int8ConvPolicy<BufferType>>(
                 getLastLayer(), head.policy, ACTIVATION_NONE,
-                max_batch_size_, *sycl_queue_);
+                max_batch_size_, *sycl_queue_, scratch_mem_);
             network_.emplace_back(std::move(conv2));
           } else {
           auto conv1 = std::make_unique<FusedWinogradConvSELayer<BufferType>>(

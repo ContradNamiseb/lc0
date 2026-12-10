@@ -4383,7 +4383,8 @@ void CublasError(int status, const char* file, const int& line) {
 template <typename DataType>
 Int8ConvPolicy<DataType>::Int8ConvPolicy(
     BaseLayer<DataType>* ip, const BaseWeights::ConvBlock& block,
-    ActivationFunction act, int max_batch_size, sycl::queue& sycl_queue)
+    ActivationFunction act, int max_batch_size, sycl::queue& sycl_queue,
+    void* scratch)
     : BaseLayer<DataType>(static_cast<int>(block.w_scales.size()), 8, 8,
                          ip, sycl_queue),
       act_(act),
@@ -4414,9 +4415,9 @@ Int8ConvPolicy<DataType>::Int8ConvPolicy(
   dynamic_act_ = block.dynamic_act;
   if (block.biases.empty()) {
     std::vector<float> zero_b(static_cast<size_t>(K), 0.0f);
-    allocAndUpload<DataType>(&bias_, zero_b, nullptr, sycl_queue_);
+    allocAndUpload<DataType>(&bias_, zero_b, scratch, sycl_queue_);
   } else {
-    allocAndUpload<DataType>(&bias_, block.biases, nullptr, sycl_queue_);
+    allocAndUpload<DataType>(&bias_, block.biases, scratch, sycl_queue_);
   }
   const size_t rows = static_cast<size_t>(max_batch_) * 64;
   const size_t cols = static_cast<size_t>(C) * 9;
