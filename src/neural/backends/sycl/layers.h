@@ -340,21 +340,36 @@ class EncoderBlock {
   float* mha_qkv_comb_scales_ = nullptr;
   float qkv_inv_act_scale_ = 0.0f;
   uint8_t qkv_act_zp_ = 0;
+  // QCALv2 dynamic_act trunk support: per-output w scales + dynamic flag.
+  // Row scales reuse smol_row_scales_ (per-block scratch, sequential use).
+  float* mha_qkv_w_scales_ = nullptr;
+  bool qkv_dynamic_ = false;
 
   int8_t* mha_dense_w_s8_ = nullptr;
   float* mha_dense_comb_scales_ = nullptr;
   float dense_inv_act_scale_ = 0.0f;
   uint8_t dense_act_zp_ = 0;
+  float* mha_dense_w_scales_ = nullptr;
+  bool dense_dynamic_ = false;
 
   int8_t* ffn_dense1_w_s8_ = nullptr;
   float* ffn_dense1_comb_scales_ = nullptr;
   float ffn_dense1_inv_act_scale_ = 0.0f;
   uint8_t ffn_dense1_act_zp_ = 0;
+  float* ffn_dense1_w_scales_ = nullptr;
+  bool ffn_dense1_dynamic_ = false;
 
   int8_t* ffn_dense2_w_s8_ = nullptr;
   float* ffn_dense2_comb_scales_ = nullptr;
   float ffn_dense2_inv_act_scale_ = 0.0f;
   uint8_t ffn_dense2_act_zp_ = 0;
+  float* ffn_dense2_w_scales_ = nullptr;
+  bool ffn_dense2_dynamic_ = false;
+
+  bool use_int8_dynamic() const {
+    return qkv_dynamic_ || dense_dynamic_ || ffn_dense1_dynamic_ ||
+           ffn_dense2_dynamic_;
+  }
 
   // Smolgen W8A8 INT8 (QCALv2 kinds 8/9/10, static or dynamic_act).
   // Consume QCALv2 FP32-calibrated w_i8/w_scales/LN gammas/betas/FBC biases

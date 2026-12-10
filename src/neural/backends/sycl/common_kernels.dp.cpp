@@ -2578,6 +2578,82 @@ template void dequantBiasUnpackQKV<sycl::half>(
     const sycl::half* biases_3d, int batch_tokens, int d_model,
     sycl::queue& sycl_queue);
 
+template <typename DstType>
+void dequantRowScaledUnpackQKV(DstType* q_out, DstType* k_out, DstType* v_out,
+                              const int32_t* s32_in, const float* row_scales,
+                              const float* w_scales_3d,
+                              const DstType* biases_3d, int batch_tokens,
+                              int d_model, sycl::queue& sycl_queue) {
+  // Same split layout as dequantBiasUnpackQKV, row-scaled (100% GPU).
+  if ((d_model & 3) == 0) {
+    const int vec_d = d_model >> 2;
+    const int vec_3d = 3 * vec_d;
+    const int kBlockSize = 256;
+    const auto* in4 = reinterpret_cast<const sycl::int4*>(s32_in);
+    const auto* sc4 =
+        reinterpret_cast<const sycl::float4*>(w_scales_3d);
+    const auto* b4 =
+        reinterpret_cast<const sycl::vec<DstType, 4>*>(biases_3d);
+    auto* q4 = reinterpret_cast<sycl::vec<DstType, 4>*>(q_out);
+    auto* k4 = reinterpret_cast<sycl::vec<DstType, 4>*>(k_out);
+    auto* v4 = reinterpret_cast<sycl::vec<DstType, 4>*>(v_out);
+    sycl_queue.parallel_for(
+        sycl::nd_range<2>(
+            sycl::range<2>(batch_tokens,
+                           DivUp(vec_3d, kBlockSize) * kBlockSize),
+            sycl::range<2>(1, kBlockSize)),
+        [=](sycl::nd_item<2> item) {
+          const int tok = static_cast<int>(item.get_global_id(0));
+          const int vc = static_cast<int>(item.get_global_id(1));
+          if (vc >= vec_3d) return;
+          const int idx = tok * vec_3d + vc;
+          const sycl::float4 out_f =
+              in4[idx].convert<float>() * row_scales[tok] * sc4[vc] +
+              b4[vc].template convert<float>();
+          const auto out = out_f.convert<DstType>();
+          if (vc < vec_d) {
+            q4[tok * vec_d + vc] = out;
+          } else if (vc < 2 * vec_d) {
+            k4[tok * vec_d + (vc - vec_d)] = out;
+          } else {
+            v4[tok * vec_d + (vc - 2 * vec_d)] = out;
+          }
+        });
+    return;
+  }
+  const int stride3 = 3 * d_model;
+  const int total_elems = batch_tokens * stride3;
+  const int kBlockSize = 256;
+  const int blocks = DivUp(total_elems, kBlockSize);
+  sycl_queue.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(blocks * kBlockSize),
+                        sycl::range<1>(kBlockSize)),
+      [=](sycl::nd_item<1> item) {
+        const int tid = static_cast<int>(item.get_global_linear_id());
+        if (tid >= total_elems) return;
+        const int tok = tid / stride3;
+        const int rem = tid - tok * stride3;
+        const int which = rem / d_model;
+        const int ch = rem - which * d_model;
+        float val = static_cast<float>(s32_in[tid]) * row_scales[tok] *
+                        w_scales_3d[rem] +
+                    static_cast<float>(biases_3d[rem]);
+        DstType* dst =
+            (which == 0) ? q_out : ((which == 1) ? k_out : v_out);
+        dst[tok * d_model + ch] = static_cast<DstType>(val);
+      });
+}
+
+template void dequantRowScaledUnpackQKV<float>(
+    float* q_out, float* k_out, float* v_out, const int32_t* s32_in,
+    const float* row_scales, const float* w_scales_3d, const float* biases_3d,
+    int batch_tokens, int d_model, sycl::queue& sycl_queue);
+template void dequantRowScaledUnpackQKV<sycl::half>(
+    sycl::half* q_out, sycl::half* k_out, sycl::half* v_out,
+    const int32_t* s32_in, const float* row_scales, const float* w_scales_3d,
+    const sycl::half* biases_3d, int batch_tokens, int d_model,
+    sycl::queue& sycl_queue);
+
 template void dequantS32ToDataType<float>(float* dst, const int32_t* s32_in,
                                           const float* comb_scales,
                                           int batch_tokens, int num_outputs,

@@ -1835,6 +1835,11 @@ EncoderBlock<DataType>::EncoderBlock(
       sycl_queue_.memcpy(ptr, comb.data(), comb.size() * sizeof(float)).wait();
       return ptr;
     };
+    auto upload_f = [&](const std::vector<float>& src) -> float* {
+      float* ptr = sycl::malloc_device<float>(src.size(), sycl_queue_);
+      sycl_queue_.memcpy(ptr, src.data(), src.size() * sizeof(float)).wait();
+      return ptr;
+    };
 
     // Fused QKV INT8 weights [3 * d_model, embedding_op_size]
     const size_t q_elems = cpu_weights.mha.q_w_i8.size();
@@ -1854,26 +1859,42 @@ EncoderBlock<DataType>::EncoderBlock(
                   cpu_weights.mha.v_w_scales.end());
     mha_qkv_comb_scales_ =
         upload_comb_scales(qkv_sc, cpu_weights.mha.qkv_act_scale);
-    qkv_inv_act_scale_ = 1.0f / cpu_weights.mha.qkv_act_scale;
+    qkv_inv_act_scale_ = cpu_weights.mha.qkv_act_scale > 0.0f
+                             ? 1.0f / cpu_weights.mha.qkv_act_scale
+                             : 0.0f;
     qkv_act_zp_ = cpu_weights.mha.qkv_act_zp;
+    qkv_dynamic_ = cpu_weights.mha.qkv_dynamic_act;
+    mha_qkv_w_scales_ = upload_f(qkv_sc);
 
     mha_dense_w_s8_ = upload_s8(cpu_weights.mha.dense_w_i8);
     mha_dense_comb_scales_ = upload_comb_scales(cpu_weights.mha.dense_w_scales,
                                                 cpu_weights.mha.dense_act_scale);
-    dense_inv_act_scale_ = 1.0f / cpu_weights.mha.dense_act_scale;
+    dense_inv_act_scale_ = cpu_weights.mha.dense_act_scale > 0.0f
+                               ? 1.0f / cpu_weights.mha.dense_act_scale
+                               : 0.0f;
     dense_act_zp_ = cpu_weights.mha.dense_act_zp;
+    dense_dynamic_ = cpu_weights.mha.dense_dynamic_act;
+    mha_dense_w_scales_ = upload_f(cpu_weights.mha.dense_w_scales);
 
     ffn_dense1_w_s8_ = upload_s8(cpu_weights.ffn.dense1_w_i8);
     ffn_dense1_comb_scales_ = upload_comb_scales(
         cpu_weights.ffn.dense1_w_scales, cpu_weights.ffn.dense1_act_scale);
-    ffn_dense1_inv_act_scale_ = 1.0f / cpu_weights.ffn.dense1_act_scale;
+    ffn_dense1_inv_act_scale_ = cpu_weights.ffn.dense1_act_scale > 0.0f
+                                    ? 1.0f / cpu_weights.ffn.dense1_act_scale
+                                    : 0.0f;
     ffn_dense1_act_zp_ = cpu_weights.ffn.dense1_act_zp;
+    ffn_dense1_dynamic_ = cpu_weights.ffn.dense1_dynamic_act;
+    ffn_dense1_w_scales_ = upload_f(cpu_weights.ffn.dense1_w_scales);
 
     ffn_dense2_w_s8_ = upload_s8(cpu_weights.ffn.dense2_w_i8);
     ffn_dense2_comb_scales_ = upload_comb_scales(
         cpu_weights.ffn.dense2_w_scales, cpu_weights.ffn.dense2_act_scale);
-    ffn_dense2_inv_act_scale_ = 1.0f / cpu_weights.ffn.dense2_act_scale;
+    ffn_dense2_inv_act_scale_ = cpu_weights.ffn.dense2_act_scale > 0.0f
+                                    ? 1.0f / cpu_weights.ffn.dense2_act_scale
+                                    : 0.0f;
     ffn_dense2_act_zp_ = cpu_weights.ffn.dense2_act_zp;
+    ffn_dense2_dynamic_ = cpu_weights.ffn.dense2_dynamic_act;
+    ffn_dense2_w_scales_ = upload_f(cpu_weights.ffn.dense2_w_scales);
   }
   // Smolgen W8A8 INT8 (QCALv2 kinds 8/9/10). Trigger on per-layer has_*_int8.
   // Consume QCALv2-calibrated w_i8/w_scales/LN gammas/betas/FBC biases directly.
@@ -1963,6 +1984,13 @@ EncoderBlock<DataType>::EncoderBlock(
     smol_global_dynamic_ = base_weights->smolgen_w_dynamic_act;
     CERR << "Using SYCL W8A8 INT8 smolgen global ("
          << (smol_global_dynamic_ ? "dynamic_act" : "static") << ").";
+  }
+  // Per-row scales scratch shared by all dynamic INT8 GEMMs in this block
+  // (Smolgen + trunk QKV/Dense/FFN reuse it sequentially, 100% GPU).
+  if (use_int8_ && (use_smolgen_int8_ || use_int8_dynamic()) &&
+      smol_row_scales_ == nullptr) {
+    smol_row_scales_ = sycl::malloc_device<float>(
+        static_cast<size_t>(max_batch_size_) * 64, sycl_queue_);
   }
 #endif
 }
@@ -2250,6 +2278,11 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
   const bool run_int8 = use_int8_ && int8_act_buf != nullptr &&
                         int32_gemm_buf != nullptr && int32_zero_co != nullptr;
+  // Static-only LN fusion: dynamic per-row scales cannot ride the fused path.
+  const bool use_fusion =
+      use_int8_ln_fusion && !qkv_dynamic_ && !dense_dynamic_ &&
+      !ffn_dense1_dynamic_ && !ffn_dense2_dynamic_ &&
+      next_qkv_inv_scale != 0.0f;
 #else
   constexpr bool run_int8 = false;
 #endif
@@ -2500,19 +2533,36 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
     if (run_int8) {
-      if (!qkv_already_quantized) {
-        quantizeToU8<DataType>(int8_act_buf, in_out_tensor, batch * num_inputs,
-                               qkv_inv_act_scale_, qkv_act_zp_, sycl_queue);
+      if (qkv_dynamic_) {
+        // QCALv2 dynamic_act: per-row symmetric quantize, row-scaled unpack.
+        quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_,
+                                  in_out_tensor, batch, num_inputs,
+                                  sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, 3 * num_outputs, batch, num_inputs, 1.0f,
+            mha_qkv_w_s8_, num_inputs, int8_t(0),
+            int8_act_buf, num_inputs, int8_t(128),
+            0.0f, int32_gemm_buf, 3 * num_outputs, int32_zero_co);
+        dequantRowScaledUnpackQKV<DataType>(
+            mha_q, mha_k, mha_v, int32_gemm_buf, smol_row_scales_,
+            mha_qkv_w_scales_, mha_qkv_b, batch, num_outputs, sycl_queue);
+      } else {
+        if (!qkv_already_quantized) {
+          quantizeToU8<DataType>(int8_act_buf, in_out_tensor,
+                                 batch * num_inputs, qkv_inv_act_scale_,
+                                 qkv_act_zp_, sycl_queue);
+        }
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, 3 * num_outputs, batch, num_inputs, 1.0f,
+            mha_qkv_w_s8_, num_inputs, int8_t(0),
+            int8_act_buf, num_inputs, qkv_act_zp_,
+            0.0f, int32_gemm_buf, 3 * num_outputs, int32_zero_co);
+        dequantBiasUnpackQKV<DataType>(mha_q, mha_k, mha_v, int32_gemm_buf,
+                                       mha_qkv_comb_scales_, mha_qkv_b,
+                                       batch, num_outputs, sycl_queue);
       }
-      oneapi::mkl::blas::column_major::gemm_bias(
-          sycl_queue, transpose_type_transpose, transpose_type_notranspose,
-          oneapi::mkl::offset::fix, 3 * num_outputs, batch, num_inputs, 1.0f,
-          mha_qkv_w_s8_, num_inputs, int8_t(0),
-          int8_act_buf, num_inputs, qkv_act_zp_,
-          0.0f, int32_gemm_buf, 3 * num_outputs, int32_zero_co);
-      dequantBiasUnpackQKV<DataType>(mha_q, mha_k, mha_v, int32_gemm_buf,
-                                     mha_qkv_comb_scales_, mha_qkv_b,
-                                     batch, num_outputs, sycl_queue);
     } else
 #endif
     {
@@ -2637,7 +2687,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
   // buffer1/in_out_tensor -> scratch
-  if (run_int8 && use_int8_ln_fusion) {
+  if (run_int8 && use_fusion) {
     // Fuse LN1 with the quantization of the FFN dense1 input.
     LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1,
                         mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
@@ -2652,33 +2702,62 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
   if (run_int8) {
-    // Super-fused W8A8 FFN: LN1 already wrote u8 -> FFN1 (s32) -> [dequant+bias1+act+quant u8] -> FFN2 (s32) -> buffer1
-    const int batch = N * 64;
-    if (!use_int8_ln_fusion) {
-      quantizeToU8<DataType>(int8_act_buf, scratch,
-                             batch * embedding_op_size_,
-                             ffn_dense1_inv_act_scale_, ffn_dense1_act_zp_,
-                             sycl_queue);
+    if (ffn_dense1_dynamic_ || ffn_dense2_dynamic_) {
+      // QCALv2 dynamic_act FFN (no LN fusion): quantize each GEMM per-row.
+      const int batch = N * 64;
+      quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, scratch,
+                                batch, embedding_op_size_, sycl_queue);
+      oneapi::mkl::blas::column_major::gemm_bias(
+          sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+          oneapi::mkl::offset::fix, ffn_dense1_size_, batch, embedding_op_size_,
+          1.0f, ffn_dense1_w_s8_, embedding_op_size_, int8_t(0),
+          int8_act_buf, embedding_op_size_, int8_t(128),
+          0.0f, int32_gemm_buf, ffn_dense1_size_, int32_zero_co);
+      dequantRowScaled(in_out_tensor, int32_gemm_buf, smol_row_scales_,
+                       ffn_dense1_w_scales_, (DataType*)nullptr, batch,
+                       ffn_dense1_size_, sycl_queue);
+      addBiasBatched(in_out_tensor, in_out_tensor, ffn_dense1_b, 1, batch,
+                     ffn_dense1_size_, ffn_activation_, sycl_queue);
+      quantizeSymmetricS8PerRow(int8_act_buf, smol_row_scales_, in_out_tensor,
+                                batch, ffn_dense1_size_, sycl_queue);
+      oneapi::mkl::blas::column_major::gemm_bias(
+          sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+          oneapi::mkl::offset::fix, embedding_op_size_, batch, ffn_dense1_size_,
+          1.0f, ffn_dense2_w_s8_, ffn_dense1_size_, int8_t(0),
+          int8_act_buf, ffn_dense1_size_, int8_t(128),
+          0.0f, int32_gemm_buf, embedding_op_size_, int32_zero_co);
+      dequantRowScaled(buffer1, int32_gemm_buf, smol_row_scales_,
+                       ffn_dense2_w_scales_, (DataType*)nullptr, batch,
+                       embedding_op_size_, sycl_queue);
+    } else {
+      // Super-fused W8A8 FFN: LN1 already wrote u8 -> FFN1 (s32) -> [dequant+bias1+act+quant u8] -> FFN2 (s32) -> buffer1
+      const int batch = N * 64;
+      if (!use_fusion) {
+        quantizeToU8<DataType>(int8_act_buf, scratch,
+                               batch * embedding_op_size_,
+                               ffn_dense1_inv_act_scale_, ffn_dense1_act_zp_,
+                               sycl_queue);
+      }
+      oneapi::mkl::blas::column_major::gemm_bias(
+          sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+          oneapi::mkl::offset::fix, ffn_dense1_size_, batch, embedding_op_size_,
+          1.0f, ffn_dense1_w_s8_, embedding_op_size_, int8_t(0),
+          int8_act_buf, embedding_op_size_, ffn_dense1_act_zp_,
+          0.0f, int32_gemm_buf, ffn_dense1_size_, int32_zero_co);
+      dequantBiasActQuantizeU8<DataType>(
+          int8_act_buf, int32_gemm_buf, ffn_dense1_comb_scales_, ffn_dense1_b,
+          batch, ffn_dense1_size_, ffn_activation_,
+          ffn_dense2_inv_act_scale_, ffn_dense2_act_zp_, sycl_queue);
+      oneapi::mkl::blas::column_major::gemm_bias(
+          sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+          oneapi::mkl::offset::fix, embedding_op_size_, batch, ffn_dense1_size_,
+          1.0f, ffn_dense2_w_s8_, ffn_dense1_size_, int8_t(0),
+          int8_act_buf, ffn_dense1_size_, ffn_dense2_act_zp_,
+          0.0f, int32_gemm_buf, embedding_op_size_, int32_zero_co);
+      dequantS32ToDataType<DataType>(buffer1, int32_gemm_buf,
+                                     ffn_dense2_comb_scales_, batch,
+                                     embedding_op_size_, sycl_queue);
     }
-    oneapi::mkl::blas::column_major::gemm_bias(
-        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
-        oneapi::mkl::offset::fix, ffn_dense1_size_, batch, embedding_op_size_,
-        1.0f, ffn_dense1_w_s8_, embedding_op_size_, int8_t(0),
-        int8_act_buf, embedding_op_size_, ffn_dense1_act_zp_,
-        0.0f, int32_gemm_buf, ffn_dense1_size_, int32_zero_co);
-    dequantBiasActQuantizeU8<DataType>(
-        int8_act_buf, int32_gemm_buf, ffn_dense1_comb_scales_, ffn_dense1_b,
-        batch, ffn_dense1_size_, ffn_activation_,
-        ffn_dense2_inv_act_scale_, ffn_dense2_act_zp_, sycl_queue);
-    oneapi::mkl::blas::column_major::gemm_bias(
-        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
-        oneapi::mkl::offset::fix, embedding_op_size_, batch, ffn_dense1_size_,
-        1.0f, ffn_dense2_w_s8_, ffn_dense1_size_, int8_t(0),
-        int8_act_buf, ffn_dense1_size_, ffn_dense2_act_zp_,
-        0.0f, int32_gemm_buf, embedding_op_size_, int32_zero_co);
-    dequantS32ToDataType<DataType>(buffer1, int32_gemm_buf,
-                                   ffn_dense2_comb_scales_, batch,
-                                   embedding_op_size_, sycl_queue);
   } else
 #endif
   {
@@ -2710,7 +2789,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // LN2: skip connection and layer normilization (also bias add of prev gemm)
   // buffer1/scratch -> in_out_tensor. When a next block exists, also emit its
   // QKV input in u8 in the same pass.
-  if (run_int8 && ln2_quantized_out != nullptr) {
+  if (run_int8 && use_fusion && ln2_quantized_out != nullptr) {
     LayerNorm<DataType>(N * 64, embedding_op_size_, in_out_tensor, buffer1,
                         ffn_dense2_b, scratch, ln2_gammas, ln2_betas,
                         default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_,
@@ -2805,32 +2884,51 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
     if (use_attn_pol_int8_) {
-      // Fused wq+wk (ip2+ip3) like MHA QKV: 2*outputs in one GEMM.
-      const int fused_outputs = 2 * num_outputs;
+      // Two GEMMs (ip2 -> wq, ip3 -> wk) sharing one quantization.
+      // Split layout matches the FP strided-batched path ([wq block, wk block]).
+      const int8_t* ip2_s8 = wqk_s8_;
+      const int8_t* ip3_s8 = wqk_s8_ + static_cast<size_t>(num_inputs) * num_outputs;
       if (wqk_dynamic_) {
         quantizeSymmetricS8PerRow(attn_int8_buf_, attn_pol_row_scales_,
                                   input2_tensor, batch, num_inputs,
                                   sycl_queue);
         oneapi::mkl::blas::column_major::gemm_bias(
             sycl_queue, transpose_type_transpose, transpose_type_notranspose,
-            oneapi::mkl::offset::fix, fused_outputs, batch, num_inputs, 1.0f,
-            wqk_s8_, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
-            int8_t(128), 0.0f, attn_s32_buf_, fused_outputs, attn_zero_);
+            oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
+            ip2_s8, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            int8_t(128), 0.0f, attn_s32_buf_, num_outputs, attn_zero_);
         dequantRowScaled(wq, attn_s32_buf_, attn_pol_row_scales_,
                          wqk_w_scales_, (DataType*)nullptr, batch,
-                         fused_outputs, sycl_queue);
+                         num_outputs, sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
+            ip3_s8, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            int8_t(128), 0.0f, attn_s32_buf_, num_outputs, attn_zero_);
+        dequantRowScaled(wk, attn_s32_buf_, attn_pol_row_scales_,
+                         wqk_w_scales_ + num_outputs, (DataType*)nullptr,
+                         batch, num_outputs, sycl_queue);
       } else {
         quantizeToU8<DataType>(attn_int8_buf_, input2_tensor,
                                batch * num_inputs, wqk_inv_act_scale_,
                                wqk_act_zp_, sycl_queue);
         oneapi::mkl::blas::column_major::gemm_bias(
             sycl_queue, transpose_type_transpose, transpose_type_notranspose,
-            oneapi::mkl::offset::fix, fused_outputs, batch, num_inputs, 1.0f,
-            wqk_s8_, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
+            ip2_s8, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
             static_cast<int8_t>(wqk_act_zp_), 0.0f, attn_s32_buf_,
-            fused_outputs, attn_zero_);
+            num_outputs, attn_zero_);
         dequantS32ToDataType<DataType>(wq, attn_s32_buf_, wqk_comb_scales_,
-                                       batch, fused_outputs, sycl_queue);
+                                       batch, num_outputs, sycl_queue);
+        oneapi::mkl::blas::column_major::gemm_bias(
+            sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+            oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
+            ip3_s8, num_inputs, int8_t(0), attn_int8_buf_, num_inputs,
+            static_cast<int8_t>(wqk_act_zp_), 0.0f, attn_s32_buf_,
+            num_outputs, attn_zero_);
+        dequantS32ToDataType<DataType>(
+            wk, attn_s32_buf_, wqk_comb_scales_ + num_outputs, batch,
+            num_outputs, sycl_queue);
       }
       addBiasBatched<DataType>(wq, wq, wqk_b_, 2, batch, num_outputs,
                                ACTIVATION_NONE, sycl_queue);
@@ -2936,12 +3034,16 @@ EncoderBlock<DataType>::~EncoderBlock() {
   if (use_int8_) {
       sycl::free(mha_qkv_w_s8_, sycl_queue_);
       sycl::free(mha_qkv_comb_scales_, sycl_queue_);
+      sycl::free(mha_qkv_w_scales_, sycl_queue_);
       sycl::free(mha_dense_w_s8_, sycl_queue_);
       sycl::free(mha_dense_comb_scales_, sycl_queue_);
+      sycl::free(mha_dense_w_scales_, sycl_queue_);
       sycl::free(ffn_dense1_w_s8_, sycl_queue_);
       sycl::free(ffn_dense1_comb_scales_, sycl_queue_);
+      sycl::free(ffn_dense1_w_scales_, sycl_queue_);
       sycl::free(ffn_dense2_w_s8_, sycl_queue_);
       sycl::free(ffn_dense2_comb_scales_, sycl_queue_);
+      sycl::free(ffn_dense2_w_scales_, sycl_queue_);
   }
   if (use_smolgen_int8_) {
       sycl::free(smol_compress_s8_, sycl_queue_);
@@ -2953,6 +3055,8 @@ EncoderBlock<DataType>::~EncoderBlock() {
       sycl::free(smol_dense2_s8_, sycl_queue_);
       sycl::free(smol_dense2_w_scales_, sycl_queue_);
       sycl::free(smol_dense2_comb_scales_, sycl_queue_);
+  }
+  if (smol_row_scales_ != nullptr) {
       sycl::free(smol_row_scales_, sycl_queue_);
   }
   if (use_smol_global_int8_) {

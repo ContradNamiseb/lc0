@@ -542,7 +542,7 @@ class SyclNetwork : public Network {
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
           *sycl_queue_, use_int8_, int8_ln_fusion_opt);
       if (use_int8_) {
-        CERR << "Using SYCL W8A8 INT8 Transformer trunk (FP16 attention/smolgen/heads).";
+        CERR << "Using SYCL W8A8 INT8 Transformer trunk (FP16 attention matmuls; smolgen/heads INT8 where calibrated).";
       }
       network_.emplace_back(std::move(attention_body));
 

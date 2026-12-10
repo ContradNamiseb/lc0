@@ -163,6 +163,14 @@ void dequantBiasUnpackQKV(DstType* q_out, DstType* k_out, DstType* v_out,
                           const DstType* biases_3d, int batch_tokens,
                           int d_model, sycl::queue& sycl_queue);
 
+// Dynamic row-scaled QKV unpack: out = acc*row_scale[r]*w_scale[c]+bias.
+template <typename DstType>
+void dequantRowScaledUnpackQKV(DstType* q_out, DstType* k_out, DstType* v_out,
+                              const int32_t* s32_in, const float* row_scales,
+                              const float* w_scales_3d,
+                              const DstType* biases_3d, int batch_tokens,
+                              int d_model, sycl::queue& sycl_queue);
+
 template <typename DstType>
 void dequantS32ToDataType(DstType* dst, const int32_t* s32_in,
                           const float* comb_scales, int batch_tokens,
