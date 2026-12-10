@@ -567,9 +567,13 @@ class SyclNetwork : public Network {
         if (conv_policy_) {
           assert(!attn_body_);  // not supported with attention body
           // T74 Conv Policy INT8: policy1 (kind 12) + policy (kind 13) via
-          // im2col + oneMKL INT8 GEMM, per-position symmetric quantize.
-          // Trigger on QCALv2-calibrated has_int8; else FP32 Winograd.
-          if (head.policy1.has_int8 && head.policy.has_int8) {
+          // im2col + oneMKL INT8 GEMM. Stage 4B gate: STATIC sites only.
+          // The dynamic (QCALv2) im2col path regresses vs static (-13% ABBA),
+          // so it stays wired but gated off here and falls back to FP32
+          // Winograd; re-enable by dropping the dynamic_act exclusion once
+          // the perf gap closes. Trigger on QCALv1-calibrated static has_int8.
+          if (head.policy1.has_int8 && head.policy.has_int8 &&
+              !head.policy1.dynamic_act && !head.policy.dynamic_act) {
             CERR << "Using SYCL W8A8 INT8 policy convs (policy1+policy).";
             auto conv1 = std::make_unique<Int8ConvPolicy<BufferType>>(
                 resi_last_, head.policy1, act, max_batch_size_,
