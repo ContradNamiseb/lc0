@@ -3182,10 +3182,29 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
 
     if (pW->uses_int8()) {
       has_int8_encoders_ = true;
-      const size_t act_cols =
-          static_cast<size_t>(std::max({embedding_op_size_, pW->d_model(), pW->d_ff()}));
-      const size_t s32_cols =
-          static_cast<size_t>(std::max({3 * pW->d_model(), pW->d_ff(), embedding_op_size_}));
+      size_t act_cols = static_cast<size_t>(
+          std::max({embedding_op_size_, pW->d_model(), pW->d_ff()}));
+      size_t s32_cols = static_cast<size_t>(std::max(
+          {3 * pW->d_model(), pW->d_ff(), embedding_op_size_}));
+      // Smolgen GEMMs share the same scratch (per-row symmetric dynamic or
+      // static u8). Rows(N)/N * cols per position must fit 64 * cols below.
+      // compress [N*64, d_model], dense1 [N, 64*hidden], dense2 [N, hs],
+      // global [N*heads, 256] act / [N*heads, 4096] s32.
+      if (has_smolgen_) {
+        const auto& sg = enc.mha.smolgen();
+        const size_t d_model =
+            static_cast<size_t>(std::max(enc.mha.q_b().size(), size_t{1}));
+        const size_t hidden =
+            sg.compress().size() / std::max(d_model, size_t{1});
+        const size_t hs = sg.dense2_b().size();
+        const size_t heads =
+            static_cast<size_t>(std::max(encoder_head_count_, 1));
+        const size_t gen_sz = 256;
+        act_cols = std::max(
+            {act_cols, hidden, (hs + 63) / 64, (heads * gen_sz + 63) / 64});
+        s32_cols = std::max({s32_cols, hidden, (hs + 63) / 64,
+                             (heads * gen_sz + 63) / 64, heads * size_t{64}});
+      }
       int8_act_per_pos_ = std::max(int8_act_per_pos_, size_t{64} * act_cols);
       int32_gemm_per_pos_ = std::max(int32_gemm_per_pos_, size_t{64} * s32_cols);
     }
@@ -4365,10 +4384,12 @@ template <typename DataType>
 Int8ConvPolicy<DataType>::Int8ConvPolicy(
     BaseLayer<DataType>* ip, const BaseWeights::ConvBlock& block,
     ActivationFunction act, int max_batch_size, sycl::queue& sycl_queue)
-    : BaseLayer<DataType>(block.biases.size(), 8, 8, ip, sycl_queue),
+    : BaseLayer<DataType>(static_cast<int>(block.w_scales.size()), 8, 8,
+                         ip, sycl_queue),
       act_(act),
       max_batch_(max_batch_size) {
-  const int K = static_cast<int>(block.biases.size());
+  // K from per-output weight scales (biasless convs have empty biases).
+  const int K = static_cast<int>(block.w_scales.size());
   const int C = static_cast<int>(block.weights_i8.size() / K / 9);
   auto upload_s8 = [&](const std::vector<int8_t>& src) -> int8_t* {
     int8_t* ptr = sycl::malloc_device<int8_t>(src.size(), sycl_queue_);
@@ -4391,7 +4412,12 @@ Int8ConvPolicy<DataType>::Int8ConvPolicy(
   inv_act_scale_ = block.act_scale > 0.0f ? 1.0f / block.act_scale : 0.0f;
   act_zp_ = block.act_zp;
   dynamic_act_ = block.dynamic_act;
-  allocAndUpload<DataType>(&bias_, block.biases, nullptr, sycl_queue_);
+  if (block.biases.empty()) {
+    std::vector<float> zero_b(static_cast<size_t>(K), 0.0f);
+    allocAndUpload<DataType>(&bias_, zero_b, nullptr, sycl_queue_);
+  } else {
+    allocAndUpload<DataType>(&bias_, block.biases, nullptr, sycl_queue_);
+  }
   const size_t rows = static_cast<size_t>(max_batch_) * 64;
   const size_t cols = static_cast<size_t>(C) * 9;
   col_buf_ = sycl::malloc_device<uint8_t>(rows * cols, sycl_queue_);
