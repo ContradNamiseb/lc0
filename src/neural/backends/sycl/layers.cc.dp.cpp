@@ -3191,12 +3191,11 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
       // compress [N*64, d_model], dense1 [N, 64*hidden], dense2 [N, hs],
       // global [N*heads, 256] act / [N*heads, 4096] s32.
       if (has_smolgen_) {
-        const auto& sg = enc.mha.smolgen();
         const size_t d_model =
-            static_cast<size_t>(std::max(enc.mha.q_b().size(), size_t{1}));
+            static_cast<size_t>(std::max(enc.mha.q_b.size(), size_t{1}));
         const size_t hidden =
-            sg.compress().size() / std::max(d_model, size_t{1});
-        const size_t hs = sg.dense2_b().size();
+            enc.mha.smolgen.compress.size() / std::max(d_model, size_t{1});
+        const size_t hs = enc.mha.smolgen.dense2_b.size();
         const size_t heads =
             static_cast<size_t>(std::max(encoder_head_count_, 1));
         const size_t gen_sz = 256;
@@ -4413,6 +4412,9 @@ Int8ConvPolicy<DataType>::Int8ConvPolicy(
   inv_act_scale_ = block.act_scale > 0.0f ? 1.0f / block.act_scale : 0.0f;
   act_zp_ = block.act_zp;
   dynamic_act_ = block.dynamic_act;
+  CERR << "Int8ConvPolicy ctor K=" << K << " C=" << C
+       << " w8=" << block.weights_i8.size()
+       << " sc=" << block.w_scales.size() << " b=" << block.biases.size();
   if (block.biases.empty()) {
     std::vector<float> zero_b(static_cast<size_t>(K), 0.0f);
     allocAndUpload<DataType>(&bias_, zero_b, scratch, sycl_queue_);
