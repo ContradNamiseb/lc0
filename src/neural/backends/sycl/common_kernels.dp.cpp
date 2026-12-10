@@ -2677,31 +2677,52 @@ template <typename SrcType>
 void quantizeSymmetricS8PerRow(uint8_t* dst_u8, float* row_scales,
                                const SrcType* src, int rows, int cols,
                                sycl::queue& sycl_queue) {
-  // One work-item per row: absmax, scale, quantize. 100% GPU.
-  sycl_queue.parallel_for(
-      sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> idx) {
-        const int r = static_cast<int>(idx[0]);
-        const SrcType* row_in = src + static_cast<size_t>(r) * cols;
-        uint8_t* row_out = dst_u8 + static_cast<size_t>(r) * cols;
-        float absmax = 0.0f;
-        for (int c = 0; c < cols; ++c) {
-          float v = static_cast<float>(row_in[c]);
-          float a = sycl::fabs(v);
-          if (a > absmax) absmax = a;
-        }
-        float scale = absmax / 127.0f;
-        if (!(scale >= 1e-6f)) scale = 1e-6f;
-        row_scales[r] = scale;
-        float inv = 1.0f / scale;
-        for (int c = 0; c < cols; ++c) {
-          float v = static_cast<float>(row_in[c]);
-          float qf = sycl::rint(v * inv);
-          if (qf > 127.0f) qf = 127.0f;
-          if (qf < -127.0f) qf = -127.0f;
-          int qi = static_cast<int>(qf) + 128;
-          row_out[c] = static_cast<uint8_t>(qi);
-        }
-      });
+  // One 256-wide work-group per row: parallel absmax reduction, then parallel
+  // quantize. Same numerics as the serial form (scale=max(row_absmax,1e-6)/127,
+  // q=clamp(rint(x/scale),-127,127) stored as u8 q+128), but full occupancy at
+  // game batch sizes where one-work-item-per-row serializes long rows.
+  // 100% GPU.
+  if (rows <= 0 || cols <= 0) return;
+  constexpr int kWG = 256;
+  sycl_queue.submit([&](sycl::handler& cgh) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(kWG), cgh);
+    cgh.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWG),
+                          sycl::range<1>(kWG)),
+        [=](sycl::nd_item<1> item) {
+          const int r = static_cast<int>(item.get_group(0));
+          const int lid = static_cast<int>(item.get_local_id(0));
+          const SrcType* row_in = src + static_cast<size_t>(r) * cols;
+          float partial = 0.0f;
+          for (int c = lid; c < cols; c += kWG) {
+            const float a = sycl::fabs(static_cast<float>(row_in[c]));
+            if (a > partial) partial = a;
+          }
+          red[lid] = partial;
+          item.barrier(sycl::access::fence_space::local_space);
+          for (int stride = kWG >> 1; stride > 0; stride >>= 1) {
+            if (lid < stride) {
+              const float other = red[lid + stride];
+              if (other > red[lid]) red[lid] = other;
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+          }
+          const float absmax = red[0];
+          float scale = absmax / 127.0f;
+          if (!(scale >= 1e-6f)) scale = 1e-6f;
+          if (lid == 0) row_scales[r] = scale;
+          const float inv = 1.0f / scale;
+          uint8_t* row_out = dst_u8 + static_cast<size_t>(r) * cols;
+          for (int c = lid; c < cols; c += kWG) {
+            const float v = static_cast<float>(row_in[c]);
+            float qf = sycl::rint(v * inv);
+            if (qf > 127.0f) qf = 127.0f;
+            if (qf < -127.0f) qf = -127.0f;
+            row_out[c] =
+                static_cast<uint8_t>(static_cast<int>(qf) + 128);
+          }
+        });
+  });
 }
 
 template <typename DstType>
