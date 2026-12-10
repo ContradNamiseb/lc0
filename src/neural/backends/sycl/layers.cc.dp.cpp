@@ -55,6 +55,7 @@
 #include "neural/network.h"
 #include "neural/tables/attention_policy_map.h"
 #include "utils/fp16_utils.h"
+#include "utils/logging.h"
 
 #include <cmath>
 
@@ -1691,6 +1692,9 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
     }
     attn_pol_row_scales_ = sycl::malloc_device<float>(
         static_cast<size_t>(max_batch_size) * 64, sycl_queue_);
+    CERR << "Using SYCL W8A8 INT8 attention policy (ip_pol,wqk"
+         << (weights.attn_pol_dynamic_act ? ", dynamic_act" : ", static")
+         << ").";
     // Persistent INT8 scratch for policy GEMMs (100% GPU, no per-Eval malloc).
     {
       size_t max_act = static_cast<size_t>(max_batch_size) * 64 *
@@ -1922,6 +1926,12 @@ EncoderBlock<DataType>::EncoderBlock(
     smol_dense2_dynamic_ = sg.dense2_dynamic_act;
     smol_row_scales_ = sycl::malloc_device<float>(
         static_cast<size_t>(max_batch_size_) * 64, sycl_queue_);
+    CERR << "Using SYCL W8A8 INT8 smolgen (compress/dense1/dense2"
+         << (sg.compress_dynamic_act || sg.dense1_dynamic_act ||
+                     sg.dense2_dynamic_act
+                 ? ", dynamic_act"
+                 : ", static")
+         << ").";
   }
   // Shared global smolgen_w INT8 (QCALv2 kind 11). 100% GPU, no re-quant.
   if (use_int8 && base_weights != nullptr && base_weights->has_smolgen_w_int8) {
@@ -1951,6 +1961,8 @@ EncoderBlock<DataType>::EncoderBlock(
             : 0.0f;
     smol_global_act_zp_ = base_weights->smolgen_w_act_zp;
     smol_global_dynamic_ = base_weights->smolgen_w_dynamic_act;
+    CERR << "Using SYCL W8A8 INT8 smolgen global ("
+         << (smol_global_dynamic_ ? "dynamic_act" : "static") << ").";
   }
 #endif
 }
