@@ -395,6 +395,10 @@ class EncoderBlock {
   bool smol_dense2_dynamic_ = false;
   // Per-row scales for dynamic_act GEMMs (max rows = max_batch*64).
   float* smol_row_scales_ = nullptr;
+  // Dedicated Smolgen activation staging: Smolgen runs before MHA QKV in Eval
+  // and must not clobber the shared LN-fusion u8 input staged for next QKV.
+  uint8_t* smol_int8_buf_ = nullptr;
+  size_t smol_int8_cap_ = 0;
   // Shared global smolgen_w INT8 (QCALv2 kind 11, static or dynamic).
   bool use_smol_global_int8_ = false;
   int8_t* smol_global_s8_ = nullptr;
