@@ -158,13 +158,20 @@ class ResidualBlock : public BaseLayer<use_eigen> {
 };
 
 // A fully connected layer over each sample's whole input.
+// Wave 3 Task 1B: optional W8A8 INT8 (static via Int8Weights or dynamic-row
+// via DynamicInt8Weights, reusing existing paths, no new kernels).
 template <bool use_eigen>
 class DenseLayer : public BaseLayer<use_eigen> {
  public:
   DenseLayer(const std::vector<float>& weights,
              const std::vector<float>& biases, size_t input_size,
              ActivationFunction activation, bool use_avx512_fp32 = false,
-             size_t nhwc_reorder_channels = 0, bool use_avx2_fp32 = false);
+             size_t nhwc_reorder_channels = 0, bool use_avx2_fp32 = false,
+             bool use_int8 = false, Int8Kernel int8_kernel = Int8Kernel::kMkl,
+             const std::vector<int8_t>* w_i8 = nullptr,
+             const std::vector<float>* w_scales = nullptr,
+             float act_scale = 0.0f, uint8_t act_zp = 0,
+             bool dynamic_act = false, bool has_int8 = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -177,16 +184,24 @@ class DenseLayer : public BaseLayer<use_eigen> {
   const ActivationFunction activation_;
   const bool use_avx512_fp32_;
   std::vector<float> weights_t_;
+  std::optional<Int8Weights> int8_;
+  std::optional<DynamicInt8Weights> dyn_int8_;
 };
 
 // A fully connected layer applied to every square of an NHWC tensor.
+// Wave 3 Task 1B: optional W8A8 static INT8 (e.g. MLH ip_mov).
 template <bool use_eigen>
 class EmbeddingLayer : public BaseLayer<use_eigen> {
  public:
   EmbeddingLayer(const std::vector<float>& weights,
                  const std::vector<float>& biases, size_t input_channels,
                  ActivationFunction activation, bool use_avx512_fp32 = false,
-                 bool use_avx2_fp32 = false);
+                 bool use_avx2_fp32 = false, bool use_int8 = false,
+                 Int8Kernel int8_kernel = Int8Kernel::kMkl,
+                 const std::vector<int8_t>* w_i8 = nullptr,
+                 const std::vector<float>* w_scales = nullptr,
+                 float act_scale = 0.0f, uint8_t act_zp = 0,
+                 bool dynamic_act = false, bool has_int8 = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -199,6 +214,8 @@ class EmbeddingLayer : public BaseLayer<use_eigen> {
   const ActivationFunction activation_;
   const bool use_avx512_fp32_;
   std::vector<float> weights_t_;
+  std::optional<Int8Weights> int8_;
+  std::optional<DynamicInt8Weights> dyn_int8_;
 };
 
 // Picks the 1858 policy outputs out of the head's raw output, using one of
@@ -310,6 +327,13 @@ class AttentionBody : public BaseLayer<use_eigen> {
   std::optional<DynamicInt8Weights> ip_emb_ffn_d1_int8_;
   std::optional<DynamicInt8Weights> ip_emb_ffn_d2_int8_;
   std::optional<DynamicInt8Weights> smolgen_global_int8_;
+  // Wave 3 Task 1B: ip_emb static INT8 (kind 16, SQ109). When sq109 is true
+  // the stored INT8 weights carry x100 in the plane-109 column; Eval divides
+  // input plane 109 by 100 before static quantize. FP32 fallback weights are
+  // already divided back in BaseWeights.
+  std::optional<Int8Weights> ip_emb_int8_;
+  bool ip_emb_sq109_ = false;
+  size_t ip_emb_in_ = 0;
   std::vector<float> ip_emb_w_t_;
   std::vector<float> ip_mult_gate_nhwc_;
   std::vector<float> ip_add_gate_nhwc_;
@@ -346,19 +370,24 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
   std::optional<DynamicInt8Weights> ip_pol_int8_;
   std::optional<DynamicInt8Weights> ip2_pol_int8_;
   std::optional<DynamicInt8Weights> ip3_pol_int8_;
+  // Wave 3 Task 1B P3d: promotion dynamic-row (kind 15 sub 3, weight-only
+  // [4, policy_d_model], no bias). Reuses DynamicInt8Weights/Int8ThreadPool.
+  std::optional<DynamicInt8Weights> ip4_pol_int8_;
   std::vector<EncoderBlock<use_eigen>> encoders_;
 };
 
 // The value head: a 1x1 convolution (residual tower) or an embedding
 // (attention body), two fully connected layers, then softmax for WDL or tanh.
 // Writes 3 floats per sample for WDL, 1 otherwise.
+// Wave 3 Task 1B: P3a ip_val/ip1_val static INT8, P3d ip2_val dynamic-row.
 template <bool use_eigen>
 class ValueHead : public BaseLayer<use_eigen> {
  public:
   ValueHead(const MultiHeadWeights::ValueHead& weights, size_t input_channels,
             bool attention_body, bool wdl,
             ActivationFunction default_activation, bool input_is_nhwc = false,
-            bool use_avx512_fp32 = false, bool use_avx2_fp32 = false);
+            bool use_avx512_fp32 = false, bool use_avx2_fp32 = false,
+            bool use_int8 = false, Int8Kernel int8_kernel = Int8Kernel::kMkl);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -374,6 +403,9 @@ class ValueHead : public BaseLayer<use_eigen> {
   const bool nhwc_simd_;
   std::vector<float> conv_w_t_;
   std::vector<float> fc1_w_t_;
+  std::optional<Int8Weights> ip_val_int8_;
+  std::optional<Int8Weights> ip1_val_int8_;
+  std::optional<DynamicInt8Weights> ip2_val_int8_;
 };
 
 }  // namespace blas_backend

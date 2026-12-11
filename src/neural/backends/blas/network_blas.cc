@@ -78,6 +78,15 @@ size_t CountCalibratedDynamicLayers(
     layers += !policy_head.ip2_pol_w_i8.empty();
     layers += !policy_head.ip3_pol_w_i8.empty();
   }
+  // Wave 3 Task 1B P3d dynamic tails (promo + value/mlh dense2).
+  if (policy_head.has_ip4_pol_int8 && policy_head.ip4_pol_dynamic_act) {
+    layers += !policy_head.ip4_pol_w_i8.empty();
+  }
+  auto vit = weights.value_heads.find("winner");
+  if (vit != weights.value_heads.end()) {
+    layers += vit->second.has_ip2_val_int8 && vit->second.ip2_val_dynamic_act;
+  }
+  layers += weights.has_ip2_mov_int8 && weights.ip2_mov_dynamic_act;
   if (conv_policy_nhwc) {
     layers += policy_head.policy1.has_int8 && policy_head.policy1.dynamic_act;
     layers += policy_head.policy.has_int8 && policy_head.policy.dynamic_act;
@@ -97,10 +106,28 @@ size_t CountInt8Layers(const MultiHeadWeights& weights,
         for (const auto& encoder : encoders) {
           layers += 3 * encoder.mha.has_qkv_int8 + encoder.mha.has_dense_int8 +
                     encoder.ffn.has_dense1_int8 + encoder.ffn.has_dense2_int8;
+          if ((encoder.mha.has_qkv_int8 || encoder.mha.has_dense_int8) &&
+              encoder.mha.has_smolgen) {
+            layers += encoder.mha.smolgen.has_compress_int8 +
+                      encoder.mha.smolgen.has_dense1_int8 +
+                      encoder.mha.smolgen.has_dense2_int8;
+          }
         }
       };
   count_encoders(weights.encoder);
   count_encoders(policy_head.pol_encoder);
+  // Wave 3 Task 1B: full-T1 heads + embedding for accurate logging.
+  layers += weights.has_ip_emb_int8;
+  layers += weights.has_smolgen_w_int8;
+  layers += weights.has_ip_mov_int8 + weights.has_ip1_mov_int8 +
+            weights.has_ip2_mov_int8;
+  layers += policy_head.has_attn_pol_int8 ? 3 : 0;
+  layers += policy_head.has_ip4_pol_int8 ? 1 : 0;
+  auto vit = weights.value_heads.find("winner");
+  if (vit != weights.value_heads.end()) {
+    layers += vit->second.has_ip_val_int8 + vit->second.has_ip1_val_int8 +
+              vit->second.has_ip2_val_int8;
+  }
   return layers;
 }
 
@@ -716,15 +743,22 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   AddLayer(std::make_unique<ValueHead<use_eigen>>(
       weights_.value_heads.at(value_head), body_channels, attn_body_, wdl_,
       default_activation, /*input_is_nhwc=*/nhwc_all_heads_,
-      /*use_avx512_fp32=*/simd_avx512, /*use_avx2_fp32=*/simd_avx2));
+      /*use_avx512_fp32=*/simd_avx512, /*use_avx2_fp32=*/simd_avx2,
+      /*use_int8=*/net_uses_int8, int8_kernel_));
 
   // Moves left head.
+  // Wave 3 Task 1B P3b/P3d: ip_mov/ip1_mov static, ip2_mov dynamic-row.
+  // Dense layouts verified for T1: ip_mov [8,256], ip1_mov [128,512],
+  // ip2_mov [1,128] row-major. Reuses Int8Weights/DynamicInt8Weights + pool.
   if (moves_left_) {
     const BaseLayer<use_eigen>* moves_left_input;
     if (attn_body_) {
       moves_left_input = AddLayer(std::make_unique<EmbeddingLayer<use_eigen>>(
           weights_.ip_mov_w, weights_.ip_mov_b, body_channels,
-          default_activation, simd_avx512, simd_avx2));
+          default_activation, simd_avx512, simd_avx2, net_uses_int8,
+          int8_kernel_, &weights_.ip_mov_w_i8, &weights_.ip_mov_w_scales,
+          weights_.ip_mov_act_scale, weights_.ip_mov_act_zp,
+          weights_.ip_mov_dynamic_act, weights_.has_ip_mov_int8));
     } else {
       moves_left_input = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           weights_.moves_left, channels, 1, default_activation, nullptr, 1.0f,
@@ -740,12 +774,18 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
             /*nhwc_reorder_channels=*/
             (!attn_body_ && nhwc_all_heads_) ? weights_.moves_left.biases.size()
                                              : 0,
-            /*use_avx2_fp32=*/simd_avx2));
+            /*use_avx2_fp32=*/simd_avx2, net_uses_int8, int8_kernel_,
+            &weights_.ip1_mov_w_i8, &weights_.ip1_mov_w_scales,
+            weights_.ip1_mov_act_scale, weights_.ip1_mov_act_zp,
+            weights_.ip1_mov_dynamic_act, weights_.has_ip1_mov_int8));
     AddLayer(std::make_unique<DenseLayer<use_eigen>>(
         weights_.ip2_mov_w, weights_.ip2_mov_b,
         moves_left_hidden->GetOutputSize(), ACTIVATION_RELU,
         /*use_avx512_fp32=*/simd_avx512, /*nhwc_reorder_channels=*/0,
-        /*use_avx2_fp32=*/simd_avx2));
+        /*use_avx2_fp32=*/simd_avx2, net_uses_int8, int8_kernel_,
+        &weights_.ip2_mov_w_i8, &weights_.ip2_mov_w_scales,
+        weights_.ip2_mov_act_scale, weights_.ip2_mov_act_zp,
+        weights_.ip2_mov_dynamic_act, weights_.has_ip2_mov_int8));
   }
 
   // 3. Size the three tensors: the planes and every layer's output must fit.

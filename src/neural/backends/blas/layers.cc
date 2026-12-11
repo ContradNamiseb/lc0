@@ -373,7 +373,10 @@ template <bool use_eigen>
 DenseLayer<use_eigen>::DenseLayer(
     const std::vector<float>& weights, const std::vector<float>& biases,
     size_t input_size, ActivationFunction activation, bool use_avx512_fp32,
-    size_t nhwc_reorder_channels, bool use_avx2_fp32)
+    size_t nhwc_reorder_channels, bool use_avx2_fp32, bool use_int8,
+    Int8Kernel int8_kernel, const std::vector<int8_t>* w_i8,
+    const std::vector<float>* w_scales, float act_scale, uint8_t act_zp,
+    bool dynamic_act, bool has_int8)
     : BaseLayer<use_eigen>(biases.size()),
       weights_(weights),
       biases_(biases),
@@ -414,6 +417,19 @@ DenseLayer<use_eigen>::DenseLayer(
       }
     }
   }
+  // Wave 3 Task 1B: optional W8A8 for MLH dense tails (ip1_mov static,
+  // ip2_mov dynamic-row). Reuses Int8Weights/DynamicInt8Weights + pool.
+  if (use_int8 && has_int8 && w_i8 != nullptr && w_scales != nullptr &&
+      ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
+      outputs > 0 && input_size_ > 0 && w_i8->size() == outputs * input_size_ &&
+      w_scales->size() == outputs) {
+    if (dynamic_act) {
+      dyn_int8_.emplace(*w_i8, *w_scales, int8_kernel);
+    } else if (act_scale > 0.0f) {
+      int8_.emplace(*w_i8, *w_scales, act_scale, act_zp, int8_kernel);
+    }
+  }
   (void)use_avx512_fp32;
   (void)use_avx2_fp32;
 }
@@ -422,6 +438,16 @@ template <bool use_eigen>
 void DenseLayer<use_eigen>::Eval(size_t batch_size, float* output,
                                  const float* input, const float* /*input2*/,
                                  Workspace<use_eigen>& workspace) const {
+  if (dyn_int8_) {
+    dyn_int8_->Forward(batch_size, input, biases_.data(), activation_, output,
+                       workspace.int8);
+    return;
+  }
+  if (int8_) {
+    int8_->Forward(batch_size, input, biases_.data(), activation_, output,
+                   workspace.int8);
+    return;
+  }
   if (!weights_t_.empty()) {
     RunGemmFp32(batch_size, biases_.size(), input_size_, input,
                 weights_t_.data(), biases_.data(), activation_, output,
@@ -434,12 +460,12 @@ void DenseLayer<use_eigen>::Eval(size_t batch_size, float* output,
 }
 
 template <bool use_eigen>
-EmbeddingLayer<use_eigen>::EmbeddingLayer(const std::vector<float>& weights,
-                                          const std::vector<float>& biases,
-                                          size_t input_channels,
-                                          ActivationFunction activation,
-                                          bool use_avx512_fp32,
-                                          bool use_avx2_fp32)
+EmbeddingLayer<use_eigen>::EmbeddingLayer(
+    const std::vector<float>& weights, const std::vector<float>& biases,
+    size_t input_channels, ActivationFunction activation, bool use_avx512_fp32,
+    bool use_avx2_fp32, bool use_int8, Int8Kernel int8_kernel,
+    const std::vector<int8_t>* w_i8, const std::vector<float>* w_scales,
+    float act_scale, uint8_t act_zp, bool dynamic_act, bool has_int8)
     : BaseLayer<use_eigen>(biases.size() * kSquares),
       weights_(weights),
       biases_(biases),
@@ -467,6 +493,19 @@ EmbeddingLayer<use_eigen>::EmbeddingLayer(const std::vector<float>& weights,
       }
     }
   }
+  // Wave 3 Task 1B: optional W8A8 static for MLH ip_mov (kind 20 sub 0).
+  if (use_int8 && has_int8 && w_i8 != nullptr && w_scales != nullptr &&
+      ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
+      biases_.size() > 0 && input_channels_ > 0 &&
+      w_i8->size() == biases_.size() * input_channels_ &&
+      w_scales->size() == biases_.size()) {
+    if (dynamic_act) {
+      dyn_int8_.emplace(*w_i8, *w_scales, int8_kernel);
+    } else if (act_scale > 0.0f) {
+      int8_.emplace(*w_i8, *w_scales, act_scale, act_zp, int8_kernel);
+    }
+  }
   (void)use_avx512_fp32;
   (void)use_avx2_fp32;
 }
@@ -476,6 +515,16 @@ void EmbeddingLayer<use_eigen>::Eval(size_t batch_size, float* output,
                                      const float* input,
                                      const float* /*input2*/,
                                      Workspace<use_eigen>& workspace) const {
+  if (dyn_int8_) {
+    dyn_int8_->Forward(batch_size * kSquares, input, biases_.data(),
+                       activation_, output, workspace.int8);
+    return;
+  }
+  if (int8_) {
+    int8_->Forward(batch_size * kSquares, input, biases_.data(), activation_,
+                   output, workspace.int8);
+    return;
+  }
   if (!weights_t_.empty()) {
     RunGemmFp32(batch_size * kSquares, biases_.size(), input_channels_, input,
                 weights_t_.data(), biases_.data(), activation_, output,
@@ -1410,6 +1459,25 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
                                   dff_size, int8_kernel);
     }
   }
+  // Wave 3 Task 1B: ip_emb static INT8 (kind 16, SQ109). Dense layout
+  // [out=256,in=emb_in] row-major; verified for T1 (176 = 112 + 64).
+  if (use_int8 &&
+      ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2()))) {
+    const size_t emb_in = has_residual_tower_
+                              ? input_channels_
+                              : input_channels_ + position_encoding_channels_;
+    if (weights.has_ip_emb_int8 && !weights.ip_emb_dynamic_act &&
+        weights.ip_emb_act_scale > 0.0f &&
+        weights.ip_emb_w_i8.size() == embedding_size_ * emb_in &&
+        weights.ip_emb_w_scales.size() == embedding_size_) {
+      ip_emb_int8_.emplace(weights.ip_emb_w_i8, weights.ip_emb_w_scales,
+                           weights.ip_emb_act_scale, weights.ip_emb_act_zp,
+                           int8_kernel);
+      ip_emb_sq109_ = weights.ip_emb_sq109;
+      ip_emb_in_ = emb_in;
+    }
+  }
   if (!use_eigen && (use_avx512_simd_ || use_avx2_simd_)) {
     const size_t emb_in = has_residual_tower_
                               ? input_channels_
@@ -1541,7 +1609,29 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
 
   // Input embedding.
   GrowBuffer(flow, batch_size * kSquares * embedding_size_);
-  if (!ip_emb_w_t_.empty()) {
+  if (ip_emb_int8_) {
+    // SQ109: weights carry x100 in plane-109 column; divide input plane 109
+    // by 100 before static quantize. embedding_input is per-workspace scratch
+    // rebuilt from planes each Eval, so in-place scaling is safe and reuses
+    // the existing Int8ThreadPool (no new kernels, no new mutexes).
+    if (ip_emb_sq109_ && embedding_input_size > 109) {
+      const size_t rows = batch_size * kSquares;
+      const size_t cols = embedding_input_size;
+      auto scale_plane = [&](size_t r0, size_t r1, size_t) {
+        for (size_t r = r0; r < r1; ++r) {
+          embedding_input[r * cols + 109] *= 0.01f;
+        }
+      };
+      if (pool && pool->num_threads() > 1 && rows >= 64) {
+        pool->ParallelFor(rows, 16, scale_plane);
+      } else {
+        scale_plane(0, rows, 0);
+      }
+    }
+    ip_emb_int8_->Forward(batch_size * kSquares, embedding_input,
+                          weights_.ip_emb_b.data(), default_activation_,
+                          flow.data(), workspace.int8);
+  } else if (!ip_emb_w_t_.empty()) {
     RunGemmFp32(batch_size * kSquares, embedding_size_, embedding_input_size,
                 embedding_input, ip_emb_w_t_.data(), weights_.ip_emb_b.data(),
                 default_activation_, flow.data(), pool, use_avx512_simd_);
@@ -1851,6 +1941,17 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
       ip3_pol_int8_.emplace(weights.ip3_pol_w.data(), policy_d_model,
                             policy_embedding_size, int8_kernel);
     }
+    // Wave 3 Task 1B P3d: promotion dynamic-row (kind 15 sub 3, weight-only
+    // [4, policy_d_model]). T1 dense layout verified: proto flat
+    // [out=4,in=256] row-major matches DynamicInt8Weights [outputs][inputs].
+    // Static promo is not expected (reference is dynamic); fall back to FP32
+    // to avoid silent loss.
+    if (weights.has_ip4_pol_int8 && weights.ip4_pol_dynamic_act &&
+        weights.ip4_pol_w_i8.size() == 4 * policy_d_model &&
+        weights.ip4_pol_w_scales.size() == 4) {
+      ip4_pol_int8_.emplace(weights.ip4_pol_w_i8, weights.ip4_pol_w_scales,
+                            int8_kernel);
+    }
   }
   for (const auto& layer : weights.pol_encoder) {
     encoders_.emplace_back(
@@ -1939,6 +2040,21 @@ void AttentionPolicyHead<use_eigen>::Eval(
   const int d_model = static_cast<int>(policy_d_model);
   const float scaling = 1.0f / sqrtf(static_cast<float>(d_model));
   Int8ThreadPool* pool = workspace.int8.pool;
+  // Wave 3 Task 1B P3d: promo INT8 precompute outside the parallel QK loop so
+  // the shared Int8Scratch stays single-owner. Each batch contributes 8
+  // contiguous rows (squares 56..63) of K; DynamicInt8Weights reuses the
+  // existing pool internally (no new kernels/mutexes).
+  std::vector<float> promo_int8_out;
+  if (ip4_pol_int8_) {
+    promo_int8_out.resize(batch_size * 8 * 4);
+    for (size_t b = 0; b < batch_size; ++b) {
+      const float* in_ptr =
+          &buffer3[b * kSquares * policy_d_model + 56 * policy_d_model];
+      float* out_ptr = &promo_int8_out[b * 8 * 4];
+      ip4_pol_int8_->Forward(8, in_ptr, nullptr, ACTIVATION_NONE, out_ptr,
+                             workspace.int8);
+    }
+  }
   auto run_pol_qk = [&](size_t b0, size_t b1, size_t) {
 #ifdef USE_MKL
     if (pool && pool->num_threads() > 1 && batch_size > 1) {
@@ -1964,6 +2080,29 @@ void AttentionPolicyHead<use_eigen>::Eval(
         // Should never get here.
         throw Exception("Blas backend internal error");
 #endif
+      }
+      if (!promo_int8_out.empty()) {
+        float promotion_offsets[4][8];
+        const float* gemm_out = &promo_int8_out[batch * 8 * 4];
+        for (int i = 0; i < 4; ++i) {
+          for (int j = 0; j < 8; ++j) {
+            promotion_offsets[i][j] = gemm_out[j * 4 + i];
+          }
+        }
+        for (int i = 0; i < 3; i++) {
+          for (int j = 0; j < 8; j++) {
+            promotion_offsets[i][j] += promotion_offsets[3][j];
+          }
+        }
+        for (int k = 0; k < 8; k++) {      // y in cuda
+          for (int j = 0; j < 8; j++) {    // w in cuda
+            for (int i = 0; i < 3; i++) {  // c in cuda
+              c[64 * 64 + 24 * k + 3 * j + i] =
+                  c[(48 + k) * 64 + 56 + j] + promotion_offsets[i][j];
+            }
+          }
+        }
+        continue;
       }
 #ifdef LC0_HAS_AVX512_VNNI
       if (!use_eigen && use_avx512_simd_) {
@@ -2022,7 +2161,8 @@ ValueHead<use_eigen>::ValueHead(const MultiHeadWeights::ValueHead& weights,
                                 size_t input_channels, bool attention_body,
                                 bool wdl, ActivationFunction default_activation,
                                 bool input_is_nhwc, bool use_avx512_fp32,
-                                bool use_avx2_fp32)
+                                bool use_avx2_fp32, bool use_int8,
+                                Int8Kernel int8_kernel)
     : BaseLayer<use_eigen>(wdl ? 3 : 1),
       weights_(weights),
       input_channels_(input_channels),
@@ -2076,6 +2216,48 @@ ValueHead<use_eigen>::ValueHead(const MultiHeadWeights::ValueHead& weights,
       }
     }
   }
+  // Wave 3 Task 1B: P3a ip_val/ip1_val static, P3d ip2_val dynamic-row.
+  // Dense layouts verified for T1: ip_val [32,256], ip1_val [128,2048],
+  // ip2_val [3,128] row-major [outputs][inputs].
+  if (use_int8 &&
+      ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2()))) {
+    if (attention_body_) {
+      const size_t input_planes = weights.ip_val_b.size();
+      if (weights.has_ip_val_int8 && !weights.ip_val_dynamic_act &&
+          weights.ip_val_act_scale > 0.0f &&
+          weights.ip_val_w_i8.size() == input_planes * input_channels_ &&
+          weights.ip_val_w_scales.size() == input_planes) {
+        ip_val_int8_.emplace(weights.ip_val_w_i8, weights.ip_val_w_scales,
+                             weights.ip_val_act_scale, weights.ip_val_act_zp,
+                             int8_kernel);
+      }
+    }
+    {
+      const size_t input_planes = attention_body_ ? weights.ip_val_b.size()
+                                                  : weights.value.biases.size();
+      const size_t value_channels = weights.ip1_val_b.size();
+      const size_t fc1_in = input_planes * kSquares;
+      if (weights.has_ip1_val_int8 && !weights.ip1_val_dynamic_act &&
+          weights.ip1_val_act_scale > 0.0f &&
+          weights.ip1_val_w_i8.size() == value_channels * fc1_in &&
+          weights.ip1_val_w_scales.size() == value_channels) {
+        ip1_val_int8_.emplace(weights.ip1_val_w_i8, weights.ip1_val_w_scales,
+                              weights.ip1_val_act_scale, weights.ip1_val_act_zp,
+                              int8_kernel);
+      }
+    }
+    {
+      const size_t value_channels = weights.ip1_val_b.size();
+      const size_t out_dim = wdl_ ? 3 : 1;
+      if (weights.has_ip2_val_int8 && weights.ip2_val_dynamic_act &&
+          weights.ip2_val_w_i8.size() == out_dim * value_channels &&
+          weights.ip2_val_w_scales.size() == out_dim) {
+        ip2_val_int8_.emplace(weights.ip2_val_w_i8, weights.ip2_val_w_scales,
+                              int8_kernel);
+      }
+    }
+  }
   (void)input_is_nhwc;
   (void)use_avx512_fp32;
   (void)use_avx2_fp32;
@@ -2093,7 +2275,11 @@ void ValueHead<use_eigen>::Eval(size_t batch_size, float* output,
   GrowBuffer(head, batch_size * input_planes * kSquares);
   GrowBuffer(hidden, batch_size * value_channels);
 
-  if (nhwc_simd_) {
+  if (ip_val_int8_ && attention_body_) {
+    ip_val_int8_->Forward(batch_size * kSquares, input,
+                          weights_.ip_val_b.data(), default_activation_,
+                          head.data(), workspace.int8);
+  } else if (nhwc_simd_) {
     const float* ip_b = attention_body_ ? weights_.ip_val_b.data()
                                         : weights_.value.biases.data();
     RunGemmFp32(batch_size * kSquares, input_planes, input_channels_, input,
@@ -2112,7 +2298,10 @@ void ValueHead<use_eigen>::Eval(size_t batch_size, float* output,
                  weights_.value.biases.data(), default_activation_);
   }
 
-  if (nhwc_simd_) {
+  if (ip1_val_int8_) {
+    ip1_val_int8_->Forward(batch_size, head.data(), weights_.ip1_val_b.data(),
+                           default_activation_, hidden.data(), workspace.int8);
+  } else if (nhwc_simd_) {
     RunGemmFp32(batch_size, value_channels, input_planes * kSquares,
                 head.data(), fc1_w_t_.data(), weights_.ip1_val_b.data(),
                 default_activation_, hidden.data(), workspace.int8.pool,
@@ -2129,21 +2318,39 @@ void ValueHead<use_eigen>::Eval(size_t batch_size, float* output,
   if (wdl_) {
     std::vector<float>& wdl = workspace.buffers[2];
     GrowBuffer(wdl, 3 * batch_size);
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size, value_channels, 3, hidden.data(), weights_.ip2_val_w.data(),
-        weights_.ip2_val_b.data(),
-        ACTIVATION_NONE,  // Activation Off
-        wdl.data());
+    if (ip2_val_int8_) {
+      ip2_val_int8_->Forward(batch_size, hidden.data(),
+                             weights_.ip2_val_b.data(), ACTIVATION_NONE,
+                             wdl.data(), workspace.int8);
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size, value_channels, 3, hidden.data(),
+          weights_.ip2_val_w.data(), weights_.ip2_val_b.data(),
+          ACTIVATION_NONE,  // Activation Off
+          wdl.data());
+    }
     for (size_t j = 0; j < batch_size; j++) {
       SoftmaxActivation(3, &wdl[j * 3], output + j * 3);
     }
   } else {
-    for (size_t j = 0; j < batch_size; j++) {
-      const double winrate = FullyConnectedLayer<use_eigen>::Forward0D(
-                                 value_channels, weights_.ip2_val_w.data(),
-                                 &hidden[j * value_channels]) +
-                             weights_.ip2_val_b[0];
-      output[j] = static_cast<float>(std::tanh(winrate));
+    if (ip2_val_int8_) {
+      // Single-output classical value head via dynamic INT8 (reuses pool).
+      std::vector<float>& tmp_buf = workspace.buffers[2];
+      GrowBuffer(tmp_buf, batch_size);
+      ip2_val_int8_->Forward(batch_size, hidden.data(),
+                             weights_.ip2_val_b.data(), ACTIVATION_NONE,
+                             tmp_buf.data(), workspace.int8);
+      for (size_t j = 0; j < batch_size; j++) {
+        output[j] = static_cast<float>(std::tanh(tmp_buf[j]));
+      }
+    } else {
+      for (size_t j = 0; j < batch_size; j++) {
+        const double winrate = FullyConnectedLayer<use_eigen>::Forward0D(
+                                   value_channels, weights_.ip2_val_w.data(),
+                                   &hidden[j * value_channels]) +
+                               weights_.ip2_val_b[0];
+        output[j] = static_cast<float>(std::tanh(winrate));
+      }
     }
   }
 }
