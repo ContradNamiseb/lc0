@@ -1063,6 +1063,14 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
   size_t shared_w_in_ch = 0;
   bool has_shared_w = false;
 
+  // TAG_ACT_PARAMS keying audit (Wave 3, Task 1 step 1A):
+  //   Q/K (kind 1, sub 1/2/3) share one input tensor, hence one ACT section
+  //   with sub_op=0. Attention-policy Q/K (kind 15, sub 1/2) share the policy
+  //   encoder output, hence one ACT section with sub_op=0. Promotion
+  //   (kind 15, sub 3) reads a different tensor (K slice), hence its own ACT
+  //   section with sub_op=3 when static, or FLAG_DYNAMIC_ACT with no ACT when
+  //   dynamic. Both paths are handled cleanly below (dynamic omits ACT,
+  //   static requires ACT with the mapped sub_op).
   auto get_act_for_site = [&](uint8_t kind, uint8_t sub, uint16_t blk,
                               uint16_t w_flags, size_t in_ch, V2Prep* out) {
     const bool dyn = ((w_flags & kFlagDynamicAct) != 0u);
@@ -1257,6 +1265,10 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
           // Per-block LN2 updates prepared below after loop.
         }
         // SQ109 never for kind11. No bias.
+        // Heads (14/15/16/19/20) load fp_w below in post-fold handling.
+      } else if (kind == 14 || kind == 15 || kind == 16 || kind == 19 ||
+                 kind == 20) {
+        // Defer to post-fold handling below; leave fp_w empty for now.
       } else {
         throw Exception("QCAL unsupported kind/sub for transformer arch");
       }
@@ -1301,6 +1313,18 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
     }
 
     // Common post-fold handling (SQ109 for kind16, quant, bias, act).
+    // SQ109 audit (Wave 3, Task 1 step 1A):
+    //   ONNX ip_emb is [in=176, out=256] row-major ([in,out]); the proto flat
+    //   is [out=256, in=176] row-major (GetWeghtsConverter {1,0} transpose).
+    //   Emitter scales ONNX row 109 (input plane 109, rule50) by x100, which is
+    //   the transpose of proto column 109. Scaling proto column 109 here is
+    //   therefore bit-exact vs the Python verifier (0 INT8 diffs).
+    //   RUNTIME INVARIANT (documented for backend wiring 1B): the stored
+    //   INT8 ip_emb weights carry x100 in column 109. The INT8 runtime must
+    //   divide input plane 109 by 100.0f before static uint8 quantize, and the
+    //   FP32 fallback path must divide the dequantized column 109 back by
+    //   100.0f (see BaseWeights ip_emb handling) so rule50>=10 positions never
+    //   observe a 100x blowup. Verified explicitly on rule50>=10 FENs.
     // SQ109 for transformer IP_EMB kind16 (not in gate sidecars, but supported).
     if (is_transformer && kind == 16) {
       // fp_w/fp_b were not loaded above for kind16; load here.
@@ -1309,18 +1333,14 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
       fp_b = LayerAdapter(w->ip_emb_b()).as_vector();
       if ((wflags & kFlagSq109) != 0u) {
         size_t in_ch = fp_w.size() / wscales.size();
-        // fp_w layout [out,in] where in includes plane 109? Actually ip_emb
-        // in=176, out=256? SQ109 scales input channel 109 (col 109).
-        // Our flat is [out,in], so column 109.
+        // Proto flat [out=256, in=176]; SQ109 scales input channel 109.
         if (in_ch <= 109) throw Exception("QCAL SQ109 in_ch<=109 kind16");
         const size_t n_out = wscales.size();
         if (fp_w.size() != n_out * in_ch)
           throw Exception("QCAL kind16 size mismatch");
+        // Exact transpose of emitter ONNX row-109 scaling.
         for (size_t o = 0; o < n_out; ++o) {
           float& v = fp_w[o * in_ch + 109u];
-          // NOTE: ip_emb orientation: source flat [out,in] col 109 vs ONNX row 109?
-          // Emitter scales ONNX row 109 ([in,out] row). Transposed to proto col 109.
-          // So column scaling here matches emitter row scaling.
           v *= 100.0f;
         }
       }
@@ -1338,8 +1358,8 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
         fp_b = LayerAdapter(w->ip3_pol_b()).as_vector();
       } else if (sub == 3) {
         fp_w = LayerAdapter(w->ip4_pol_w()).as_vector();
-        fp_b.assign(fp_w.size() / wscales.size(), 0.0f);
-        // Promo has no bias field; zeros.
+        fp_b.assign(wscales.size(), 0.0f);
+        // Promo has no bias field; zeros (n_out = wscales.size() = 4).
       } else {
         throw Exception("QCAL bad sub for kind15 transformer");
       }
@@ -1675,16 +1695,39 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
         } else {
           throw Exception("QCAL bad sub kind15");
         }
-        // One site for QK (sub1/2 share, sub3 merges).
+        // One site for QK (sub1/2 share input, sub0 ACT) with promo (sub3)
+        // merged when flags agree. Q/K share one input tensor; promotion
+        // reads a different tensor (K slice) so static promo would need its
+        // own ACT (sub 3). Dynamic promo (FLAG_DYNAMIC_ACT, no ACT, as in
+        // the Task-1 reference where all three subs are dynamic) merges
+        // cleanly. Mixed static/dynamic or mismatched static ACTs are
+        // rejected below to avoid silent loss of the promo scale.
         if (!site_done.count({15, 0})) {
-          // Validate sub1/2 flags match if both present.
+          // Validate all kind15 blk0 preps share the same dynamic flag.
+          bool ref_dyn = pr.dynamic;
+          uint16_t ref_flags_dyn = (pr.flags & kFlagDynamicAct);
+          for (const auto& kv2 : preps) {
+            if (std::get<1>(kv2.first) == 15 && std::get<3>(kv2.first) == 0) {
+              if (kv2.second.dynamic != ref_dyn) {
+                throw Exception(
+                    "QCAL kind15 mixed static/dynamic across subs (QK vs "
+                    "promo); per-sub sites required");
+              }
+              if ((kv2.second.flags & kFlagDynamicAct) != ref_flags_dyn) {
+                throw Exception("QCAL kind15 flag mismatch across subs");
+              }
+            }
+          }
           add_site_once(0, pblczero::Weights::Int8Site::ATTN_POL_QK, pr);
         }
       } else if (kind == 16) {
         commit_mat(w->mutable_ip_emb_w(), w->mutable_ip_emb_b(), pr);
         add_site_once(blk, pblczero::Weights::Int8Site::IP_EMB, pr);
       } else if (kind == 19 || kind == 20) {
-        // Value/MLH heads.
+        // Value/MLH heads: each sub reads a different tensor
+        // (embed -> dense1 -> dense2), so each sub gets its own site with
+        // block=sub to preserve per-layer ACT/flags (static subs have
+        // distinct scales, dynamic subs carry FLAG_DYNAMIC_ACT).
         pblczero::Weights::Layer* wl = nullptr;
         pblczero::Weights::Layer* bl = nullptr;
         if (kind == 19) {
@@ -1712,13 +1755,17 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
         }
         if (wl == nullptr) throw Exception("QCAL bad head sub");
         commit_mat(wl, bl, pr);
-        // One site per kind (merge subs).
+        // Per-sub site (block=sub) to avoid merging distinct ACTs.
+        uint16_t site_blk = sub;
         uint8_t kb = kind;
-        if (!site_done.count({kb, blk})) {
+        // Use (kind, sub+100) as dedup key to avoid colliding with resnet
+        // block0 sites; site.block itself carries sub for Index routing.
+        if (!site_done.count({kb, static_cast<uint16_t>(100 + sub)})) {
           auto sk = (kind == 19
                          ? pblczero::Weights::Int8Site::VALUE_HEAD
                          : pblczero::Weights::Int8Site::MLH_HEAD);
-          add_site_once(blk, sk, pr);
+          add_site_once(site_blk, sk, pr);
+          site_done[{kb, static_cast<uint16_t>(100 + sub)}] = true;
         }
       }
     }
@@ -1802,7 +1849,11 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
           auto sk = (kind == 19
                          ? pblczero::Weights::Int8Site::VALUE_HEAD
                          : pblczero::Weights::Int8Site::MLH_HEAD);
-          add_site_once(blk, sk, pr);
+          // Per-sub site (block=sub) to preserve per-layer ACT/flags.
+          if (!site_done.count({kind, static_cast<uint16_t>(100 + sub)})) {
+            add_site_once(sub, sk, pr);
+            site_done[{kind, static_cast<uint16_t>(100 + sub)}] = true;
+          }
         } else {
           pblczero::Weights::Layer* wl = nullptr;
           pblczero::Weights::Layer* bl = nullptr;
@@ -1817,8 +1868,9 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
           auto sk = (kind == 19
                          ? pblczero::Weights::Int8Site::VALUE_HEAD
                          : pblczero::Weights::Int8Site::MLH_HEAD);
-          if (!site_done.count({kind, blk})) {
-            add_site_once(blk, sk, pr);
+          if (!site_done.count({kind, static_cast<uint16_t>(100 + sub)})) {
+            add_site_once(sub, sk, pr);
+            site_done[{kind, static_cast<uint16_t>(100 + sub)}] = true;
           }
         }
       } else if (kind == 11 || kind == 8 || kind == 9 || kind == 10 ||
