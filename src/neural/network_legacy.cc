@@ -996,6 +996,7 @@ BaseWeights::Smolgen::Smolgen(
   enable_mat(smolgen.dense2_w(), dense2_site, (base + ".dense2_w").c_str(),
              &dense2_w_i8, &dense2_w_scales, &dense2_dynamic_act,
              &dense2_act_scale, &dense2_act_zp, &has_dense2_int8);
+  has_int8 = has_compress_int8 && has_dense1_int8 && has_dense2_int8;
 }
 
 MultiHeadWeights::PolicyHead::PolicyHead(

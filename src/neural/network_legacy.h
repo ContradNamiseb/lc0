@@ -88,6 +88,8 @@ struct BaseWeights {
     bool has_compress_int8 = false;
     bool has_dense1_int8 = false;
     bool has_dense2_int8 = false;
+    // All three projections carry INT8 (static or dynamic).
+    bool has_int8 = false;
     std::vector<int8_t> compress_i8;
     std::vector<int8_t> dense1_w_i8;
     std::vector<int8_t> dense2_w_i8;

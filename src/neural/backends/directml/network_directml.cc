@@ -585,6 +585,9 @@ class DirectMlNetwork : public Network {
   DmlArena smolgen_arena_;
   uint64_t scratch_bytes_ = 0;
   uint64_t tensor_slot_bytes_ = 0;
+  // INT8 smolgen intermediates live in smolgen_arena_ after the max bias.
+  uint64_t smolgen_scratch_bytes_ = 0;
+  uint64_t smolgen_bias_bytes_ = 0;
 
   std::mutex eval_lock_;
   // Microseconds spent in the capture replay's VOLATILE rebind loop on the
@@ -828,6 +831,27 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   scratch_elems = std::max(
       {scratch_elems,
        2 * policy_head.ip2_pol_b.size() + 64,
+       // Dynamic-row INT8 policy GEMMs (QCALv2 attention-policy sites):
+       // per-token packed input (max(in_c, E)/4 words) + row scales.
+       (std::max(attn_body_ ? emb_size : (uint64_t)num_filters_,
+                 (uint64_t)policy_head.ip_pol_b.size()) /
+            4 +
+        1),
+       // Dynamic per-position INT8 policy convs: padded NHWC + pos scales.
+       (conv_policy_ && policy_head.policy1.has_int8 &&
+                policy_head.policy.has_int8
+            // Sized for the widest policy conv input (policy1 reads the
+            // tower, policy2 reads policy1's output).
+            ? (uint64_t)(100 *
+                             (std::max(
+                                 {num_filters_,
+                                  static_cast<int>(
+                                      policy_head.policy1.biases.size()),
+                                  static_cast<int>(
+                                      policy_head.policy.biases.size())}) /
+                              4) +
+                         64)
+            : (uint64_t)0),
        emb_size + 64 + 64 /* dense concat */,
        // Fused-LayerNorm temporaries. Splitting each encoder tail at its
        // LayerNorms (see LayerNormLayer) leaves two [tokens, C] buffers
@@ -917,18 +941,40 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   // Only the generated [N, H, 64, 64] attention bias crosses a dispatch
   // boundary now; the compress/dense1/dense2 intermediates live inside the
   // single Smolgen graph. Only one encoder's bias is live at a time, so this
-  // is a max over encoders, not a sum.
+  // is a max over encoders, not a sum. The dynamic-row INT8 path keeps its
+  // per-eval intermediates in the same arena after the max bias (same
+  // one-encoder-live argument).
   uint64_t smolgen_bytes = 0;
   for (const auto& enc : weights_.encoder) {
     if (!enc.mha.has_smolgen || enc.is_kda) continue;
     const uint64_t need = AlignUp((uint64_t)max_batch_size_ *
                                   weights_.encoder_head_count * 64 * 64 * elem);
     smolgen_bytes = std::max(smolgen_bytes, need);
+    if (file.weights().has_int8_calibration()) {
+      const auto& smol = enc.mha.smolgen;
+      const uint64_t E = emb;
+      const uint64_t Cc =
+          E != 0 ? smol.compress.size() / E : 0;
+      const uint64_t D1 = smol.dense1_b.size();
+      const uint64_t D2 = smol.dense2_b.size();
+      const uint64_t H = weights_.encoder_head_count;
+      if (E != 0 && Cc != 0 && D1 != 0 && D2 != 0 && H != 0) {
+        smolgen_scratch_bytes_ = std::max(
+            smolgen_scratch_bytes_,
+            EncoderBlock<DataType>::SmolgenInt8ScratchBytes(
+                max_batch_size_, static_cast<int>(H), static_cast<int>(E),
+                static_cast<int>(Cc), static_cast<int>(D1),
+                static_cast<int>(D2)));
+      }
+    }
   }
   // A zero-size committed resource is invalid; keep one aligned block so the
   // arena is always bindable even for nets without smolgen.
-  smolgen_arena_.Create(ctx_.device(), std::max<uint64_t>(smolgen_bytes, 256),
-                        "smolgen");
+  smolgen_arena_.Create(
+      ctx_.device(),
+      std::max<uint64_t>(smolgen_bytes + smolgen_scratch_bytes_, 256),
+      "smolgen");
+  smolgen_bias_bytes_ = smolgen_bytes;
 
   tensor_arena_.Create(ctx_.device(), tensor_arena_bytes, "tensors");
   scratch_arena_.Create(ctx_.device(), scratch_bytes_ * 2, "scratch");
@@ -999,6 +1045,12 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
         getLastLayer(), 64 * 64 + 8 * 24, true, kAttnPolicyMap, uploader);
     network_.emplace_back(std::move(policymap));
   } else {
+    // Conv-tower policy convs stay on the FP32 path: the dynamic per-position
+    // INT8 form (Dp4aPolicyConvLayer, retained in layers.{h,cc} for future
+    // nets) shows no ABBA win here (T74 qcalv2 3578 vs qcalv1 3624 NPS,
+    // -1.3% within run noise; the extra quantize dispatches cost more than
+    // INT8 saves at these shapes), while accuracy is at parity either way
+    // (T74 qcalv2 94.7% vs qcalv1 94.3% top1).
     auto policy1 = std::make_unique<ConvLayer<DataType>>(
         getLastLayer(), num_filters_, 8, 8, 3, true, act,
         policy_head.policy1.weights, policy_head.policy1.biases, uploader,
@@ -1011,7 +1063,7 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
         /*input_nhwc=*/ctx_.conv_nhwc(), /*output_nhwc=*/false);
     network_.emplace_back(std::move(policy2));
     auto policymap = std::make_unique<PolicyMapLayer<DataType>>(
-        getLastLayer(), 73 * 8 * 8, false, kConvPolicyMap, uploader);
+      getLastLayer(), 73 * 8 * 8, false, kConvPolicyMap, uploader);
     network_.emplace_back(std::move(policymap));
   }
   {
@@ -1575,6 +1627,7 @@ void DirectMlNetwork<DataType>::recordEvalInto(
   scope.rebind_sink = rebind_sink;
   scope.body_dumps = &body_dumps_;
   scope.profile_marks = ctx_.profile_heap() ? profile_marks : nullptr;
+  scope.set_smolgen_scratch_bytes(smolgen_bias_bytes_);
 
   // Stage-5 invariant (#835): graph compilation is a LOAD-TIME act only.
   // The constructor precompiles every ladder rung, and creating dml::Graph

@@ -78,6 +78,10 @@ ComPtr<ID3DBlob> CompileHlsl(
     const char* entry_point, bool fp16,
     const std::vector<std::pair<std::string, std::string>>& extra_defines = {});
 
+// DXC availability probe (dxcompiler.dll is loaded dynamically). Declared
+// here so network construction can gate the SM 6.4 DP4A paths on it.
+bool DxcAvailable();
+
 // Observability for the shader cache above. Counters are process-wide and
 // monotonic; Size()/Capacity() describe the bound.
 namespace shader_cache {
@@ -382,6 +386,31 @@ class ConvLayer : public BaseLayer<DataType> {
 class SeTailLayer;
 class Dp4aConv3x3Layer;
 
+// Dynamic per-position INT8 3x3 convolution for the convolution policy head
+// (QCALv2 POLICY_CONV sites): FP32 NCHW input -> dynamic per-position
+// quantized padded NHWC + dynamic conv -> FP32 NCHW output. One instance per
+// policy conv (policy1 with activation, policy without). FP32 only.
+template <typename DataType>
+class Dp4aPolicyConvLayer : public BaseLayer<DataType> {
+ public:
+  Dp4aPolicyConvLayer(BaseLayer<DataType>* ip, int cin, int cout,
+                      ActivationFunction activation,
+                      const BaseWeights::ConvBlock& conv,
+                      DmlWeightUploader& uploader, DmlDeviceContext& ctx);
+  void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
+            size_t scratch_size, DmlExecScope& scope) override;
+  void EnsureCompiled(int N, DmlExecScope& scope) override {}
+  const char* DebugName() const override { return "dp4a-policy-conv"; }
+  bool CompiledForBatch(int N) const override { return true; }
+
+ private:
+  int cin_;
+  int cout_;
+  ActivationFunction act_;
+  DmlPtr weights_i8_, sb_;
+  std::unique_ptr<Dp4aConv3x3Layer> conv_;
+};
+
 // One SE-ResNet block: conv1 + act, conv2, optional squeeze-excite, then
 // act(h2 + x). Mirrors the SYCL/CUDA ResidualBlock as one fused graph.
 template <typename DataType>
@@ -508,7 +537,13 @@ class EncoderBlock {
                int max_batch_size, ActivationFunction smolgen_act,
                ActivationFunction ffn_act, float default_eps,
                const std::vector<int>& kda_directions, DmlDeviceContext& ctx,
-               bool fp16);
+               bool fp16, DmlPtr smolgen_global_w_i8 = DmlPtr(),
+               DmlPtr smolgen_global_sb = DmlPtr(), int smolgen_global_k = 0);
+
+  // Max per-eval scratch for EvalSmolgenInt8 at batch Bmax (same carve order
+  // as the Eval; keep in sync).
+  static uint64_t SmolgenInt8ScratchBytes(int Bmax, int H, int E, int Cc,
+                                          int D1, int D2);
 
   // in_out_tensor is updated in place (input on entry, output on exit), like
   // the SYCL EncoderBlock::Eval; scratch/buffer1/buffer2 are scratch.
@@ -528,7 +563,8 @@ class EncoderBlock {
     }
     if (dp4a_int8_) {
       return mha_attn_compiled_.count(N) &&
-             (!has_smolgen_ || mha_smolgen_compiled_.count(N));
+             (!has_smolgen_ || smolgen_dp4a_ ||
+              mha_smolgen_compiled_.count(N));
     }
     return mha_qkv_compiled_.count(N) && mha_attn_compiled_.count(N) &&
            mha_tail1_compiled_.count(N) && mha_tail2_compiled_.count(N) &&
@@ -544,6 +580,7 @@ class EncoderBlock {
   void BuildSmolgen(int N, DmlExecScope& scope);
   void BuildMhaAttn(int N, DmlExecScope& scope);
   void BuildMhaTails(int N, DmlExecScope& scope);
+  void EvalSmolgenInt8(int N, DmlPtr input, DmlExecScope& scope);
 
   void EvalKda(int N, DmlPtr in_out_tensor, DmlPtr scratch, DmlPtr buffer1,
                DmlPtr buffer2, DmlPtr ln_scratch, DmlExecScope& scope);
@@ -570,12 +607,20 @@ class EncoderBlock {
   DmlPtr kda_local_conv_w_, kda_local_conv_b_;
   DmlPtr kda_direction_order_;
 
-  // Smolgen weights.
-  DmlPtr smol_compress_, smol_dense1_w_, smol_dense1_b_;
-  DmlPtr smol_dense2_w_, smol_dense2_b_;
-  DmlPtr smol_ln1_gammas_, smol_ln1_betas_, smol_ln2_gammas_, smol_ln2_betas_;
-  DmlPtr smolgen_global_;
-  int smolgen_global_size_ = 0;
+   // Smolgen weights.
+   DmlPtr smol_compress_, smol_dense1_w_, smol_dense1_b_;
+   DmlPtr smol_dense2_w_, smol_dense2_b_;
+   DmlPtr smol_ln1_gammas_, smol_ln1_betas_, smol_ln2_gammas_, smol_ln2_betas_;
+   DmlPtr smolgen_global_;
+   int smolgen_global_size_ = 0;
+   // Optional dynamic-row INT8 smolgen path (QCALv2 smolgen sites): the four
+   // MLP GEMMs run on Dp4aGemmLayer with runtime per-row scales.
+   bool smolgen_dp4a_ = false;
+   DmlPtr smol_compress_w_i8_, smol_compress_sb_;
+   DmlPtr smol_dense1_w_i8_, smol_dense1_sb_;
+   DmlPtr smol_dense2_w_i8_, smol_dense2_sb_;
+   DmlPtr smolgen_global_w_i8_, smolgen_global_sb_;
+   int smolgen_global_k_ = 0;
 
   int embedding_op_size_;
   int encoder_heads_;
@@ -660,7 +705,8 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "attention-policy-head"; }
   bool CompiledForBatch(int N) const override {
-    if (!compiled_.count(N) || !compiled_.count(-N - 1)) return false;
+    if (!compiled_.count(-N - 1)) return false;
+    if (!attn_pol_dp4a_ && !compiled_.count(N)) return false;
     for (const auto& enc : encoder_weights_) {
       if (!enc->CompiledForBatch(N)) return false;
     }
@@ -679,6 +725,13 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   bool attention_body_;
   ActivationFunction act_;
   std::vector<std::unique_ptr<EncoderBlock<DataType>>> encoder_weights_;
+  // Optional dynamic-row INT8 path for the ip_pol/ip2_pol/ip3_pol GEMMs
+  // (QCALv2 attention-policy sites).
+  bool attn_pol_dp4a_ = false;
+  std::unique_ptr<class Dp4aGemmLayer> dp4a_gemm_;
+  DmlPtr ip_pol_w_i8_, ip_pol_sb_;
+  DmlPtr ip2_pol_w_i8_, ip2_pol_sb_;
+  DmlPtr ip3_pol_w_i8_, ip3_pol_sb_;
 
   ComPtr<ID3D12RootSignature> finalize_root_signature_;
   ComPtr<ID3D12PipelineState> finalize_pso_;
@@ -858,6 +911,10 @@ class Dp4aConv3x3Layer {
  public:
   Dp4aConv3x3Layer(ID3D12Device* device, uint32_t channels,
                    ActivationFunction activation);
+  // Generalized (Cin, Cout) form; channels == cin == cout preserves the
+  // legacy behavior exactly.
+  Dp4aConv3x3Layer(ID3D12Device* device, uint32_t cin, uint32_t cout,
+                   ActivationFunction activation);
 
   void RecordQuantize(ID3D12GraphicsCommandList* command_list, uint32_t batch,
                       DmlPtr src_nchw, DmlPtr dst_nhwc_i8, float inv_scale,
@@ -870,15 +927,35 @@ class Dp4aConv3x3Layer {
   void RecordConv2Float(ID3D12GraphicsCommandList* command_list, uint32_t batch,
                         DmlPtr src_nhwc_i8, DmlPtr weights_i8,
                         DmlPtr scale_bias, DmlPtr dst_nchw);
+  // Dynamic per-position path (QCALv2 dynamic sites): NCHW -> padded NHWC
+  // int8 + pos_scales[N * 64], then dynamic conv with per-tap scales.
+  void RecordQuantizeDynPos(ID3D12GraphicsCommandList* command_list,
+                            uint32_t batch, DmlPtr src_nchw,
+                            DmlPtr dst_nhwc_i8, DmlPtr pos_scales,
+                            uint32_t cin);
+  void RecordConvDynPosActFloat(ID3D12GraphicsCommandList* command_list,
+                                uint32_t batch, DmlPtr src_nhwc_i8,
+                                DmlPtr weights_i8, DmlPtr scale_bias,
+                                DmlPtr pos_scales, DmlPtr dst_nchw);
+  void RecordConvDynPosFloat(ID3D12GraphicsCommandList* command_list,
+                             uint32_t batch, DmlPtr src_nhwc_i8,
+                             DmlPtr weights_i8, DmlPtr scale_bias,
+                             DmlPtr pos_scales, DmlPtr dst_nchw);
 
  private:
-  uint32_t channels_ = 0;
+  uint32_t channels_ = 0;  // == cout: output channels, dispatch width.
+  uint32_t cin_ = 0;       // input channels, quantize width.
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12RootSignature> quant_root_signature_;
   ComPtr<ID3D12PipelineState> quant_pso_;
   ComPtr<ID3D12RootSignature> conv_root_signature_;
   ComPtr<ID3D12PipelineState> conv1_pso_;
   ComPtr<ID3D12PipelineState> conv2_pso_;
+  ComPtr<ID3D12RootSignature> dyn_quant_root_signature_;
+  ComPtr<ID3D12PipelineState> dyn_quant_pso_;
+  ComPtr<ID3D12RootSignature> dyn_conv_root_signature_;
+  ComPtr<ID3D12PipelineState> dyn_conv_act_pso_;
+  ComPtr<ID3D12PipelineState> dyn_conv_pso_;
 };
 
 // SM 6.4 DP4A INT8 GEMM dispatcher (shaders/dp4a_gemm.hlsl).
@@ -898,6 +975,22 @@ class Dp4aGemmLayer {
                             uint32_t N, uint32_t K, DmlPtr a_i8, DmlPtr w_i8,
                             DmlPtr scale_bias, DmlPtr out_i8,
                             float out_inv_scale, uint32_t out_zp);
+  // Dynamic per-row path (QCALv2 dynamic sites): symmetric per-row
+  // quantization with runtime row scales; out = acc * row_scale * w_scale
+  // (+ bias, + optional activation). Weights carry {w_scale, bias} only.
+  void RecordDynRowQuantize(ID3D12GraphicsCommandList* command_list, uint32_t M,
+                            uint32_t K, DmlPtr src_fp32, DmlPtr dst_i8,
+                            DmlPtr row_scales);
+  // NCHW variant: FP32 [N, CIN, 8, 8] -> packed [N*64, CIN/4] + scales[N*64].
+  // Same contract as RecordDynRowQuantize; only the source addressing is
+  // NCHW-strided (conv-tower attention-policy embedding input).
+  void RecordDynRowQuantizeNchw(ID3D12GraphicsCommandList* command_list,
+                                uint32_t N, uint32_t CIN, DmlPtr src_nchw,
+                                DmlPtr dst_i8, DmlPtr row_scales);
+  void RecordGemmDynRowFp32(ID3D12GraphicsCommandList* command_list, uint32_t M,
+                            uint32_t N, uint32_t K, DmlPtr a_i8, DmlPtr w_i8,
+                            DmlPtr scale_bias, DmlPtr row_scales,
+                            DmlPtr out_fp32, bool with_act);
 
  private:
   ComPtr<ID3D12Device> device_;
@@ -906,6 +999,12 @@ class Dp4aGemmLayer {
   ComPtr<ID3D12RootSignature> gemm_root_signature_;
   ComPtr<ID3D12PipelineState> gemm_fp32_pso_;
   ComPtr<ID3D12PipelineState> gemm_act_requant_pso_;
+  ComPtr<ID3D12RootSignature> dyn_quant_root_signature_;
+  ComPtr<ID3D12PipelineState> dyn_quant_pso_;
+  ComPtr<ID3D12PipelineState> dyn_quant_nchw_pso_;
+  ComPtr<ID3D12RootSignature> dyn_gemm_root_signature_;
+  ComPtr<ID3D12PipelineState> gemm_dyn_row_pso_;
+  ComPtr<ID3D12PipelineState> gemm_dyn_row_pure_pso_;
 };
 
 // Fused layer normalization (shaders/layer_norm.hlsl):

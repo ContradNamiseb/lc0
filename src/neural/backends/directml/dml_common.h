@@ -691,6 +691,13 @@ class DmlExecScope {
   // temporary would land on top of it. Only one encoder's bias is live at a
   // time, so a fixed single-tensor region in a dedicated arena is enough.
   DmlPtr SmolgenBase() const { return DmlPtr(smolgen_arena_->resource(), 0); }
+  // Base of the per-eval smolgen INT8 scratch region, after the max-bias
+  // reservation. Only live during a smolgen dispatch (like the bias, only one
+  // encoder's scratch is live at a time).
+  void set_smolgen_scratch_bytes(uint64_t bytes) { smolgen_scratch_bytes_ = bytes; }
+  DmlPtr SmolgenScratch() const {
+    return DmlPtr(smolgen_arena_->resource(), smolgen_scratch_bytes_);
+  }
 
   DmlPtr TakeTransient(uint64_t bytes) {
     DmlArena* arena = transient_arena_;
@@ -713,6 +720,7 @@ class DmlExecScope {
   DmlArena* smolgen_arena_;
   const std::vector<DmlArena*>* transient_ring_ = nullptr;
   size_t ring_cursor_ = 0;
+  uint64_t smolgen_scratch_bytes_ = 0;
 };
 
 inline void ProfileStage(std::string_view stage, DmlExecScope& scope) {
