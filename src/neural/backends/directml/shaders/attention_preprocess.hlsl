@@ -36,6 +36,9 @@ cbuffer PreprocessConstants : register(b0) {
   uint encoding_size;
   uint total_channels;    // input_size + encoding_size (modes 0/1)
   uint enc_batch_stride;  // only used by mode 1
+  uint sq109;             // 1 = divide input plane 109 by 100 (INT8 SQ109)
+  uint pad_extra;         // trailing zero channels appended (K % 32 pad)
+  uint pad2;
 };
 
 // agora thread 19 RR2/P2 step S1: input_buf/encoding_buf move from raw SRV
@@ -67,10 +70,13 @@ void AttentionPreprocess(uint3 tid : SV_GroupThreadID,
     return;
   }
 
-  for (uint c = tid.x; c < total_channels; c += 64) {
+  for (uint c = tid.x; c < total_channels + pad_extra; c += 64) {
     INPUT_TYPE value;
-    if (c < input_size) {
+    if (c >= total_channels) {
+      value = (INPUT_TYPE)0.0f;
+    } else if (c < input_size) {
       value = (INPUT_TYPE)input_buf[n * input_size * 64 + c * 64 + sq];
+      if (sq109 != 0u && c == 109u) value *= (INPUT_TYPE)0.01f;
     } else {
       const uint ch = c - input_size;
       if (mode == 1) {
@@ -79,6 +85,6 @@ void AttentionPreprocess(uint3 tid : SV_GroupThreadID,
         value = encoding_buf[64 * sq + ch];
       }
     }
-    output_buf[n * 64 * total_channels + sq * total_channels + c] = value;
+    output_buf[n * 64 * (total_channels + pad_extra) + sq * (total_channels + pad_extra) + c] = value;
   }
 }

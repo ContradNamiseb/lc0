@@ -837,6 +837,16 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
                  (uint64_t)policy_head.ip_pol_b.size()) /
             4 +
         1),
+       // Promotion INT8 GEMM (ip4_pol P3d) plus the wq/wk/scores and dyn
+       // regions it follows in scratch: all three are simultaneously live,
+       // so this term covers their sum per token (the max above only holds
+       // the largest single region).
+       (2 * (uint64_t)policy_head.ip2_pol_b.size() + 64 +
+        (std::max(attn_body_ ? emb_size : (uint64_t)num_filters_,
+                  (uint64_t)policy_head.ip_pol_b.size()) /
+             4 +
+         1) +
+        ((uint64_t)policy_head.ip2_pol_b.size() / 4 + 1 + 4)),
        // Dynamic per-position INT8 policy convs: padded NHWC + pos scales.
        (conv_policy_ && policy_head.policy1.has_int8 &&
                 policy_head.policy.has_int8
@@ -1068,16 +1078,36 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
   }
   {
     auto head = std::make_unique<ValueHead<DataType>>(
-        encoder_last_, value_head, uploader, attn_body_, wdl_, act);
+        encoder_last_, value_head, uploader, attn_body_, wdl_, act, ctx_,
+        fp16);
     network_.emplace_back(std::move(head));
   }
   if (moves_left_) {
+    // T1 W8A8 INT8 payload for the MLH head (kind 20); null keeps FP32.
+    MlhInt8 mlh_int8;
+    mlh_int8.has_w0 = weights_.has_ip_mov_int8;
+    mlh_int8.has_w1 = weights_.has_ip1_mov_int8;
+    mlh_int8.has_w2 = weights_.has_ip2_mov_int8;
+    mlh_int8.w0_i8 = weights_.ip_mov_w_i8;
+    mlh_int8.w1_i8 = weights_.ip1_mov_w_i8;
+    mlh_int8.w2_i8 = weights_.ip2_mov_w_i8;
+    mlh_int8.w0_scales = weights_.ip_mov_w_scales;
+    mlh_int8.w1_scales = weights_.ip1_mov_w_scales;
+    mlh_int8.w2_scales = weights_.ip2_mov_w_scales;
+    mlh_int8.w0_act_scale = weights_.ip_mov_act_scale;
+    mlh_int8.w0_act_zp = weights_.ip_mov_act_zp;
+    mlh_int8.w1_act_scale = weights_.ip1_mov_act_scale;
+    mlh_int8.w1_act_zp = weights_.ip1_mov_act_zp;
+    mlh_int8.w0_dynamic = weights_.ip_mov_dynamic_act;
+    mlh_int8.w1_dynamic = weights_.ip1_mov_dynamic_act;
+    mlh_int8.w2_dynamic = weights_.ip2_mov_dynamic_act;
     // One graph for the whole chain; as three layers it was three dispatches
     // per eval, and batch-1 eval time is dispatch-latency-bound.
     auto mlh = std::make_unique<MovesLeftHead<DataType>>(
         encoder_last_, weights_.moves_left, attn_body_, weights_.ip_mov_w,
         weights_.ip_mov_b, weights_.ip1_mov_w, weights_.ip1_mov_b,
-        weights_.ip2_mov_w, weights_.ip2_mov_b, uploader, act);
+        weights_.ip2_mov_w, weights_.ip2_mov_b, uploader, act, ctx_, fp16,
+        &mlh_int8);
     network_.emplace_back(std::move(mlh));
   }
 

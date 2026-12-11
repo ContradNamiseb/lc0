@@ -1634,7 +1634,7 @@ static_assert(sizeof(PreprocessConstants) % 4 == 0);
 
 struct PolicyFinalizeConstants {
   uint32_t key_width;
-  uint32_t pad0;
+  uint32_t use_promo;
   uint32_t pad1;
   uint32_t pad2;
 };
@@ -2221,6 +2221,9 @@ Dp4aGemmLayer::Dp4aGemmLayer(ID3D12Device* device,
   ComPtr<ID3DBlob> dyn_pure_shader = CompileHlslSm64(
       kDp4aGemmShaderSource, sizeof(kDp4aGemmShaderSource) - 1,
       "dp4a_gemm.hlsl", "Dp4aGemmDynRowFp32", {});
+  ComPtr<ID3DBlob> static_act_shader = CompileHlslSm64(
+      kDp4aGemmShaderSource, sizeof(kDp4aGemmShaderSource) - 1,
+      "dp4a_gemm.hlsl", "Dp4aGemmStaticActFp32", act_defines);
   // NCHW variant of the dynamic row quantizer for the conv-tower
   // attention-policy embedding (the head input is NCHW there, while the GEMM
   // core consumes dense [T, K] rows). Same root layout, different entry.
@@ -2256,6 +2259,9 @@ Dp4aGemmLayer::Dp4aGemmLayer(ID3D12Device* device,
                                        dyn_shader.Get());
   gemm_dyn_row_pure_pso_ = CreateComputePso(
       device_.Get(), dyn_gemm_root_signature_.Get(), dyn_pure_shader.Get());
+  gemm_static_act_pso_ = CreateComputePso(device_.Get(),
+                                          gemm_root_signature_.Get(),
+                                          static_act_shader.Get());
 }
 
 void Dp4aGemmLayer::RecordQuantize(ID3D12GraphicsCommandList* command_list,
@@ -2362,8 +2368,7 @@ void Dp4aGemmLayer::RecordDynRowQuantizeNchw(
 void Dp4aGemmLayer::RecordGemmDynRowFp32(
     ID3D12GraphicsCommandList* command_list, uint32_t M, uint32_t N, uint32_t K,
     DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias, DmlPtr row_scales,
-    DmlPtr out_fp32, bool with_act) {
-  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
+    DmlPtr out_fp32, bool with_act) {  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
   command_list->SetComputeRootSignature(dyn_gemm_root_signature_.Get());
   command_list->SetPipelineState(with_act ? gemm_dyn_row_pso_.Get()
                                           : gemm_dyn_row_pure_pso_.Get());
@@ -2374,6 +2379,25 @@ void Dp4aGemmLayer::RecordGemmDynRowFp32(
   command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(4, out_fp32.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(5, row_scales.GpuVA());
+  command_list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aGemmLayer::RecordGemmStaticActFp32(
+    ID3D12GraphicsCommandList* command_list, uint32_t M, uint32_t N, uint32_t K,
+    DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias, DmlPtr out_fp32) {
+  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
+  command_list->SetComputeRootSignature(gemm_root_signature_.Get());
+  command_list->SetPipelineState(gemm_static_act_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0, sizeof(Dp4aGemmConstants) / 4,
+                                              &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, a_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, w_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, out_fp32.GpuVA());
   command_list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1);
 
   D3D12_RESOURCE_BARRIER barrier = {};
@@ -3013,6 +3037,54 @@ void PackGemmDynRowInt8(const std::vector<int8_t>& w_i8,
   *out_sb = uploader.AddRaw(sb.data(), sb.size() * sizeof(float));
 }
 
+// Static W8A8 GEMM packing for T1 head GEMMs (QCALv2 static sites): signed
+// int8 weights repacked to [K/4, N] words with the blas-int8 (128 - zp)
+// correction folded into SB[n] = {act_scale * w_scale[n],
+// bias[n] + act_scale * w_scale[n] * (128 - zp) * sum_w[n]}. K padding with
+// zeros (pad_k >= K, pad_k % 32 == 0) keeps the K % 32 GEMM contract for
+// narrow inputs such as ip_emb (K = 176 -> 192); padded lanes read zero
+// weights and contribute nothing.
+void PackGemmStaticInt8ForHead(const std::vector<int8_t>& w_i8,
+                               const std::vector<float>& w_scales,
+                               const std::vector<float>* bias, size_t N_out,
+                               size_t K, size_t pad_k, float act_scale,
+                               uint8_t act_zp, DmlWeightUploader& uploader,
+                               DmlPtr* out_w, DmlPtr* out_sb,
+                               float* out_inv_scale, uint32_t* out_zp) {
+  const size_t K4 = pad_k / 4;
+  std::vector<uint32_t> packed(K4 * N_out, 0u);
+  std::vector<float> sb(N_out * 2);
+  for (size_t n = 0; n < N_out; ++n) {
+    int64_t sum_w = 0;
+    const int8_t* row = w_i8.data() + n * K;
+    for (size_t k4 = 0; k4 < K / 4; ++k4) {
+      const int8_t b0 = row[k4 * 4 + 0];
+      const int8_t b1 = row[k4 * 4 + 1];
+      const int8_t b2 = row[k4 * 4 + 2];
+      const int8_t b3 = row[k4 * 4 + 3];
+      sum_w += b0 + b1 + b2 + b3;
+      packed[k4 * N_out + n] =
+          static_cast<uint32_t>(static_cast<uint8_t>(b0)) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(b2)) << 16) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 24);
+    }
+    const double comb =
+        static_cast<double>(act_scale) * static_cast<double>(w_scales[n]);
+    const double b_val =
+        (bias != nullptr && n < bias->size()) ? static_cast<double>((*bias)[n])
+                                              : 0.0;
+    const double corr = comb * (128.0 - static_cast<double>(act_zp)) *
+                        static_cast<double>(sum_w);
+    sb[2 * n + 0] = static_cast<float>(comb);
+    sb[2 * n + 1] = static_cast<float>(b_val + corr);
+  }
+  *out_w = uploader.AddRaw(packed.data(), packed.size() * sizeof(uint32_t));
+  *out_sb = uploader.AddRaw(sb.data(), sb.size() * sizeof(float));
+  *out_inv_scale = 1.0f / act_scale;
+  *out_zp = act_zp;
+}
+
 }  // namespace
 
 template <typename DataType>
@@ -3284,6 +3356,38 @@ AttentionBody<DataType>::AttentionBody(
   ip_emb_w_ = uploader.Add(weights.ip_emb_w);
   ip_emb_b_ = uploader.Add(weights.ip_emb_b);
 
+  // Static W8A8 INT8 for the ip_emb GEMM (QCALv2 kind 16, T1 P3c). Only for
+  // PE_DENSE attention-body nets without gating: the preprocess kernel
+  // divides plane 109 by 100 (SQ109) and pads K to a multiple of 32, the
+  // static-act GEMM applies the embedding activation, and a tail graph does
+  // LN+FFN from the GEMM output. The FP32 site column-109 divide-back in the
+  // loader keeps the fallback exact.
+  if (is_pe_dense_embedding_ && !has_gating_ && !fp16 &&
+      ctx.dp4a_int8() && ctx.supports_sm64() && DxcAvailable() &&
+      weights.has_ip_emb_int8 && !weights.ip_emb_dynamic_act &&
+      !weights.ip_emb_w_i8.empty() && !weights.ip_emb_w_scales.empty()) {
+    const size_t n_out = weights.ip_emb_b.size();
+    const size_t k_in = (n_out != 0 && !weights.ip_emb_w_i8.empty())
+                            ? weights.ip_emb_w_i8.size() / n_out
+                            : 0;
+    const size_t pad_k = (k_in + 31) / 32 * 32;
+    if (n_out > 0 && n_out % 4 == 0 && k_in > 109 && pad_k > 0 &&
+        (pad_k % 32) == 0 && weights.ip_emb_w_i8.size() == n_out * k_in &&
+        weights.ip_emb_w_scales.size() == n_out) {
+      std::vector<float> no_bias;
+      PackGemmStaticInt8ForHead(
+          weights.ip_emb_w_i8, weights.ip_emb_w_scales, &no_bias, n_out, k_in,
+          pad_k, weights.ip_emb_act_scale, weights.ip_emb_act_zp, uploader,
+          &ip_emb_w_i8_, &ip_emb_sb_, &ip_emb_inv_scale_, &ip_emb_zp_);
+      ip_emb_k_ = static_cast<int>(pad_k);
+      ip_emb_pad_extra_ = static_cast<int>(pad_k - k_in);
+      ip_emb_sq109_ = weights.ip_emb_sq109;
+      dp4a_gemm_ = std::make_unique<Dp4aGemmLayer>(
+          ctx.device(), activations.default_activation);
+      ip_emb_dp4a_ = true;
+    }
+  }
+
   if (is_pe_dense_embedding_) {
     ip_emb_pre_w_ = uploader.Add(weights.ip_emb_preproc_w);
     ip_emb_pre_b_ = uploader.Add(weights.ip_emb_preproc_b);
@@ -3481,6 +3585,60 @@ void AttentionBody<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
           N, g.Compile({out}, {(uint64_t)tokens * embedding_op_size_ *
                                    sizeof(DataType)}));
     }
+    // INT8 tail (ip_emb P3c): LN + FFN from the static-act GEMM output. The
+    // GEMM already applied the embedding activation, so this LN uses NONE;
+    // gating is unsupported on the INT8 path (the ctor keeps FP32 then).
+    if (ip_emb_dp4a_ && !emb_tail_compiled_.count(N)) {
+      GraphFactory<DataType> tg(scope.ctx());
+      auto emb_in =
+          tg.Input({1, 1, tokens, (uint32_t)embedding_op_size_});
+      auto tb = tg.WeightChannel(ip_emb_b_, tokens,
+                                 (uint32_t)embedding_op_size_);
+      auto tln_g = tg.WeightChannel(ip_emb_ln_g_, tokens,
+                                    (uint32_t)embedding_op_size_);
+      auto tln_b = tg.WeightChannel(ip_emb_ln_b_, tokens,
+                                    (uint32_t)embedding_op_size_);
+      dml::Expression tpre = LayerNormExpr<DataType>(
+          emb_in, &tb, nullptr, tln_g, tln_b, 1.0f, 1e-3f, ACTIVATION_NONE);
+      auto tffn1_w = tg.Weight(
+          ip_emb_ffn_d1_w_,
+          {1, 1, static_cast<uint32_t>(embedding_ffn_dff_),
+           static_cast<uint32_t>(embedding_op_size_)});
+      auto tffn1_b = tg.WeightChannel(ip_emb_ffn_d1_b_, tokens,
+                                      static_cast<uint32_t>(embedding_ffn_dff_));
+      auto tf2w = tg.Weight(
+          ip_emb_ffn_d2_w_,
+          {1, 1, static_cast<uint32_t>(embedding_op_size_),
+           static_cast<uint32_t>(embedding_ffn_dff_)});
+      auto tffn2_b = tg.WeightChannel(ip_emb_ffn_d2_b_, tokens,
+                                      static_cast<uint32_t>(embedding_op_size_));
+      auto tffn_ln_g = tg.WeightChannel(ip_emb_ffn_ln_g_, tokens,
+                                        static_cast<uint32_t>(embedding_op_size_));
+      auto tffn_ln_b = tg.WeightChannel(ip_emb_ffn_ln_b_, tokens,
+                                        static_cast<uint32_t>(embedding_op_size_));
+      dml::Expression tffn1 = dml::Gemm(
+          tpre, tffn1_w, tffn1_b, DML_MATRIX_TRANSFORM_NONE,
+          DML_MATRIX_TRANSFORM_TRANSPOSE, 1.0f, 1.0f,
+          fuse_act ? TryFusedActivation(activations_.ffn_activation, true)
+                   : dml::FusedActivation::None());
+      if (fuse_act) {
+        tffn1 = ApplyRemainingActivation<DataType>(activations_.ffn_activation,
+                                                   tffn1, true);
+      } else {
+        tffn1 = ActivationExpr<DataType>(activations_.ffn_activation, tffn1);
+      }
+      dml::Expression tffn2 =
+          dml::Gemm(tffn1, tf2w, dml::NullOpt, DML_MATRIX_TRANSFORM_NONE,
+                    DML_MATRIX_TRANSFORM_TRANSPOSE);
+      const float talpha =
+          static_cast<float>(pow(2.0 * encoder_weights_.size(), -0.25));
+      dml::Expression tout = LayerNormExpr<DataType>(
+          tffn2, &tffn2_b, &tpre, tffn_ln_g, tffn_ln_b, talpha, 1e-3f,
+          ACTIVATION_NONE);
+      emb_tail_compiled_.emplace(
+          N, tg.Compile({tout}, {(uint64_t)tokens * embedding_op_size_ *
+                                     sizeof(DataType)}));
+    }
   } else {
     if (!compiled_.count(N)) {
       GraphFactory<DataType> g(scope.ctx());
@@ -3553,13 +3711,16 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
   auto record_preprocess = [&](uint32_t mode, uint32_t encoding_size,
                                uint32_t total_channels,
                                uint32_t enc_batch_stride, DmlPtr in,
-                               DmlPtr encoding, DmlPtr out) {
+                               DmlPtr encoding, DmlPtr out,
+                               uint32_t sq109 = 0, uint32_t pad_extra = 0) {
     PreprocessConstants constants{};
     constants.mode = mode;
     constants.input_size = input_size;
     constants.encoding_size = encoding_size;
     constants.total_channels = total_channels;
     constants.enc_batch_stride = enc_batch_stride;
+    constants.pad0 = sq109;
+    constants.pad1 = pad_extra;
     list->SetComputeRootSignature(preprocess_root_signature_.Get());
     list->SetPipelineState(preprocess_pso_.Get());
     list->SetComputeRoot32BitConstants(0, sizeof(PreprocessConstants) / 4,
@@ -3607,14 +3768,40 @@ void AttentionBody<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                          RequireCompiled(pre_compiled_, N, "PE_DENSE pre-gemm"),
                          pos_info, buffer2, buffer2, {pre_out});
 
-    record_preprocess(1, static_cast<uint32_t>(embedding_dense_size_),
-                      static_cast<uint32_t>(body_input_c),
-                      static_cast<uint32_t>(64 * embedding_dense_size_), input,
-                      pre_out, nhwc);
+    if (ip_emb_dp4a_) {
+      // PE_DENSE INT8 (ip_emb P3c): preprocess with SQ109 plane-109 /100 and
+      // K padding, static-uint8 quantize, static-act GEMM (embedding act),
+      // then the LN+FFN tail graph. nhwc/emb live in the scratch first half;
+      // the quant buffer reuses buffer1 (pre_out is dead after the concat).
+      const uint32_t padK = static_cast<uint32_t>(ip_emb_k_);
+      record_preprocess(1, static_cast<uint32_t>(embedding_dense_size_),
+                        static_cast<uint32_t>(body_input_c),
+                        static_cast<uint32_t>(64 * embedding_dense_size_), input,
+                        pre_out, nhwc, ip_emb_sq109_ ? 1u : 0u,
+                        static_cast<uint32_t>(ip_emb_pad_extra_));
+      DmlPtr q = buffer1;
+      DmlPtr emb =
+          nhwc + AlignUp((uint64_t)tokens * padK * sizeof(DataType));
+      dp4a_gemm_->RecordQuantize(scope.list(), tokens, padK, nhwc, q,
+                                 ip_emb_inv_scale_, ip_emb_zp_);
+      dp4a_gemm_->RecordGemmStaticActFp32(
+          scope.list(), tokens, static_cast<uint32_t>(embedding_op_size_),
+          padK, q, ip_emb_w_i8_, ip_emb_sb_, emb);
+      ProfileStage("emb_int8", scope);
+      DispatchOp<DataType>(
+          scope,
+          RequireCompiled(emb_tail_compiled_, N, "PE_DENSE emb tail"), emb,
+          buffer2, buffer2, {output});
+    } else {
+      record_preprocess(1, static_cast<uint32_t>(embedding_dense_size_),
+                        static_cast<uint32_t>(body_input_c),
+                        static_cast<uint32_t>(64 * embedding_dense_size_), input,
+                        pre_out, nhwc);
 
-    DispatchOp<DataType>(scope,
-                         RequireCompiled(compiled_, N, "PE_DENSE embedding"),
-                         nhwc, buffer2, buffer2, {output});
+      DispatchOp<DataType>(scope,
+                           RequireCompiled(compiled_, N, "PE_DENSE embedding"),
+                           nhwc, buffer2, buffer2, {output});
+    }
   }
   ProfileStage("embedding", scope);
 
@@ -5133,6 +5320,25 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
     }
   }
 
+  // Promotion GEMM (ip4_pol, kind 15 sub 3, T1 P3d): dynamic-row INT8,
+  // consumed by the finalize kernel's promo-buf path. No activation; the
+  // shared dp4a_gemm_ serves it (pure PSO when with_act=false).
+  if (!fp16 && ctx.dp4a_int8() && ctx.supports_sm64() && DxcAvailable() &&
+      weights.has_ip4_pol_int8) {
+    const size_t D = static_cast<size_t>(policy_d_model_);
+    if (D > 0 && (D % 4) == 0 && weights.ip4_pol_w_i8.size() == 4 * D &&
+        weights.ip4_pol_w_scales.size() == 4) {
+      PackGemmDynRowInt8(weights.ip4_pol_w_i8, weights.ip4_pol_w_scales,
+                         nullptr, 4, D, uploader, &ip4_pol_w_i8_,
+                         &ip4_pol_sb_);
+      if (!dp4a_gemm_) {
+        dp4a_gemm_ =
+            std::make_unique<Dp4aGemmLayer>(ctx.device(), ACTIVATION_NONE);
+      }
+      ip4_pol_dp4a_ = true;
+    }
+  }
+
   ComPtr<ID3DBlob> shader =
       CompileHlsl(kPolicyFinalizeShaderSource,
                   sizeof(kPolicyFinalizeShaderSource) - 1,
@@ -5146,7 +5352,7 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
   // also carries the FXC half-typed-StructuredBuffer-via-root-descriptor
   // fix for this kernel (6th-instance campaign, upstream of the RR2 pick).
   finalize_root_signature_ = CreateShaderRootSignature(
-      ctx.device(), sizeof(PolicyFinalizeConstants) / 4, 0, 4);
+      ctx.device(), sizeof(PolicyFinalizeConstants) / 4, 0, 5);
   finalize_pso_ = CreateComputePso(ctx.device(), finalize_root_signature_.Get(),
                                    shader.Get());
 
@@ -5307,6 +5513,14 @@ void AttentionPolicyHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                         elem);
   DmlPtr dyn_qe_scales =
       dyn_qe + AlignUp((uint64_t)tokens * (pol_qk / 4u) * 4u);
+  // Promotion GEMM scratch (ip4_pol dynamic-row): reuse-balanced carve after
+  // the dyn region; sized by the promo term in NetworkDirectML scratch_elems.
+  const uint32_t pol_qk_D = static_cast<uint32_t>(policy_d_model_);
+  DmlPtr promo_q =
+      dyn_qe_scales + AlignUp((uint64_t)tokens * (pol_qk / 4u) * 4u);
+  DmlPtr promo_sc =
+      promo_q + AlignUp((uint64_t)tokens * (pol_qk_D / 4u) * 4u);
+  DmlPtr promo_out = promo_sc + AlignUp((uint64_t)tokens * 4u);
   if (attn_pol_dp4a_) {
     // Conv-tower heads (e.g. T79) read NCHW [N, C, 8, 8] here, while the GEMM
     // core consumes dense [T, K] rows: quantize with the NCHW-strided entry.
@@ -5358,9 +5572,22 @@ void AttentionPolicyHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
         embedding, buffer1, buffer2, {wq, wk, scores});
   }
 
+  // Promotion INT8 GEMM (ip4_pol P3d): quantize wk + [T, D]x[D, 4] GEMM.
+  // wk is live in both the attn_pol and FP32 branches above; dyn_qe is free.
+  if (ip4_pol_dp4a_) {
+    const uint32_t pol_D = static_cast<uint32_t>(policy_d_model_);
+    dp4a_gemm_->RecordDynRowQuantize(scope.list(), tokens, pol_D, wk, promo_q,
+                                     promo_sc);
+    dp4a_gemm_->RecordGemmDynRowFp32(scope.list(), tokens, 4, pol_D, promo_q,
+                                     ip4_pol_w_i8_, ip4_pol_sb_, promo_sc,
+                                     promo_out, false);
+    ProfileStage("policy-promo", scope);
+  }
+
   {
     PolicyFinalizeConstants constants{};
     constants.key_width = policy_d_model_;
+    constants.use_promo = ip4_pol_dp4a_ ? 1u : 0u;
     list->SetComputeRootSignature(finalize_root_signature_.Get());
     list->SetPipelineState(finalize_pso_.Get());
     list->SetComputeRoot32BitConstants(0, sizeof(PolicyFinalizeConstants) / 4,
@@ -5371,6 +5598,11 @@ void AttentionPolicyHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
     list->SetComputeRootUnorderedAccessView(2, wk.GpuVA());
     list->SetComputeRootUnorderedAccessView(3, ip4_pol_w_.GpuVA());
     list->SetComputeRootUnorderedAccessView(4, output.GpuVA());
+    // Root 5 is the promo buffer (use_promo path); bind a valid address even
+    // on the FP32 fallback (null root descriptors remove the device).
+    list->SetComputeRootUnorderedAccessView(5,
+                                            (ip4_pol_dp4a_ ? promo_out : output)
+                                                .GpuVA());
     list->Dispatch(N, 1, 1);
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -5386,7 +5618,8 @@ template <typename DataType>
 ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
                                const MultiHeadWeights::ValueHead& weights,
                                DmlWeightUploader& uploader, bool attention_body,
-                               bool wdl, ActivationFunction act)
+                               bool wdl, ActivationFunction act,
+                               DmlDeviceContext& ctx, bool fp16)
     : BaseLayer<DataType>(wdl ? 3 : 1, 1, 1, ip),
       value_hidden_size_(static_cast<int>(weights.ip1_val_b.size())),
       attention_body_(attention_body),
@@ -5406,6 +5639,54 @@ ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
   ip1_val_b_ = uploader.Add(weights.ip1_val_b);
   ip2_val_w_ = uploader.Add(weights.ip2_val_w);
   ip2_val_b_ = uploader.Add(weights.ip2_val_b);
+
+  // T1 W8A8 INT8 (P3a static ip_val/ip1_val, P3d dynamic ip2_val). WDL and
+  // attention-body only: the classical tanh ip2 and the conv-tower 1x1 path
+  // stay FP32. Static biases fold into the SBs (the LN-free head has no
+  // downstream bias add); the dynamic tail carries its bias in its SB.
+  if (attention_body_ && wdl_ && !fp16 && ctx.dp4a_int8() &&
+      ctx.supports_sm64() && DxcAvailable() && weights.has_ip_val_int8 &&
+      !weights.ip_val_dynamic_act && weights.has_ip1_val_int8 &&
+      !weights.ip1_val_dynamic_act && weights.has_ip2_val_int8 &&
+      weights.ip2_val_dynamic_act) {
+    const size_t C = weights.ip_val_b.size();
+    const size_t H = weights.ip1_val_b.size();
+    const size_t N2 = weights.ip2_val_b.size();
+    const size_t K0 = (C != 0) ? weights.ip_val_w_i8.size() / C : 0;
+    const size_t K1 = (H != 0) ? weights.ip1_val_w_i8.size() / H : 0;
+    const size_t K2 = (N2 != 0) ? weights.ip2_val_w_i8.size() / N2 : 0;
+    const size_t d_model = static_cast<size_t>(this->input_->GetC());
+    const bool shapes_ok =
+        C > 0 && H > 0 && N2 == 3 && K0 == d_model && K1 == 64 * C &&
+        K2 == H && (K0 % 32) == 0 && (C % 4) == 0 && (K1 % 32) == 0 &&
+        (H % 4) == 0 && (K2 % 4) == 0 &&
+        weights.ip_val_w_i8.size() == C * K0 &&
+        weights.ip_val_w_scales.size() == C &&
+        weights.ip1_val_w_i8.size() == H * K1 &&
+        weights.ip1_val_w_scales.size() == H &&
+        weights.ip2_val_w_i8.size() == N2 * K2 &&
+        weights.ip2_val_w_scales.size() == N2;
+    if (shapes_ok) {
+      PackGemmStaticInt8ForHead(weights.ip_val_w_i8, weights.ip_val_w_scales,
+                                &weights.ip_val_b, C, K0, K0,
+                                weights.ip_val_act_scale, weights.ip_val_act_zp,
+                                uploader, &ip_val_w_i8_, &ip_val_sb_,
+                                &ip_val_inv_scale_, &ip_val_zp_);
+      PackGemmStaticInt8ForHead(weights.ip1_val_w_i8,
+                                weights.ip1_val_w_scales, &weights.ip1_val_b, H,
+                                K1, K1, weights.ip1_val_act_scale,
+                                weights.ip1_val_act_zp, uploader, &ip1_val_w_i8_,
+                                &ip1_val_sb_, &ip1_val_inv_scale_,
+                                &ip1_val_zp_);
+      PackGemmDynRowInt8(weights.ip2_val_w_i8, weights.ip2_val_w_scales,
+                         &weights.ip2_val_b, N2, K2, uploader, &ip2_val_w_i8_,
+                         &ip2_val_sb_);
+      dp4a_gemm_ = std::make_unique<Dp4aGemmLayer>(ctx.device(), act_);
+      dyn_gemm_ = std::make_unique<Dp4aGemmLayer>(ctx.device(),
+                                                 ACTIVATION_NONE);
+      val_dp4a_ = true;
+    }
+  }
 }
 
 template <typename DataType>
@@ -5483,6 +5764,39 @@ template <typename DataType>
 void ValueHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2,
                                DmlPtr scratch, size_t scratch_size,
                                DmlExecScope& scope) {
+  if (val_dp4a_) {
+    // T1 W8A8 INT8: static-act ip_val/ip1_val + dynamic-row ip2_val, all in
+    // the input2 tensor slot (no DML graphs on this path). The [T, C] emb
+    // reinterprets as [N, 64*C] row-major with no copy.
+    const uint32_t tokens = static_cast<uint32_t>(N) * 64u;
+    const uint32_t C = static_cast<uint32_t>(embedding_size_);
+    const uint32_t H = static_cast<uint32_t>(value_hidden_size_);
+    const uint32_t K0 = static_cast<uint32_t>(this->input_->GetC());
+    const uint32_t K1 = 64u * C;
+    const uint32_t N2 = wdl_ ? 3u : 1u;
+    DmlPtr q0 = input2;
+    DmlPtr emb = q0 + AlignUp((uint64_t)tokens * (K0 / 4u) * 4u);
+    DmlPtr q1 = emb + AlignUp((uint64_t)tokens * C * sizeof(float));
+    DmlPtr hidden = q1 + AlignUp((uint64_t)N * (K1 / 4u) * 4u);
+    DmlPtr q2 = hidden + AlignUp((uint64_t)N * H * sizeof(float));
+    DmlPtr sc2 = q2 + AlignUp((uint64_t)N * (H / 4u) * 4u);
+    dp4a_gemm_->RecordQuantize(scope.list(), tokens, K0, input, q0,
+                               ip_val_inv_scale_, ip_val_zp_);
+    dp4a_gemm_->RecordGemmStaticActFp32(scope.list(), tokens, C, K0, q0,
+                                        ip_val_w_i8_, ip_val_sb_, emb);
+    dp4a_gemm_->RecordQuantize(scope.list(), static_cast<uint32_t>(N), K1,
+                               emb, q1, ip1_val_inv_scale_, ip1_val_zp_);
+    dp4a_gemm_->RecordGemmStaticActFp32(scope.list(), static_cast<uint32_t>(N),
+                                        H, K1, q1, ip1_val_w_i8_, ip1_val_sb_,
+                                        hidden);
+    dyn_gemm_->RecordDynRowQuantize(scope.list(), static_cast<uint32_t>(N), H,
+                                    hidden, q2, sc2);
+    dyn_gemm_->RecordGemmDynRowFp32(scope.list(), static_cast<uint32_t>(N), N2,
+                                    H, q2, ip2_val_w_i8_, ip2_val_sb_, sc2,
+                                    output, false);
+    ProfileStage("value_int8", scope);
+    return;
+  }
     // Stage-5 invariant: load-time precompile owns graph creation; an
     // Eval-time miss throws by class name instead of compiling mid-list.
     DispatchOp<DataType>(scope,
@@ -5502,7 +5816,8 @@ MovesLeftHead<DataType>::MovesLeftHead(
     const std::vector<float>& ip_mov_b, const std::vector<float>& ip1_mov_w,
     const std::vector<float>& ip1_mov_b, const std::vector<float>& ip2_mov_w,
     const std::vector<float>& ip2_mov_b, DmlWeightUploader& uploader,
-    ActivationFunction act)
+    ActivationFunction act, DmlDeviceContext& ctx, bool fp16,
+    const MlhInt8* int8)
     : BaseLayer<DataType>(1, 1, 1, ip),
       attention_body_(attention_body),
       act_(act) {
@@ -5520,6 +5835,43 @@ MovesLeftHead<DataType>::MovesLeftHead(
   b1_ = uploader.Add(ip1_mov_b);
   w2_ = uploader.Add(ip2_mov_w);
   b2_ = uploader.Add(ip2_mov_b);
+
+  // T1 W8A8 INT8 (P3b static ip_mov/ip1_mov, P3d dynamic ip2_mov RELU).
+  // Attention-body only; the conv-tower 1x1 path stays FP32.
+  if (attention_body_ && int8 != nullptr && !fp16 && ctx.dp4a_int8() &&
+      ctx.supports_sm64() && DxcAvailable() && int8->has_w0 &&
+      !int8->w0_dynamic && int8->has_w1 && !int8->w1_dynamic &&
+      int8->has_w2 && int8->w2_dynamic) {
+    const size_t Cmov = ip_mov_b.size();
+    const size_t H = ip1_mov_b.size();
+    const size_t K0 = (Cmov != 0) ? int8->w0_i8.size() / Cmov : 0;
+    const size_t K1 = (H != 0) ? int8->w1_i8.size() / H : 0;
+    const size_t K2 = !int8->w2_i8.empty() ? int8->w2_i8.size() : 0;
+    const size_t d_model = static_cast<size_t>(this->input_->GetC());
+    const bool shapes_ok =
+        Cmov > 0 && H > 0 && K0 == d_model && K1 == 64 * Cmov && K2 == H &&
+        (K0 % 32) == 0 && (Cmov % 4) == 0 && (K1 % 32) == 0 && (H % 4) == 0 &&
+        (K2 % 4) == 0 && int8->w0_i8.size() == Cmov * K0 &&
+        int8->w0_scales.size() == Cmov && int8->w1_i8.size() == H * K1 &&
+        int8->w1_scales.size() == H && int8->w2_i8.size() == K2 &&
+        int8->w2_scales.size() == 1;
+    if (shapes_ok) {
+      PackGemmStaticInt8ForHead(int8->w0_i8, int8->w0_scales, &ip_mov_b, Cmov,
+                                K0, K0, int8->w0_act_scale, int8->w0_act_zp,
+                                uploader, &w0_w_i8_, &w0_sb_, &w0_inv_scale_,
+                                &w0_zp_);
+      PackGemmStaticInt8ForHead(int8->w1_i8, int8->w1_scales, &ip1_mov_b, H, K1,
+                                K1, int8->w1_act_scale, int8->w1_act_zp,
+                                uploader, &w1_w_i8_, &w1_sb_, &w1_inv_scale_,
+                                &w1_zp_);
+      PackGemmDynRowInt8(int8->w2_i8, int8->w2_scales, &ip2_mov_b, 1, K2,
+                         uploader, &w2_w_i8_, &w2_sb_);
+      dp4a_gemm_ = std::make_unique<Dp4aGemmLayer>(ctx.device(), act_);
+      relu_gemm_ =
+          std::make_unique<Dp4aGemmLayer>(ctx.device(), ACTIVATION_RELU);
+      mlh_dp4a_ = true;
+    }
+  }
 }
 
 template <typename DataType>
@@ -5593,6 +5945,37 @@ template <typename DataType>
 void MovesLeftHead<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                    DmlPtr input2, DmlPtr scratch,
                                    size_t scratch_size, DmlExecScope& scope) {
+  if (mlh_dp4a_) {
+    // T1 W8A8 INT8: static-act ip_mov/ip1_mov + dynamic-row ip2_mov (RELU),
+    // all in the input2 tensor slot. The [T, Cmov] mov reinterprets as
+    // [N, 64*Cmov] row-major with no copy.
+    const uint32_t tokens = static_cast<uint32_t>(N) * 64u;
+    const uint32_t Cmov = static_cast<uint32_t>(embedding_size_);
+    const uint32_t H = static_cast<uint32_t>(hidden_size_);
+    const uint32_t K0 = static_cast<uint32_t>(this->input_->GetC());
+    const uint32_t K1 = 64u * Cmov;
+    DmlPtr q0 = input2;
+    DmlPtr mov = q0 + AlignUp((uint64_t)tokens * (K0 / 4u) * 4u);
+    DmlPtr q1 = mov + AlignUp((uint64_t)tokens * Cmov * sizeof(float));
+    DmlPtr hidden = q1 + AlignUp((uint64_t)N * (K1 / 4u) * 4u);
+    DmlPtr q2 = hidden + AlignUp((uint64_t)N * H * sizeof(float));
+    DmlPtr sc2 = q2 + AlignUp((uint64_t)N * (H / 4u) * 4u);
+    dp4a_gemm_->RecordQuantize(scope.list(), tokens, K0, input, q0,
+                               w0_inv_scale_, w0_zp_);
+    dp4a_gemm_->RecordGemmStaticActFp32(scope.list(), tokens, Cmov, K0, q0,
+                                        w0_w_i8_, w0_sb_, mov);
+    dp4a_gemm_->RecordQuantize(scope.list(), static_cast<uint32_t>(N), K1,
+                               mov, q1, w1_inv_scale_, w1_zp_);
+    dp4a_gemm_->RecordGemmStaticActFp32(scope.list(), static_cast<uint32_t>(N),
+                                        H, K1, q1, w1_w_i8_, w1_sb_, hidden);
+    relu_gemm_->RecordDynRowQuantize(scope.list(), static_cast<uint32_t>(N),
+                                     H, hidden, q2, sc2);
+    relu_gemm_->RecordGemmDynRowFp32(scope.list(), static_cast<uint32_t>(N), 1,
+                                     H, q2, w2_w_i8_, w2_sb_, sc2, output,
+                                     true);
+    ProfileStage("mlh_int8", scope);
+    return;
+  }
     DispatchOp<DataType>(scope,
                          RequireCompiled(compiled_, N, DebugName()),
                          input, input2,

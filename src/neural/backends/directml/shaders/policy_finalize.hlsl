@@ -21,6 +21,9 @@
 
 cbuffer PolicyFinalizeConstants : register(b0) {
   uint key_width;  // C (policy d_model)
+  uint use_promo;  // 1 = read promo_buf ([T, 4] INT8-GEMM output) not dots
+  uint pad1;
+  uint pad2;
 };
 
 // agora thread 19 RR2/P2 step S5: scores_buf/keys_buf/ppo_buf move from raw
@@ -34,6 +37,9 @@ RWStructuredBuffer<INPUT_TYPE> scores_buf : register(u0);
 RWStructuredBuffer<INPUT_TYPE> keys_buf : register(u1);
 RWStructuredBuffer<INPUT_TYPE> ppo_buf : register(u2);
 RWStructuredBuffer<INPUT_TYPE> output_buf : register(u3);
+// INT8 promotion GEMM output [T, 4] (ip4_pol dynamic-row path); read only
+// when use_promo != 0, matching the FP32 dots bit-for-bit in the fallback.
+RWStructuredBuffer<INPUT_TYPE> promo_buf : register(u4);
 
 #define PROMO_BASE 4096
 #define ROW_STRIDE 4288  // 64 * 64 + 8 * 24
@@ -53,14 +59,22 @@ void PolicyFinalize(uint3 tid : SV_GroupThreadID, uint3 gtid : SV_GroupID) {
     const uint w = x / 3;
     const uint c = x % 3;
 
-    // Two dot products of length C: ppo row c and the knight row 3.
+    // INT8 promo path: promo_buf[(n * 64 + 56 + w) * 4 + j] already holds
+    // dot(keys, ppo_row_j); the FP32 dots below are its fallback.
     float s = 0.0f;
     float s_knight = 0.0f;
-    const uint key_row = (n * 64 + 56 + w) * key_width;
-    for (uint i = 0; i < key_width; ++i) {
-      const float k = (float)keys_buf[key_row + i];
-      s += k * (float)ppo_buf[c * key_width + i];
-      s_knight += k * (float)ppo_buf[3 * key_width + i];
+    if (use_promo != 0u) {
+      const uint promo_row = (n * 64u + 56u + w) * 4u;
+      s = (float)promo_buf[promo_row + c];
+      s_knight = (float)promo_buf[promo_row + 3u];
+    } else {
+      // Two dot products of length C: ppo row c and the knight row 3.
+      const uint key_row = (n * 64 + 56 + w) * key_width;
+      for (uint i = 0; i < key_width; ++i) {
+        const float k = (float)keys_buf[key_row + i];
+        s += k * (float)ppo_buf[c * key_width + i];
+        s_knight += k * (float)ppo_buf[3 * key_width + i];
+      }
     }
 
     const float n_promo_logit =

@@ -70,8 +70,11 @@ struct IndexedInt8Sites {
   const pblczero::Weights::Int8Site* ip_emb = nullptr;
   const pblczero::Weights::Int8Site* ip_emb_ffn_in = nullptr;
   const pblczero::Weights::Int8Site* ip_emb_ffn_mid = nullptr;
-  const pblczero::Weights::Int8Site* value_head = nullptr;
-  const pblczero::Weights::Int8Site* mlh_head = nullptr;
+  // Per-sub sites for value/mlh heads (kind 19/20, block=sub). Index 0/1/2
+  // correspond to sub 0/1/2; resnet uses [0] for conv and [1] for dense.
+  const pblczero::Weights::Int8Site* value_head[3] = {nullptr, nullptr,
+                                                      nullptr};
+  const pblczero::Weights::Int8Site* mlh_head[3] = {nullptr, nullptr, nullptr};
 };
 
 constexpr uint32_t kFlagDynamicAct = 0x0001u;
@@ -237,16 +240,22 @@ IndexedInt8Sites IndexInt8Sites(const pblczero::Weights& weights,
         sites.ip_emb_ffn_mid = &site;
         break;
       case pblczero::Weights::Int8Site::VALUE_HEAD:
-        if (sites.value_head != nullptr) {
+        if (site.block() >= 3) {
+          throw Exception("INT8 calibration site VALUE_HEAD block out of range");
+        }
+        if (sites.value_head[site.block()] != nullptr) {
           throw Exception("Duplicate INT8 calibration site for VALUE_HEAD");
         }
-        sites.value_head = &site;
+        sites.value_head[site.block()] = &site;
         break;
       case pblczero::Weights::Int8Site::MLH_HEAD:
-        if (sites.mlh_head != nullptr) {
+        if (site.block() >= 3) {
+          throw Exception("INT8 calibration site MLH_HEAD block out of range");
+        }
+        if (sites.mlh_head[site.block()] != nullptr) {
           throw Exception("Duplicate INT8 calibration site for MLH_HEAD");
         }
-        sites.mlh_head = &site;
+        sites.mlh_head[site.block()] = &site;
         break;
       default:
         break;
@@ -409,7 +418,8 @@ BaseWeights::BaseWeights(const pblczero::Weights& weights)
   const bool has_moves_conv =
       LayerAdapter(weights.moves_left().weights()).size() != 0;
   if (has_moves_conv) {
-    moves_left = ConvBlock(weights.moves_left(), sites.mlh_head, "moves_left");
+    moves_left = ConvBlock(weights.moves_left(), sites.mlh_head[0],
+                           "moves_left");
   }
   // Wire ip_emb_ffn when QCALv2 sites for kinds 17/18 are present.
   if (sites.ip_emb_ffn_in != nullptr || sites.ip_emb_ffn_mid != nullptr) {
@@ -458,6 +468,100 @@ BaseWeights::BaseWeights(const pblczero::Weights& weights)
     }
   }
 
+  // Wire ip_emb INT8 (kind 16, SQ109 plane 109) when present.
+  // Follows Smolgen/MHA style: dynamic sites skip act_scale, static sites
+  // parse r/m. SQ109 flag preserved from the site; FP32 ip_emb_w is divided
+  // back by 100 in column 109 so the FP32 fallback never sees a 100x blowup
+  // (INT8 weights keep x100, runtime must divide input plane 109 by 100).
+  if (sites.ip_emb != nullptr && LayerHasInt8WithScales(weights.ip_emb_w())) {
+    std::vector<int8_t> tmp_i8;
+    std::vector<float> tmp_sc;
+    size_t in_ch = 0;
+    TryExtractMatrixInt8(weights.ip_emb_w(), "ip_emb_w", &tmp_i8, &tmp_sc,
+                         &in_ch);
+    const bool sq109 = (sites.ip_emb->has_flags() &&
+                        ((sites.ip_emb->flags() & kFlagSq109) != 0u));
+    ip_emb_sq109 = sq109;
+    if (SiteHasDynamicAct(*sites.ip_emb)) {
+      has_ip_emb_int8 = true;
+      ip_emb_w_i8 = std::move(tmp_i8);
+      ip_emb_w_scales = std::move(tmp_sc);
+      ip_emb_dynamic_act = true;
+    } else {
+      std::string reason;
+      float sc = 0.0f;
+      uint8_t zp = 0;
+      if (!TryParseActivationSite(*sites.ip_emb, in_ch, &sc, &zp, &reason)) {
+        CERR << "WARNING: Disabling INT8 for ip_emb (" << reason
+             << "); running layer in FP32.";
+        ip_emb_sq109 = false;
+      } else {
+        has_ip_emb_int8 = true;
+        ip_emb_w_i8 = std::move(tmp_i8);
+        ip_emb_w_scales = std::move(tmp_sc);
+        ip_emb_act_scale = sc;
+        ip_emb_act_zp = zp;
+        ip_emb_dynamic_act = false;
+      }
+    }
+    // FP32 fallback: divide the baked x100 back out of column 109 so
+    // rule50>=10 inputs (plane 109 >= 10) match the original FP32 net.
+    if (sq109 && has_ip_emb_int8) {
+      const size_t n_out = ip_emb_b.size();
+      if (n_out != 0 && ip_emb_w.size() == n_out * in_ch && in_ch > 109) {
+        for (size_t o = 0; o < n_out; ++o) {
+          ip_emb_w[o * in_ch + 109u] /= 100.0f;
+        }
+      }
+    }
+  }
+  // Wire MLH head INT8 (kind 20, subs 0/1/2 per-layer) when present.
+  auto enable_mlh = [&](const pblczero::Weights::Layer& layer,
+                        const pblczero::Weights::Int8Site* site,
+                        const char* lname, std::vector<int8_t>* out_i8,
+                        Vec* out_scales, bool* out_dynamic, float* out_scale,
+                        uint8_t* out_zp, bool* out_has) {
+    if (site == nullptr) return;
+    if (!LayerHasInt8WithScales(layer)) {
+      CERR << "WARNING: Disabling INT8 for " << lname
+           << " (float weights at INT8 site); running layer in FP32.";
+      return;
+    }
+    std::vector<int8_t> tmp_i8;
+    std::vector<float> tmp_scales;
+    size_t in_ch = 0;
+    TryExtractMatrixInt8(layer, lname, &tmp_i8, &tmp_scales, &in_ch);
+    if (SiteHasDynamicAct(*site)) {
+      *out_has = true;
+      *out_i8 = std::move(tmp_i8);
+      *out_scales = std::move(tmp_scales);
+      *out_dynamic = true;
+      return;
+    }
+    std::string reason;
+    float sc = 0.0f;
+    uint8_t zp = 0;
+    if (!TryParseActivationSite(*site, in_ch, &sc, &zp, &reason)) {
+      CERR << "WARNING: Disabling INT8 for " << lname << " (" << reason
+           << "); running layer in FP32.";
+      return;
+    }
+    *out_has = true;
+    *out_i8 = std::move(tmp_i8);
+    *out_scales = std::move(tmp_scales);
+    *out_scale = sc;
+    *out_zp = zp;
+    *out_dynamic = false;
+  };
+  enable_mlh(weights.ip_mov_w(), sites.mlh_head[0], "ip_mov_w", &ip_mov_w_i8,
+             &ip_mov_w_scales, &ip_mov_dynamic_act, &ip_mov_act_scale,
+             &ip_mov_act_zp, &has_ip_mov_int8);
+  enable_mlh(weights.ip1_mov_w(), sites.mlh_head[1], "ip1_mov_w",
+             &ip1_mov_w_i8, &ip1_mov_w_scales, &ip1_mov_dynamic_act,
+             &ip1_mov_act_scale, &ip1_mov_act_zp, &has_ip1_mov_int8);
+  enable_mlh(weights.ip2_mov_w(), sites.mlh_head[2], "ip2_mov_w",
+             &ip2_mov_w_i8, &ip2_mov_w_scales, &ip2_mov_dynamic_act,
+             &ip2_mov_act_scale, &ip2_mov_act_zp, &has_ip2_mov_int8);
 }
 
 // Validation for the attention-body embedding normalisation tensors.
@@ -1148,9 +1252,9 @@ LegacyWeights::LegacyWeights(const pblczero::Weights& weights)
       LayerAdapter(weights.policy().weights()).size() != 0) {
     policy = ConvBlock(weights.policy(), lsites.policy_conv2, "policy");
   }
-  if (lsites.value_head != nullptr &&
+  if (lsites.value_head[0] != nullptr &&
       LayerAdapter(weights.value().weights()).size() != 0) {
-    value = ConvBlock(weights.value(), lsites.value_head, "value");
+    value = ConvBlock(weights.value(), lsites.value_head[0], "value");
   }
   TryEnableAttnPolInt8(weights, lsites, "legacy", &has_attn_pol_int8,
                        &ip_pol_w_i8, &ip2_pol_w_i8, &ip3_pol_w_i8,
@@ -1158,6 +1262,56 @@ LegacyWeights::LegacyWeights(const pblczero::Weights& weights)
                        &ip3_pol_w_scales, &ip4_pol_w_scales,
                        &attn_pol_dynamic_act, &attn_pol_act_scale,
                        &attn_pol_act_zp);
+  // Dedicated promo flag mirrors the shared site when ip4 itself is INT8.
+  if (has_attn_pol_int8 && LayerHasInt8WithScales(weights.ip4_pol_w())) {
+    has_ip4_pol_int8 = true;
+    ip4_pol_dynamic_act = attn_pol_dynamic_act;
+    ip4_pol_act_scale = attn_pol_act_scale;
+    ip4_pol_act_zp = attn_pol_act_zp;
+  }
+  // Wire value head INT8 (kind 19, subs 0/1/2 per-layer).
+  auto enable_val = [&](const pblczero::Weights::Layer& layer,
+                        const pblczero::Weights::Int8Site* site,
+                        const char* lname, std::vector<int8_t>* out_i8,
+                        Vec* out_scales, bool* out_dynamic, float* out_scale,
+                        uint8_t* out_zp, bool* out_has) {
+    if (site == nullptr) return;
+    if (!LayerHasInt8WithScales(layer)) return;
+    std::vector<int8_t> tmp_i8;
+    std::vector<float> tmp_scales;
+    size_t in_ch = 0;
+    TryExtractMatrixInt8(layer, lname, &tmp_i8, &tmp_scales, &in_ch);
+    if (SiteHasDynamicAct(*site)) {
+      *out_has = true;
+      *out_i8 = std::move(tmp_i8);
+      *out_scales = std::move(tmp_scales);
+      *out_dynamic = true;
+      return;
+    }
+    std::string reason;
+    float sc = 0.0f;
+    uint8_t zp = 0;
+    if (!TryParseActivationSite(*site, in_ch, &sc, &zp, &reason)) {
+      CERR << "WARNING: Disabling INT8 for " << lname << " (" << reason
+           << "); running layer in FP32.";
+      return;
+    }
+    *out_has = true;
+    *out_i8 = std::move(tmp_i8);
+    *out_scales = std::move(tmp_scales);
+    *out_scale = sc;
+    *out_zp = zp;
+    *out_dynamic = false;
+  };
+  enable_val(weights.ip_val_w(), lsites.value_head[0], "ip_val_w",
+             &ip_val_w_i8, &ip_val_w_scales, &ip_val_dynamic_act,
+             &ip_val_act_scale, &ip_val_act_zp, &has_ip_val_int8);
+  enable_val(weights.ip1_val_w(), lsites.value_head[1], "ip1_val_w",
+             &ip1_val_w_i8, &ip1_val_w_scales, &ip1_val_dynamic_act,
+             &ip1_val_act_scale, &ip1_val_act_zp, &has_ip1_val_int8);
+  enable_val(weights.ip2_val_w(), lsites.value_head[2], "ip2_val_w",
+             &ip2_val_w_i8, &ip2_val_w_scales, &ip2_val_dynamic_act,
+             &ip2_val_act_scale, &ip2_val_act_zp, &has_ip2_val_int8);
 }
 
 MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
@@ -1226,6 +1380,13 @@ MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
                            &vanilla.attn_pol_dynamic_act,
                            &vanilla.attn_pol_act_scale,
                            &vanilla.attn_pol_act_zp);
+      if (vanilla.has_attn_pol_int8 &&
+          LayerHasInt8WithScales(weights.ip4_pol_w())) {
+        vanilla.has_ip4_pol_int8 = true;
+        vanilla.ip4_pol_dynamic_act = vanilla.attn_pol_dynamic_act;
+        vanilla.ip4_pol_act_scale = vanilla.attn_pol_act_scale;
+        vanilla.ip4_pol_act_zp = vanilla.attn_pol_act_zp;
+      }
       // Also wire per-head policy convs when the head carries its own.
       // (Single-head fallback already handled above via top-level sites.)
       vanilla.pol_encoder_head_count = weights.pol_headcount();
@@ -1294,6 +1455,48 @@ MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
       winner.ip1_val_b = LayerAdapter(weights.ip1_val_b()).as_vector();
       winner.ip2_val_w = LayerAdapter(weights.ip2_val_w()).as_vector();
       winner.ip2_val_b = LayerAdapter(weights.ip2_val_b()).as_vector();
+      // Wire value head INT8 (kind 19 per-sub) for single-head fallback.
+      const IndexedInt8Sites vsites = IndexInt8Sites(weights, true);
+      auto enable_v = [&](const pblczero::Weights::Layer& layer,
+                          const pblczero::Weights::Int8Site* site,
+                          const char* lname, std::vector<int8_t>* out_i8,
+                          Vec* out_scales, bool* out_dynamic, float* out_scale,
+                          uint8_t* out_zp, bool* out_has) {
+        if (site == nullptr || !LayerHasInt8WithScales(layer)) return;
+        std::vector<int8_t> t8;
+        Vec tsc;
+        size_t in_ch = 0;
+        TryExtractMatrixInt8(layer, lname, &t8, &tsc, &in_ch);
+        if (SiteHasDynamicAct(*site)) {
+          *out_has = true;
+          *out_i8 = std::move(t8);
+          *out_scales = std::move(tsc);
+          *out_dynamic = true;
+          return;
+        }
+        std::string reason;
+        float sc = 0.0f;
+        uint8_t zp = 0;
+        if (!TryParseActivationSite(*site, in_ch, &sc, &zp, &reason)) return;
+        *out_has = true;
+        *out_i8 = std::move(t8);
+        *out_scales = std::move(tsc);
+        *out_scale = sc;
+        *out_zp = zp;
+        *out_dynamic = false;
+      };
+      enable_v(weights.ip_val_w(), vsites.value_head[0], "ip_val_w",
+               &winner.ip_val_w_i8, &winner.ip_val_w_scales,
+               &winner.ip_val_dynamic_act, &winner.ip_val_act_scale,
+               &winner.ip_val_act_zp, &winner.has_ip_val_int8);
+      enable_v(weights.ip1_val_w(), vsites.value_head[1], "ip1_val_w",
+               &winner.ip1_val_w_i8, &winner.ip1_val_w_scales,
+               &winner.ip1_val_dynamic_act, &winner.ip1_val_act_scale,
+               &winner.ip1_val_act_zp, &winner.has_ip1_val_int8);
+      enable_v(weights.ip2_val_w(), vsites.value_head[2], "ip2_val_w",
+               &winner.ip2_val_w_i8, &winner.ip2_val_w_scales,
+               &winner.ip2_val_dynamic_act, &winner.ip2_val_act_scale,
+               &winner.ip2_val_act_zp, &winner.has_ip2_val_int8);
     } else {
       throw Exception("Could not find valid value head weights.");
     }
@@ -1373,13 +1576,23 @@ bool WeightsHaveInt8Residual(const pblczero::Weights& weights) {
   if (sites.policy_conv2 != nullptr &&
       LayerHasInt8WithScales(weights.policy().weights()))
     return true;
-  if (sites.value_head != nullptr &&
+  if (sites.value_head[0] != nullptr &&
       LayerHasInt8WithScales(weights.value().weights()))
     return true;
-  if (sites.mlh_head != nullptr &&
-      (LayerHasInt8WithScales(weights.moves_left().weights()) ||
-       LayerHasInt8WithScales(weights.ip_mov_w()) ||
-       LayerHasInt8WithScales(weights.ip1_mov_w())))
+  if ((sites.mlh_head[0] != nullptr &&
+       LayerHasInt8WithScales(weights.moves_left().weights())) ||
+      (sites.mlh_head[0] != nullptr &&
+       LayerHasInt8WithScales(weights.ip_mov_w())) ||
+      (sites.mlh_head[1] != nullptr &&
+       LayerHasInt8WithScales(weights.ip1_mov_w())) ||
+      (sites.mlh_head[2] != nullptr &&
+       LayerHasInt8WithScales(weights.ip2_mov_w())) ||
+      (sites.value_head[0] != nullptr &&
+       LayerHasInt8WithScales(weights.ip_val_w())) ||
+      (sites.value_head[1] != nullptr &&
+       LayerHasInt8WithScales(weights.ip1_val_w())) ||
+      (sites.value_head[2] != nullptr &&
+       LayerHasInt8WithScales(weights.ip2_val_w())))
     return true;
   if (AttnPolHasInt8(weights, sites.attn_pol_emb, sites.attn_pol_qk))
     return true;

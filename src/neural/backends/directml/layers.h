@@ -488,6 +488,7 @@ class AttentionBody : public BaseLayer<DataType> {
   bool CompiledForBatch(int N) const override {
     if (!compiled_.count(N)) return false;
     if (is_pe_dense_embedding_ && !pre_compiled_.count(N)) return false;
+    if (ip_emb_dp4a_ && !emb_tail_compiled_.count(N)) return false;
     for (const auto& enc : encoder_weights_) {
       if (!enc->CompiledForBatch(N)) return false;
     }
@@ -522,6 +523,19 @@ class AttentionBody : public BaseLayer<DataType> {
   ComPtr<ID3D12PipelineState> preprocess_pso_;
   std::unordered_map<int, DmlCompiledOp> compiled_;      // embedding graph(s)
   std::unordered_map<int, DmlCompiledOp> pre_compiled_;  // PE_DENSE pre gemm
+  // PE_DENSE LN+FFN tail graphs starting from the INT8 embedding output
+  // (the INT8 GEMM replaces the first GEMM of `compiled_`).
+  std::unordered_map<int, DmlCompiledOp> emb_tail_compiled_;
+  // Optional static W8A8 INT8 for the ip_emb GEMM (QCALv2 kind 16, SQ109):
+  // preprocess divides plane 109 by 100, weights keep the x100 bake.
+  bool ip_emb_dp4a_ = false;
+  bool ip_emb_sq109_ = false;
+  int ip_emb_pad_extra_ = 0;
+  int ip_emb_k_ = 0;
+  std::unique_ptr<class Dp4aGemmLayer> dp4a_gemm_;
+  DmlPtr ip_emb_w_i8_, ip_emb_sb_;
+  float ip_emb_inv_scale_ = 0.0f;
+  uint32_t ip_emb_zp_ = 0;
 };
 
 // One transformer encoder block: MHA (+optional smolgen) or KDA mixer, LN1,
@@ -705,8 +719,13 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "attention-policy-head"; }
   bool CompiledForBatch(int N) const override {
-    if (!compiled_.count(-N - 1)) return false;
-    if (!attn_pol_dp4a_ && !compiled_.count(N)) return false;
+    if (attn_pol_dp4a_ || ip4_pol_dp4a_) {
+      // Scores graph (-N-1) always; embedding graph (N) only on the FP32 path.
+      if (!compiled_.count(-N - 1)) return false;
+      if (!attn_pol_dp4a_ && !compiled_.count(N)) return false;
+    } else if (!compiled_.count(N)) {
+      return false;
+    }
     for (const auto& enc : encoder_weights_) {
       if (!enc->CompiledForBatch(N)) return false;
     }
@@ -732,6 +751,11 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   DmlPtr ip_pol_w_i8_, ip_pol_sb_;
   DmlPtr ip2_pol_w_i8_, ip2_pol_sb_;
   DmlPtr ip3_pol_w_i8_, ip3_pol_sb_;
+  // Optional dynamic-row INT8 for the promotion GEMM (ip4_pol, kind 15 sub 3):
+  // keys [T, D] quantize + [T, D]x[D, 4] GEMM, consumed by the finalize
+  // kernel's promo-buf path instead of FP32 dots. Served by dp4a_gemm_.
+  bool ip4_pol_dp4a_ = false;
+  DmlPtr ip4_pol_w_i8_, ip4_pol_sb_;
 
   ComPtr<ID3D12RootSignature> finalize_root_signature_;
   ComPtr<ID3D12PipelineState> finalize_pso_;
@@ -749,12 +773,13 @@ class ValueHead : public BaseLayer<DataType> {
  public:
   ValueHead(BaseLayer<DataType>* ip, const MultiHeadWeights::ValueHead& weights,
             DmlWeightUploader& uploader, bool attention_body, bool wdl,
-            ActivationFunction act);
+            ActivationFunction act, DmlDeviceContext& ctx, bool fp16);
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "value-head"; }
   bool CompiledForBatch(int N) const override {
+    if (val_dp4a_) return true;
     return compiled_.count(N) != 0;
   }
 
@@ -766,6 +791,14 @@ class ValueHead : public BaseLayer<DataType> {
   bool attention_body_;
   bool wdl_;
   ActivationFunction act_;
+  // Optional T1 W8A8 INT8: ip_val/ip1_val static-act, ip2_val dynamic-row.
+  bool val_dp4a_ = false;
+  std::unique_ptr<class Dp4aGemmLayer> dp4a_gemm_;
+  std::unique_ptr<class Dp4aGemmLayer> dyn_gemm_;
+  DmlPtr ip_val_w_i8_, ip_val_sb_, ip1_val_w_i8_, ip1_val_sb_;
+  DmlPtr ip2_val_w_i8_, ip2_val_sb_;
+  float ip_val_inv_scale_ = 0.0f, ip1_val_inv_scale_ = 0.0f;
+  uint32_t ip_val_zp_ = 0, ip1_val_zp_ = 0;
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
 
@@ -779,6 +812,27 @@ class ValueHead : public BaseLayer<DataType> {
 // [N, Cmov*64] through a pure ReinterpretView (row-major identity, no copy).
 // ValueHead's fused chain is the in-tree precedent that the driver compiles
 // this shape.
+// T1 W8A8 INT8 payload for the moves-left head (BaseWeights kind-20 sites,
+// subs 0/1/2). Passed by pointer; null means FP32 fallback.
+struct MlhInt8 {
+  bool has_w0 = false;
+  bool has_w1 = false;
+  bool has_w2 = false;
+  std::vector<int8_t> w0_i8;
+  std::vector<int8_t> w1_i8;
+  std::vector<int8_t> w2_i8;
+  BaseWeights::Vec w0_scales;
+  BaseWeights::Vec w1_scales;
+  BaseWeights::Vec w2_scales;
+  float w0_act_scale = 0.0f;
+  uint8_t w0_act_zp = 0;
+  float w1_act_scale = 0.0f;
+  uint8_t w1_act_zp = 0;
+  bool w0_dynamic = false;
+  bool w1_dynamic = false;
+  bool w2_dynamic = false;
+};
+
 template <typename DataType>
 class MovesLeftHead : public BaseLayer<DataType> {
  public:
@@ -790,12 +844,15 @@ class MovesLeftHead : public BaseLayer<DataType> {
                 const std::vector<float>& ip1_mov_b,
                 const std::vector<float>& ip2_mov_w,
                 const std::vector<float>& ip2_mov_b,
-                DmlWeightUploader& uploader, ActivationFunction act);
+                DmlWeightUploader& uploader, ActivationFunction act,
+                DmlDeviceContext& ctx, bool fp16,
+                const MlhInt8* int8 = nullptr);
   void Eval(int N, DmlPtr output, DmlPtr input, DmlPtr input2, DmlPtr scratch,
             size_t scratch_size, DmlExecScope& scope) override;
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "moves-left-head"; }
   bool CompiledForBatch(int N) const override {
+    if (mlh_dp4a_) return true;
     return compiled_.count(N) != 0;
   }
 
@@ -806,6 +863,14 @@ class MovesLeftHead : public BaseLayer<DataType> {
   int hidden_size_;
   bool attention_body_;
   ActivationFunction act_;
+  // Optional T1 W8A8 INT8: ip_mov/ip1_mov static-act, ip2_mov dynamic-row.
+  bool mlh_dp4a_ = false;
+  std::unique_ptr<class Dp4aGemmLayer> dp4a_gemm_;
+  std::unique_ptr<class Dp4aGemmLayer> dyn_gemm_;
+  std::unique_ptr<class Dp4aGemmLayer> relu_gemm_;
+  DmlPtr w0_w_i8_, w0_sb_, w1_w_i8_, w1_sb_, w2_w_i8_, w2_sb_;
+  float w0_inv_scale_ = 0.0f, w1_inv_scale_ = 0.0f;
+  uint32_t w0_zp_ = 0, w1_zp_ = 0;
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
 
@@ -975,6 +1040,13 @@ class Dp4aGemmLayer {
                             uint32_t N, uint32_t K, DmlPtr a_i8, DmlPtr w_i8,
                             DmlPtr scale_bias, DmlPtr out_i8,
                             float out_inv_scale, uint32_t out_zp);
+  // Static-activation GEMM with fused activation -> FP32 (Entry 2c). Same
+  // A/W/SB contract as RecordGemmFp32; activation is the layer's own.
+  // Used by T1 head GEMMs whose sites carry static ACT params.
+  void RecordGemmStaticActFp32(ID3D12GraphicsCommandList* command_list,
+                               uint32_t M, uint32_t N, uint32_t K,
+                               DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias,
+                               DmlPtr out_fp32);
   // Dynamic per-row path (QCALv2 dynamic sites): symmetric per-row
   // quantization with runtime row scales; out = acc * row_scale * w_scale
   // (+ bias, + optional activation). Weights carry {w_scale, bias} only.
@@ -1005,6 +1077,7 @@ class Dp4aGemmLayer {
   ComPtr<ID3D12RootSignature> dyn_gemm_root_signature_;
   ComPtr<ID3D12PipelineState> gemm_dyn_row_pso_;
   ComPtr<ID3D12PipelineState> gemm_dyn_row_pure_pso_;
+  ComPtr<ID3D12PipelineState> gemm_static_act_pso_;
 };
 
 // Fused layer normalization (shaders/layer_norm.hlsl):

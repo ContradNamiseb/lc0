@@ -242,6 +242,19 @@ struct BaseWeights {
   // Embedding layer
   Vec ip_emb_w;
   Vec ip_emb_b;
+  // Optional W8A8 INT8 for ip_emb (kind 16, SQ109 plane 109).
+  // RUNTIME INVARIANT (Wave 3 Task 1): when ip_emb_sq109 is true, the stored
+  // INT8 weights carry x100 in the plane-109 column. The FP32 fallback
+  // ip_emb_w below is divided back by 100 (original scale) so rule50>=10
+  // positions never see a 100x blowup; a future INT8 backend must divide
+  // input plane 109 by 100.0f before static uint8 quantize.
+  bool has_ip_emb_int8 = false;
+  std::vector<int8_t> ip_emb_w_i8;
+  Vec ip_emb_w_scales;
+  float ip_emb_act_scale = 0.0f;
+  uint8_t ip_emb_act_zp = 0;
+  bool ip_emb_dynamic_act = false;
+  bool ip_emb_sq109 = false;
 
   // Embedding layernorm
   // @todo can this be folded into weights?
@@ -272,6 +285,25 @@ struct BaseWeights {
   Vec ip1_mov_b;
   Vec ip2_mov_w;
   Vec ip2_mov_b;
+  // Optional W8A8 INT8 for MLH head (kind 20, subs 0/1/2 per-layer).
+  bool has_ip_mov_int8 = false;
+  bool has_ip1_mov_int8 = false;
+  bool has_ip2_mov_int8 = false;
+  std::vector<int8_t> ip_mov_w_i8;
+  std::vector<int8_t> ip1_mov_w_i8;
+  std::vector<int8_t> ip2_mov_w_i8;
+  Vec ip_mov_w_scales;
+  Vec ip1_mov_w_scales;
+  Vec ip2_mov_w_scales;
+  float ip_mov_act_scale = 0.0f;
+  uint8_t ip_mov_act_zp = 0;
+  float ip1_mov_act_scale = 0.0f;
+  uint8_t ip1_mov_act_zp = 0;
+  float ip2_mov_act_scale = 0.0f;
+  uint8_t ip2_mov_act_zp = 0;
+  bool ip_mov_dynamic_act = false;
+  bool ip1_mov_dynamic_act = false;
+  bool ip2_mov_dynamic_act = false;
 
   // Smolgen global weights
   Vec smolgen_w;
@@ -311,6 +343,14 @@ struct LegacyWeights : public BaseWeights {
   bool attn_pol_dynamic_act = false;
   float attn_pol_act_scale = 0.0f;
   uint8_t attn_pol_act_zp = 0;
+  // Dedicated per-layer flag for promotion (kind 15 sub 3, weight-only).
+  // Shares the ATTN_POL_QK site/activation with Q/K when dynamic (as in the
+  // Task-1 reference); static promo with a differing ACT is rejected in the
+  // loader to avoid silent loss. Mirrors the shared dynamic/act when present.
+  bool has_ip4_pol_int8 = false;
+  bool ip4_pol_dynamic_act = false;
+  float ip4_pol_act_scale = 0.0f;
+  uint8_t ip4_pol_act_zp = 0;
   int pol_encoder_head_count;
   std::vector<EncoderLayer> pol_encoder;
 
@@ -322,6 +362,25 @@ struct LegacyWeights : public BaseWeights {
   Vec ip1_val_b;
   Vec ip2_val_w;
   Vec ip2_val_b;
+  // Optional W8A8 INT8 for value head (kind 19, subs 0/1/2 per-layer).
+  bool has_ip_val_int8 = false;
+  bool has_ip1_val_int8 = false;
+  bool has_ip2_val_int8 = false;
+  std::vector<int8_t> ip_val_w_i8;
+  std::vector<int8_t> ip1_val_w_i8;
+  std::vector<int8_t> ip2_val_w_i8;
+  Vec ip_val_w_scales;
+  Vec ip1_val_w_scales;
+  Vec ip2_val_w_scales;
+  float ip_val_act_scale = 0.0f;
+  uint8_t ip_val_act_zp = 0;
+  float ip1_val_act_scale = 0.0f;
+  uint8_t ip1_val_act_zp = 0;
+  float ip2_val_act_scale = 0.0f;
+  uint8_t ip2_val_act_zp = 0;
+  bool ip_val_dynamic_act = false;
+  bool ip1_val_dynamic_act = false;
+  bool ip2_val_dynamic_act = false;
 };
 
 // Rejects a net whose attention-body embedding normalisation tensors are
@@ -368,6 +427,10 @@ struct MultiHeadWeights : public BaseWeights {
     bool attn_pol_dynamic_act = false;
     float attn_pol_act_scale = 0.0f;
     uint8_t attn_pol_act_zp = 0;
+    bool has_ip4_pol_int8 = false;
+    bool ip4_pol_dynamic_act = false;
+    float ip4_pol_act_scale = 0.0f;
+    uint8_t ip4_pol_act_zp = 0;
     int pol_encoder_head_count;
     std::vector<EncoderLayer> pol_encoder;
   };
@@ -384,6 +447,24 @@ struct MultiHeadWeights : public BaseWeights {
     Vec ip2_val_b;
     Vec ip_val_err_w;
     Vec ip_val_err_b;
+    bool has_ip_val_int8 = false;
+    bool has_ip1_val_int8 = false;
+    bool has_ip2_val_int8 = false;
+    std::vector<int8_t> ip_val_w_i8;
+    std::vector<int8_t> ip1_val_w_i8;
+    std::vector<int8_t> ip2_val_w_i8;
+    Vec ip_val_w_scales;
+    Vec ip1_val_w_scales;
+    Vec ip2_val_w_scales;
+    float ip_val_act_scale = 0.0f;
+    uint8_t ip_val_act_zp = 0;
+    float ip1_val_act_scale = 0.0f;
+    uint8_t ip1_val_act_zp = 0;
+    float ip2_val_act_scale = 0.0f;
+    uint8_t ip2_val_act_zp = 0;
+    bool ip_val_dynamic_act = false;
+    bool ip1_val_dynamic_act = false;
+    bool ip2_val_dynamic_act = false;
   };
 
  private:
