@@ -137,6 +137,26 @@ template <typename T>
 void ComputePromotionLogits(int N, int C, T* output, const T* keys,
                             const T* ppo, const T* policy_attn_logits, sycl::queue &sycl_queue);
 
+// Wave-3 P3c SQ109: divide input plane 109 by 100 in-place before INT8
+// quantize (INT8 ip_emb weights carry x100 in the plane-109 column).
+template <typename T>
+void ScalePlane109(T* data, int rows, int cols, sycl::queue& sycl_queue);
+
+// Wave-3 P3d promo: gather K rows [56,64) of wk [N,64,C] + quantize to
+// [N*8,C]. Dynamic: symmetric s8 per-row (same numerics as
+// quantizeSymmetricS8PerRow); static: u8 with inv_scale/zp. 100% GPU.
+template <typename SrcType>
+void QuantizePromoK8Slice(uint8_t* dst_u8, float* row_scales, const SrcType* wk,
+                          int N, int C, float inv_scale, int zp, bool dynamic_act,
+                          sycl::queue& sycl_queue);
+
+// Wave-3 P3d promo epilogue: knight-row fold + policy-slice add + interleave
+// into policy output. Mirrors phases 2-3 of promotion_logits_kernel.
+template <typename T>
+void PromoOffsetsEpilogue(T* output, const T* offsets,
+                          const T* policy_attn_logits, int N,
+                          sycl::queue& sycl_queue);
+
 template <typename T>
 void inputPreprocessForAttentionBody(T* output, const T* input,
                                      const T* encoding, int N, int input_size,

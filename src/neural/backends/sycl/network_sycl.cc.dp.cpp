@@ -651,6 +651,16 @@ class SyclNetwork : public Network {
         auto embedded_mov = std::make_unique<EmbeddingLayer<BufferType>>(
             encoder_last_, weights.ip_mov_w, weights.ip_mov_b, scratch_mem_,
             act, *sycl_queue_);
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+        // Wave-3 P3b ip_mov (kind 20 sub 0, static W8A8).
+        if (weights.has_ip_mov_int8) {
+          embedded_mov->EnableInt8(weights.ip_mov_w_i8, weights.ip_mov_w_scales,
+                                   weights.ip_mov_act_scale,
+                                   weights.ip_mov_act_zp,
+                                   weights.ip_mov_dynamic_act,
+                                   max_batch_size_);
+        }
+#endif
         network_.emplace_back(std::move(embedded_mov));
       } else {
         auto convMov = std::make_unique<Conv1Layer<BufferType>>(
@@ -664,12 +674,28 @@ class SyclNetwork : public Network {
           getLastLayer(), weights.ip1_mov_b.size(), 1, 1, true, act, *sycl_queue_);
       FCMov1->LoadWeights(&weights.ip1_mov_w[0], &weights.ip1_mov_b[0],
                           scratch_mem_);
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      // Wave-3 P3b ip1_mov (kind 20 sub 1, static W8A8).
+      if (weights.has_ip1_mov_int8) {
+        FCMov1->EnableInt8(weights.ip1_mov_w_i8, weights.ip1_mov_w_scales,
+                           weights.ip1_mov_act_scale, weights.ip1_mov_act_zp,
+                           weights.ip1_mov_dynamic_act, max_batch_size_);
+      }
+#endif
       network_.emplace_back(std::move(FCMov1));
 
       auto FCMov2 = std::make_unique<FCLayer<BufferType>>(getLastLayer(), 1, 1, 1,
                                                           true, ACTIVATION_RELU, *sycl_queue_);
       FCMov2->LoadWeights(&weights.ip2_mov_w[0], &weights.ip2_mov_b[0],
                           scratch_mem_);
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      // Wave-3 P3d ip2_mov (kind 20 sub 2, dynamic-row W8A8).
+      if (weights.has_ip2_mov_int8) {
+        FCMov2->EnableInt8(weights.ip2_mov_w_i8, weights.ip2_mov_w_scales,
+                           weights.ip2_mov_act_scale, weights.ip2_mov_act_zp,
+                           weights.ip2_mov_dynamic_act, max_batch_size_);
+      }
+#endif
       network_.emplace_back(std::move(FCMov2));
     }
 

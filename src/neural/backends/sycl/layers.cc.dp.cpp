@@ -87,6 +87,82 @@ namespace sycldnn_backend {
 // than using multiple passes. The flag can be set to false for debugging.
 static constexpr bool kUseFusedSELayer = true;
 
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+namespace {
+// Uploads one W8A8 dense INT8 weight set + allocates persistent staging
+// (100% GPU, no per-Eval malloc). Returns false (leaving the layer on the
+// FP32 path) when the calibrated vectors are missing or misshapen.
+bool UploadInt8Dense(const std::vector<int8_t>& w_i8,
+                     const std::vector<float>& w_scales, float act_scale,
+                     uint8_t act_zp, int num_inputs, int num_outputs,
+                     int rows_per_n, int max_batch, sycl::queue& queue,
+                     int8_t** w_s8, float** w_sc, float** comb_sc,
+                     float* inv_act, uint8_t* zp, uint8_t** u8buf,
+                     int32_t** s32buf, int32_t** zero, float** row_scales) {
+  if (w_i8.empty() || w_scales.empty()) return false;
+  if (w_i8.size() != static_cast<size_t>(num_inputs) * num_outputs)
+    return false;
+  if (w_scales.size() != static_cast<size_t>(num_outputs)) return false;
+  *w_s8 = sycl::malloc_device<int8_t>(w_i8.size(), queue);
+  queue.memcpy(*w_s8, w_i8.data(), w_i8.size()).wait();
+  *w_sc = sycl::malloc_device<float>(w_scales.size(), queue);
+  queue.memcpy(*w_sc, w_scales.data(), w_scales.size() * sizeof(float))
+      .wait();
+  std::vector<float> comb(w_scales.size());
+  for (size_t i = 0; i < comb.size(); ++i) comb[i] = w_scales[i] * act_scale;
+  *comb_sc = sycl::malloc_device<float>(comb.size(), queue);
+  queue.memcpy(*comb_sc, comb.data(), comb.size() * sizeof(float)).wait();
+  *inv_act = act_scale > 0.0f ? 1.0f / act_scale : 0.0f;
+  *zp = act_zp;
+  const size_t rows = static_cast<size_t>(max_batch) * rows_per_n;
+  *u8buf =
+      sycl::malloc_device<uint8_t>(rows * static_cast<size_t>(num_inputs),
+                                   queue);
+  *s32buf =
+      sycl::malloc_device<int32_t>(rows * static_cast<size_t>(num_outputs),
+                                   queue);
+  *zero = sycl::malloc_device<int32_t>(1, queue);
+  queue.memset(*zero, 0, sizeof(int32_t)).wait();
+  *row_scales = sycl::malloc_device<float>(rows, queue);
+  return true;
+}
+
+// Shared W8A8 dense GEMM (Wave-3 head wiring): static quantizeToU8 +
+// gemm_bias + dequantS32ToDataType, or dynamic per-row symmetric quantize +
+// gemm_bias + dequantRowScaled. Same oneMKL USM INT8 pattern as the T79
+// attention-policy path. 100% GPU, no CPU offload.
+template <typename DataType>
+void Int8DenseGemm(DataType* out, const DataType* in, int rows, int num_inputs,
+                   int num_outputs, const int8_t* w_s8, const float* w_scales,
+                   const float* comb_scales, float inv_act_scale, int act_zp,
+                   bool dynamic_act, uint8_t* int8_buf, int32_t* s32_buf,
+                   const int32_t* zero_co, float* row_scales,
+                   sycl::queue& sycl_queue) {
+  if (dynamic_act) {
+    quantizeSymmetricS8PerRow(int8_buf, row_scales, in, rows, num_inputs,
+                              sycl_queue);
+    oneapi::mkl::blas::column_major::gemm_bias(
+        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+        oneapi::mkl::offset::fix, num_outputs, rows, num_inputs, 1.0f, w_s8,
+        num_inputs, int8_t(0), int8_buf, num_inputs, int8_t(128), 0.0f,
+        s32_buf, num_outputs, zero_co);
+    dequantRowScaled(out, s32_buf, row_scales, w_scales, (DataType*)nullptr,
+                     rows, num_outputs, sycl_queue);
+  } else {
+    quantizeToU8<DataType>(int8_buf, in, rows * num_inputs, inv_act_scale,
+                           act_zp, sycl_queue);
+    oneapi::mkl::blas::column_major::gemm_bias(
+        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+        oneapi::mkl::offset::fix, num_outputs, rows, num_inputs, 1.0f, w_s8,
+        num_inputs, int8_t(0), int8_buf, num_inputs,
+        static_cast<int8_t>(act_zp), 0.0f, s32_buf, num_outputs, zero_co);
+    dequantS32ToDataType<DataType>(out, s32_buf, comb_scales, rows, num_outputs,
+                                   sycl_queue);
+  }
+}
+}  // namespace
+#endif
+
 template <typename DataType>
 BaseLayer<DataType>::BaseLayer(int c, int h, int w, BaseLayer* ip, bool nhwc,
                                sycl::queue& sycl_queue)
@@ -527,6 +603,37 @@ void FCLayer<float>::LoadWeights(float* cpuWeight, float* cpuBias,
   //sycl_queue_.wait();
 }
 
+template <typename DataType>
+void FCLayer<DataType>::EnableInt8(const std::vector<int8_t>& w_i8,
+                                   const std::vector<float>& w_scales,
+                                   float act_scale, uint8_t act_zp,
+                                   bool dynamic_act, int max_batch) {
+  const int num_inputs = this->input_->GetC() * this->input_->GetH() * this->input_->GetW();
+  const int num_outputs = this->C * this->H * this->W;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  use_int8_ = UploadInt8Dense(w_i8, w_scales, act_scale, act_zp, num_inputs,
+                              num_outputs, 1, max_batch, sycl_queue_, &w_s8_,
+                              &w_scales_, &comb_scales_, &inv_act_scale_,
+                              &act_zp_, &int8_buf_, &s32_buf_, &zero_co_,
+                              &row_scales_);
+  dynamic_act_ = dynamic_act;
+  if (use_int8_) {
+    CERR << "Using SYCL W8A8 INT8 FCLayer (" << num_inputs << "x"
+         << num_outputs << (dynamic_act ? ", dynamic_act" : ", static")
+         << ").";
+  }
+#else
+  (void)w_i8;
+  (void)w_scales;
+  (void)act_scale;
+  (void)act_zp;
+  (void)max_batch;
+  (void)num_inputs;
+  (void)num_outputs;
+  (void)dynamic_act;
+#endif
+}
+
 template <>
  void FCLayer<sycl::half>::Eval(int N, sycl::half* output_tensor, const sycl::half* input_tensor,
                           const sycl::half* /*input2*/, void* /*scratch*/,
@@ -588,11 +695,18 @@ template <>
       });
   });
 #else
-  oneapi::mkl::blas::column_major::gemm(
-      sycl_queue, transpose_type_transpose, transpose_type_notranspose,
-      num_outputs, N, num_inputs, alpha, ((const sycl::half *)weights_),
-      num_inputs, ((const sycl::half *)input_tensor), num_inputs, beta,
-      ((sycl::half *)output_tensor), num_outputs);
+  if (use_int8_) {
+    Int8DenseGemm(output_tensor, input_tensor, N, num_inputs, num_outputs,
+                  w_s8_, w_scales_, comb_scales_, inv_act_scale_, act_zp_,
+                  dynamic_act_, int8_buf_, s32_buf_, zero_co_, row_scales_,
+                  sycl_queue);
+  } else {
+    oneapi::mkl::blas::column_major::gemm(
+        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+        num_outputs, N, num_inputs, alpha, ((const sycl::half *)weights_),
+        num_inputs, ((const sycl::half *)input_tensor), num_inputs, beta,
+        ((sycl::half *)output_tensor), num_outputs);
+  }
 #endif
 
    if (use_bias_ || (act_ != ACTIVATION_NONE)) {
@@ -651,11 +765,18 @@ void FCLayer<float>::Eval(int N, float* output_tensor,
   });
   #else
    //printf("3\n");
-   oneapi::mkl::blas::column_major::gemm(sycl_queue, transpose_type_transpose,
-        transpose_type_notranspose, num_outputs, N, num_inputs, alpha,
-        weights_, num_inputs, input_tensor, num_inputs, beta, output_tensor,
-        num_outputs);
-    
+   if (use_int8_) {
+     Int8DenseGemm(output_tensor, input_tensor, N, num_inputs, num_outputs,
+                   w_s8_, w_scales_, comb_scales_, inv_act_scale_, act_zp_,
+                   dynamic_act_, int8_buf_, s32_buf_, zero_co_, row_scales_,
+                   sycl_queue);
+   } else {
+     oneapi::mkl::blas::column_major::gemm(sycl_queue, transpose_type_transpose,
+          transpose_type_notranspose, num_outputs, N, num_inputs, alpha,
+          weights_, num_inputs, input_tensor, num_inputs, beta, output_tensor,
+          num_outputs);
+   }
+
     //event.wait();
   #endif
 
@@ -670,6 +791,13 @@ template <typename DataType>
 FCLayer<DataType>::~FCLayer() {
   sycl::free(weights_, sycl_queue_);
   sycl::free(biases_, sycl_queue_);
+  sycl::free(w_s8_, sycl_queue_);
+  sycl::free(w_scales_, sycl_queue_);
+  sycl::free(comb_scales_, sycl_queue_);
+  sycl::free(int8_buf_, sycl_queue_);
+  sycl::free(s32_buf_, sycl_queue_);
+  sycl::free(zero_co_, sycl_queue_);
+  sycl::free(row_scales_, sycl_queue_);
 }
 
 template <typename DataType>
@@ -1708,6 +1836,32 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
       sycl_queue_.memset(attn_zero_, 0, sizeof(int32_t)).wait();
     }
   }
+
+  // Wave-3 P3d promo (kind 15 sub 3, weight-only 256x4, dynamic-row): INT8
+  // GEMM over the gathered K-slice rows. Trigger on has_ip4_pol_int8 with
+  // well-formed vectors; otherwise the FP32 ComputePromotionLogits path stays.
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  if (weights.has_ip4_pol_int8 && !weights.ip4_pol_w_i8.empty() &&
+      weights.ip4_pol_w_scales.size() == 4 &&
+      weights.ip4_pol_w_i8.size() ==
+          weights.ip4_pol_w_scales.size() *
+              static_cast<size_t>(policy_d_model_)) {
+    use_ip4_pol_int8_ = UploadInt8Dense(
+        weights.ip4_pol_w_i8, weights.ip4_pol_w_scales,
+        weights.ip4_pol_act_scale, weights.ip4_pol_act_zp, policy_d_model_, 4,
+        8, max_batch_size_, sycl_queue_, &ip4_s8_, &ip4_w_scales_,
+        &ip4_comb_scales_, &ip4_inv_act_scale_, &ip4_act_zp_, &promo_u8_,
+        &promo_s32_, &promo_zero_, &promo_row_scales_);
+    ip4_dynamic_ = weights.ip4_pol_dynamic_act;
+    if (use_ip4_pol_int8_) {
+      promo_out_ = (DataType*)sycl::malloc_device(
+          sizeof(DataType) * static_cast<size_t>(max_batch_size_) * 8 * 4,
+          sycl_queue_);
+      CERR << "Using SYCL W8A8 INT8 promotion logits"
+           << (ip4_dynamic_ ? " (dynamic_act)." : " (static).");
+    }
+  }
+#endif
 
   for (const auto& enc : weights.pol_encoder) {
     EncoderBlock<DataType>* pW = new EncoderBlock<DataType>(
@@ -2991,8 +3145,38 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
   // policy_attn_logits interleaved to get concat for free)
   DataType* promotion_logits = output + 64 * 64;
 
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  if (use_ip4_pol_int8_) {
+    // Wave-3 P3d promo: INT8 GEMM over the gathered K-slice rows, then fold +
+    // add + interleave. 100% GPU, same oneMKL USM INT8 pattern as ip_pol/wqk.
+    const int num_inputs = policy_d_model_;
+    const int num_outputs = 4;
+    const int batch = N * 8;
+    QuantizePromoK8Slice<DataType>(promo_u8_, promo_row_scales_, wk, N,
+                                   num_inputs, ip4_inv_act_scale_, ip4_act_zp_,
+                                   ip4_dynamic_, sycl_queue);
+    oneapi::mkl::blas::column_major::gemm_bias(
+        sycl_queue, transpose_type_transpose, transpose_type_notranspose,
+        oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f, ip4_s8_,
+        num_inputs, int8_t(0), promo_u8_, num_inputs,
+        ip4_dynamic_ ? int8_t(128) : static_cast<int8_t>(ip4_act_zp_), 0.0f,
+        promo_s32_, num_outputs, promo_zero_);
+    if (ip4_dynamic_) {
+      dequantRowScaled(promo_out_, promo_s32_, promo_row_scales_,
+                       ip4_w_scales_, (DataType*)nullptr, batch, num_outputs,
+                       sycl_queue);
+    } else {
+      dequantS32ToDataType<DataType>(promo_out_, promo_s32_, ip4_comb_scales_,
+                                     batch, num_outputs, sycl_queue);
+    }
+    PromoOffsetsEpilogue<DataType>(promotion_logits, promo_out_, output, N,
+                                   sycl_queue);
+  } else
+#endif
+  {
   ComputePromotionLogits<DataType>(N, policy_d_model_, promotion_logits, wk,
                                    ip4_pol_w_, output, sycl_queue);
+  }
 }
 
 template <typename DataType>
@@ -3016,6 +3200,16 @@ AttentionPolicyHead<DataType>::~AttentionPolicyHead() {
       sycl::free(attn_int8_buf_, sycl_queue_);
       sycl::free(attn_s32_buf_, sycl_queue_);
       sycl::free(attn_zero_, sycl_queue_);
+  }
+  if (use_ip4_pol_int8_) {
+      sycl::free(ip4_s8_, sycl_queue_);
+      sycl::free(ip4_w_scales_, sycl_queue_);
+      sycl::free(ip4_comb_scales_, sycl_queue_);
+      sycl::free(promo_u8_, sycl_queue_);
+      sycl::free(promo_s32_, sycl_queue_);
+      sycl::free(promo_zero_, sycl_queue_);
+      sycl::free(promo_row_scales_, sycl_queue_);
+      sycl::free(promo_out_, sycl_queue_);
   }
       sycl::free(wqk_b_, sycl_queue_);
   for (const auto pEnc : encoder_weights_) delete pEnc;
@@ -3105,6 +3299,44 @@ template <typename DataType>
 EmbeddingLayer<DataType>::~EmbeddingLayer() {
     sycl::free(weights_, sycl_queue_);
     sycl::free(biases_, sycl_queue_);
+    sycl::free(w_s8_, sycl_queue_);
+    sycl::free(w_scales_, sycl_queue_);
+    sycl::free(comb_scales_, sycl_queue_);
+    sycl::free(int8_buf_, sycl_queue_);
+    sycl::free(s32_buf_, sycl_queue_);
+    sycl::free(zero_co_, sycl_queue_);
+    sycl::free(row_scales_, sycl_queue_);
+}
+
+template <typename DataType>
+void EmbeddingLayer<DataType>::EnableInt8(const std::vector<int8_t>& w_i8,
+                                          const std::vector<float>& w_scales,
+                                          float act_scale, uint8_t act_zp,
+                                          bool dynamic_act, int max_batch) {
+  const int num_inputs = this->input_->GetC();
+  const int num_outputs = this->GetC();
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  use_int8_ = UploadInt8Dense(w_i8, w_scales, act_scale, act_zp, num_inputs,
+                              num_outputs, 64, max_batch, sycl_queue_, &w_s8_,
+                              &w_scales_, &comb_scales_, &inv_act_scale_,
+                              &act_zp_, &int8_buf_, &s32_buf_, &zero_co_,
+                              &row_scales_);
+  dynamic_act_ = dynamic_act;
+  if (use_int8_) {
+    CERR << "Using SYCL W8A8 INT8 EmbeddingLayer (" << num_inputs << "x"
+         << num_outputs << (dynamic_act ? ", dynamic_act" : ", static")
+         << ").";
+  }
+#else
+  (void)w_i8;
+  (void)w_scales;
+  (void)act_scale;
+  (void)act_zp;
+  (void)max_batch;
+  (void)num_inputs;
+  (void)num_outputs;
+  (void)dynamic_act;
+#endif
 }
 
 template <typename DataType>
@@ -3118,9 +3350,19 @@ void EmbeddingLayer<DataType>::Eval(
   const int num_outputs = this->GetC();
   const int num_inputs = this->input_->GetC();
   const int batch = N * 64;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  if (use_int8_) {
+    Int8DenseGemm(output, input, batch, num_inputs, num_outputs, w_s8_,
+                  w_scales_, comb_scales_, inv_act_scale_, act_zp_,
+                  dynamic_act_, int8_buf_, s32_buf_, zero_co_, row_scales_,
+                  sycl_queue);
+  } else
+#endif
+  {
   cublasXgemm<DataType>(transpose_type_transpose, transpose_type_notranspose, num_outputs, batch,
                         num_inputs, 1.0f, weights_, num_inputs, input,
                         num_inputs, 0.0f, output, num_outputs, sycl_queue);
+  }
   addBiasBatched(output, output, biases_, 1, batch, num_outputs, act_, sycl_queue);
 }
 
@@ -3183,6 +3425,31 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
     sycl_queue_.memcpy(scratch, kPosEncoding, size);
     copyTypeConverted(pos_encoding_, (float*)scratch, size, sycl_queue_);
   }
+
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  // Wave-3 P3c ip_emb W8A8 INT8 (kind 16, static, SQ109 plane 109).
+  if (weights.has_ip_emb_int8) {
+    const int emb_in_ch =
+        input_c_ + (is_pe_dense_embedding_ ? embedding_dense_size_
+                                           : kNumPosEncodingChannels);
+    use_ip_emb_int8_ = UploadInt8Dense(
+        weights.ip_emb_w_i8, weights.ip_emb_w_scales,
+        weights.ip_emb_act_scale, weights.ip_emb_act_zp, emb_in_ch,
+        embedding_op_size_, 64, max_batch_size, sycl_queue_, &ip_emb_s8_,
+        &ip_emb_w_scales_, &ip_emb_comb_scales_, &ip_emb_inv_act_scale_,
+        &ip_emb_act_zp_, &ip_emb_u8_, &ip_emb_s32_, &ip_emb_zero_,
+        &ip_emb_row_scales_);
+    ip_emb_dynamic_act_ = weights.ip_emb_dynamic_act;
+    ip_emb_sq109_ = weights.ip_emb_sq109;
+    ip_emb_in_ch_ = emb_in_ch;
+    if (use_ip_emb_int8_) {
+      CERR << "Using SYCL W8A8 INT8 ip_emb (" << emb_in_ch << "x"
+           << embedding_op_size_ << (ip_emb_dynamic_act_ ? ", dynamic_act"
+                                                         : ", static")
+           << (ip_emb_sq109_ ? ", SQ109" : "") << ").";
+    }
+  }
+#endif
 
   if (has_gating_) {
     allocAndUpload<DataType>(&ip_mult_gate_, weights.ip_mult_gate, scratch, sycl_queue_);
@@ -3262,6 +3529,13 @@ AttentionBody<DataType>::~AttentionBody() {
   if (int32_zero_co_) sycl::free(int32_zero_co_, sycl_queue_);
   sycl::free(ip_emb_w_, sycl_queue_);
   sycl::free(ip_emb_b_, sycl_queue_);
+  sycl::free(ip_emb_s8_, sycl_queue_);
+  sycl::free(ip_emb_w_scales_, sycl_queue_);
+  sycl::free(ip_emb_comb_scales_, sycl_queue_);
+  sycl::free(ip_emb_u8_, sycl_queue_);
+  sycl::free(ip_emb_s32_, sycl_queue_);
+  sycl::free(ip_emb_zero_, sycl_queue_);
+  sycl::free(ip_emb_row_scales_, sycl_queue_);
   if (is_pe_dense_embedding_) {
     sycl::free(ip_emb_pre_w_, sycl_queue_);
     sycl::free(ip_emb_pre_b_, sycl_queue_);
@@ -3366,10 +3640,27 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       const int num_outputs = embedding_op_size_;
       const int num_inputs = inputC;
       const int batch = N * 64;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (use_ip_emb_int8_ && num_inputs == ip_emb_in_ch_) {
+        // SQ109: stored INT8 weights carry x100 in the plane-109 column, so
+        // divide input plane 109 by 100 before quantize. In-place on temp,
+        // which LayerNorm below fully overwrites (dead after this GEMM).
+        if (ip_emb_sq109_) {
+          ScalePlane109<DataType>(temp, batch, num_inputs, sycl_queue);
+        }
+        Int8DenseGemm(embedding, temp, batch, num_inputs, num_outputs,
+                      ip_emb_s8_, ip_emb_w_scales_, ip_emb_comb_scales_,
+                      ip_emb_inv_act_scale_, ip_emb_act_zp_,
+                      ip_emb_dynamic_act_, ip_emb_u8_, ip_emb_s32_,
+                      ip_emb_zero_, ip_emb_row_scales_, sycl_queue);
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose, transpose_type_notranspose, num_outputs,
                             batch, num_inputs, 1.0f, (const DataType*)ip_emb_w_,
                             num_inputs, temp, num_inputs, 0.0f, embedding,
                             num_outputs, sycl_queue);
+      }
       // embedding layer norm with fused in bias add of previous gemm.
       LayerNorm<DataType>(N * 64, embedding_op_size_, temp, embedding,
                           ip_emb_b_, (DataType*)nullptr, ip_emb_ln_g_,
@@ -3420,10 +3711,28 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       const int num_outputs = embedding_op_size_;
       const int num_inputs = inputC;
       const int batch = N * 64;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (use_ip_emb_int8_ && num_inputs == ip_emb_in_ch_) {
+        // SQ109: see dense-PE branch above. In-place on scratch, which is
+        // dead after this GEMM (encoders reuse it as staging).
+        if (ip_emb_sq109_) {
+          ScalePlane109<DataType>((DataType*)scratch, batch, num_inputs,
+                                  sycl_queue);
+        }
+        Int8DenseGemm(embedding, (DataType*)scratch, batch, num_inputs,
+                      num_outputs, ip_emb_s8_, ip_emb_w_scales_,
+                      ip_emb_comb_scales_, ip_emb_inv_act_scale_,
+                      ip_emb_act_zp_, ip_emb_dynamic_act_, ip_emb_u8_,
+                      ip_emb_s32_, ip_emb_zero_, ip_emb_row_scales_,
+                      sycl_queue);
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose, transpose_type_notranspose, num_outputs,
                             batch, num_inputs, 1.0f, (const DataType*)ip_emb_w_,
                             num_inputs, (DataType*)scratch, num_inputs, 0.0f,
                             embedding, num_outputs, sycl_queue);
+      }
       addBiasBatched(embedding, embedding, ip_emb_b_, 1, batch, num_outputs,
                      activations_.default_activation, sycl_queue);
     }
@@ -3488,6 +3797,46 @@ ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
 
   allocAndUpload<DataType>(&ip2_val_w_, weights.ip2_val_w, scratch, sycl_queue);
   allocAndUpload<DataType>(&ip2_val_b_, weights.ip2_val_b, scratch, sycl_queue);
+  max_batch_size_ = max_batch_size;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+  // Wave-3 P3a (ip_val, ip1_val static) + P3d (ip2_val dynamic-row) W8A8 INT8
+  // (kind 19, subs 0/1/2 per-layer). Trigger per layer on its has_* flag with
+  // well-formed vectors; missed layers stay FP32.
+  if (attention_body_ && weights.has_ip_val_int8) {
+    use_ip_val_int8_ = UploadInt8Dense(
+        weights.ip_val_w_i8, weights.ip_val_w_scales,
+        weights.ip_val_act_scale, weights.ip_val_act_zp, this->input_->GetC(),
+        embedding_size_, 64, max_batch_size, sycl_queue_, &ip_val_s8_,
+        &ip_val_w_scales_, &ip_val_comb_scales_, &ip_val_inv_act_scale_,
+        &ip_val_act_zp_, &ip_val_u8_, &ip_val_s32_, &ip_val_zero_,
+        &ip_val_row_scales_);
+    ip_val_dynamic_ = weights.ip_val_dynamic_act;
+  }
+  if (weights.has_ip1_val_int8) {
+    use_ip1_val_int8_ = UploadInt8Dense(
+        weights.ip1_val_w_i8, weights.ip1_val_w_scales,
+        weights.ip1_val_act_scale, weights.ip1_val_act_zp,
+        embedding_size_ * 64, value_hidden_size_, 1, max_batch_size,
+        sycl_queue_, &ip1_val_s8_, &ip1_val_w_scales_, &ip1_val_comb_scales_,
+        &ip1_val_inv_act_scale_, &ip1_val_act_zp_, &ip1_val_u8_, &ip1_val_s32_,
+        &ip1_val_zero_, &ip1_val_row_scales_);
+    ip1_val_dynamic_ = weights.ip1_val_dynamic_act;
+  }
+  if (weights.has_ip2_val_int8) {
+    use_ip2_val_int8_ = UploadInt8Dense(
+        weights.ip2_val_w_i8, weights.ip2_val_w_scales,
+        weights.ip2_val_act_scale, weights.ip2_val_act_zp, value_hidden_size_,
+        wdl_ ? 3 : 1, 1, max_batch_size, sycl_queue_, &ip2_val_s8_,
+        &ip2_val_w_scales_, &ip2_val_comb_scales_, &ip2_val_inv_act_scale_,
+        &ip2_val_act_zp_, &ip2_val_u8_, &ip2_val_s32_, &ip2_val_zero_,
+        &ip2_val_row_scales_);
+    ip2_val_dynamic_ = weights.ip2_val_dynamic_act;
+  }
+  if (use_ip_val_int8_ || use_ip1_val_int8_ || use_ip2_val_int8_) {
+    CERR << "Using SYCL W8A8 INT8 value head"
+         << (use_ip2_val_int8_ && ip2_val_dynamic_ ? " (+dynamic P3d)." : ".");
+  }
+#endif
 }
 
 template <typename DataType>
@@ -3500,6 +3849,27 @@ ValueHead<DataType>::~ValueHead() {
   sycl::free(ip1_val_b_, sycl_queue_);
   sycl::free(ip2_val_w_, sycl_queue_);
   sycl::free(ip2_val_b_, sycl_queue_);
+  sycl::free(ip_val_s8_, sycl_queue_);
+  sycl::free(ip_val_w_scales_, sycl_queue_);
+  sycl::free(ip_val_comb_scales_, sycl_queue_);
+  sycl::free(ip_val_u8_, sycl_queue_);
+  sycl::free(ip_val_s32_, sycl_queue_);
+  sycl::free(ip_val_zero_, sycl_queue_);
+  sycl::free(ip_val_row_scales_, sycl_queue_);
+  sycl::free(ip1_val_s8_, sycl_queue_);
+  sycl::free(ip1_val_w_scales_, sycl_queue_);
+  sycl::free(ip1_val_comb_scales_, sycl_queue_);
+  sycl::free(ip1_val_u8_, sycl_queue_);
+  sycl::free(ip1_val_s32_, sycl_queue_);
+  sycl::free(ip1_val_zero_, sycl_queue_);
+  sycl::free(ip1_val_row_scales_, sycl_queue_);
+  sycl::free(ip2_val_s8_, sycl_queue_);
+  sycl::free(ip2_val_w_scales_, sycl_queue_);
+  sycl::free(ip2_val_comb_scales_, sycl_queue_);
+  sycl::free(ip2_val_u8_, sycl_queue_);
+  sycl::free(ip2_val_s32_, sycl_queue_);
+  sycl::free(ip2_val_zero_, sycl_queue_);
+  sycl::free(ip2_val_row_scales_, sycl_queue_);
 }
 
 template <typename DataType>
@@ -3513,10 +3883,21 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     const int num_outputs = embedding_size_;
     const int batch = N * 64;
     if (attention_body_) {
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+      if (use_ip_val_int8_) {
+        Int8DenseGemm(buffer, input, batch, num_inputs, num_outputs,
+                      ip_val_s8_, ip_val_w_scales_, ip_val_comb_scales_,
+                      ip_val_inv_act_scale_, ip_val_act_zp_, ip_val_dynamic_,
+                      ip_val_u8_, ip_val_s32_, ip_val_zero_,
+                      ip_val_row_scales_, sycl_queue);
+      } else
+#endif
+      {
       cublasXgemm<DataType>(transpose_type_transpose, transpose_type_notranspose, num_outputs,
                             batch, num_inputs, 1.0f, (const DataType*)ip_val_w_,
                             num_inputs, input, num_inputs, 0.0f, buffer,
                             num_outputs, sycl_queue);
+      }
       addBiasBatched<DataType>(buffer, buffer, ip_val_b_, 1, batch, num_outputs,
                                act_, sycl_queue);
 
@@ -3531,10 +3912,21 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     const int num_outputs = value_hidden_size_;
     const int batch = N;
     DataType* layer_out = (DataType*)scratch;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+    if (use_ip1_val_int8_) {
+      Int8DenseGemm(layer_out, buffer, batch, num_inputs, num_outputs,
+                    ip1_val_s8_, ip1_val_w_scales_, ip1_val_comb_scales_,
+                    ip1_val_inv_act_scale_, ip1_val_act_zp_, ip1_val_dynamic_,
+                    ip1_val_u8_, ip1_val_s32_, ip1_val_zero_,
+                    ip1_val_row_scales_, sycl_queue);
+    } else
+#endif
+    {
     cublasXgemm<DataType>(transpose_type_transpose, transpose_type_notranspose, num_outputs, batch,
                           num_inputs, 1.0f, (const DataType*)ip1_val_w_,
                           num_inputs, buffer, num_inputs, 0.0f, layer_out,
                           num_outputs, sycl_queue);
+    }
     addBiasBatched<DataType>(layer_out, layer_out, ip1_val_b_, 1, batch,
                              num_outputs, act_, sycl_queue);
   }
@@ -3545,10 +3937,22 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     const int num_outputs = wdl_ ? 3 : 1;
     const int batch = N;
     DataType* layer_out = (DataType*)output;
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+    if (use_ip2_val_int8_) {
+      Int8DenseGemm(layer_out, (DataType*)scratch, batch, num_inputs,
+                    num_outputs, ip2_val_s8_, ip2_val_w_scales_,
+                    ip2_val_comb_scales_, ip2_val_inv_act_scale_,
+                    ip2_val_act_zp_, ip2_val_dynamic_, ip2_val_u8_,
+                    ip2_val_s32_, ip2_val_zero_, ip2_val_row_scales_,
+                    sycl_queue);
+    } else
+#endif
+    {
     cublasXgemm<DataType>(transpose_type_transpose, transpose_type_notranspose, num_outputs, batch,
                           num_inputs, 1.0f, (const DataType*)ip2_val_w_,
                           num_inputs, (DataType*)scratch, num_inputs, 0.0f,
                           layer_out, num_outputs, sycl_queue);
+    }
     addVectors(layer_out, layer_out, ip2_val_b_, num_outputs * batch,
                num_outputs * batch, num_outputs,
                wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, sycl_queue);

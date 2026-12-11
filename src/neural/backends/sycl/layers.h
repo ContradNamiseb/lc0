@@ -24,6 +24,8 @@
 #include <sycl/sycl.hpp>
 
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 #include "sycl_common.h"
 #include "neural/backends/shared/activation.h"
@@ -86,6 +88,11 @@ class FCLayer : public BaseLayer<DataType> {
   ~FCLayer();
 
   void LoadWeights(float* cpuWeight, float* cpuBias, void* scratch);
+  // Optional W8A8 INT8 dense GEMM (Wave-3 P3b/P3d MLH heads). Default off;
+  // call after LoadWeights when the QCAL sidecar carries INT8 for this layer.
+  void EnableInt8(const std::vector<int8_t>& w_i8,
+                  const std::vector<float>& w_scales, float act_scale,
+                  uint8_t act_zp, bool dynamic_act, int max_batch);
   //void Eval(int N, DataType* output, const DataType* input,
   //          const DataType* input2, void* scratch, size_t scratch_size,
   //          cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr stream,
@@ -100,6 +107,18 @@ class FCLayer : public BaseLayer<DataType> {
   const ActivationFunction act_;
   DataType* weights_ = nullptr;
   DataType* biases_ = nullptr;
+  // W8A8 INT8 staging (allocated by EnableInt8, 100% GPU, no per-Eval malloc).
+  bool use_int8_ = false;
+  int8_t* w_s8_ = nullptr;
+  float* w_scales_ = nullptr;
+  float* comb_scales_ = nullptr;
+  float inv_act_scale_ = 0.0f;
+  uint8_t act_zp_ = 0;
+  bool dynamic_act_ = false;
+  uint8_t* int8_buf_ = nullptr;
+  int32_t* s32_buf_ = nullptr;
+  int32_t* zero_co_ = nullptr;
+  float* row_scales_ = nullptr;
 };
 
 template <typename DataType>
@@ -489,6 +508,20 @@ class AttentionPolicyHead : public BaseLayer<DataType> {
   uint8_t *attn_int8_buf_ = nullptr;
   int32_t *attn_s32_buf_ = nullptr;
   int32_t *attn_zero_ = nullptr;
+  // Wave-3 P3d promo (kind 15 sub 3, weight-only, dynamic-row): INT8 GEMM over
+  // the gathered K-slice rows + PromoOffsetsEpilogue. 100% GPU.
+  bool use_ip4_pol_int8_ = false;
+  int8_t *ip4_s8_ = nullptr;
+  float *ip4_w_scales_ = nullptr;
+  float *ip4_comb_scales_ = nullptr;
+  float ip4_inv_act_scale_ = 0.0f;
+  uint8_t ip4_act_zp_ = 0;
+  bool ip4_dynamic_ = false;
+  uint8_t *promo_u8_ = nullptr;
+  int32_t *promo_s32_ = nullptr;
+  int32_t *promo_zero_ = nullptr;
+  float *promo_row_scales_ = nullptr;
+  DataType *promo_out_ = nullptr;
   int max_batch_size_ = 0;
 
   int embedding_op_size_;
@@ -515,6 +548,10 @@ class EmbeddingLayer : public BaseLayer<DataType> {
                  const std::vector<float>& biases, void* scratch,
                  ActivationFunction activation, sycl::queue &sycl_queue);
   ~EmbeddingLayer();
+  // Optional W8A8 INT8 dense GEMM (Wave-3 P3b MLH ip_mov). Default off.
+  void EnableInt8(const std::vector<int8_t>& w_i8,
+                  const std::vector<float>& w_scales, float act_scale,
+                  uint8_t act_zp, bool dynamic_act, int max_batch);
 
   //void Eval(int N, DataType* output, const DataType* input,
   //          const DataType* input2, void* scratch, size_t scratch_size,
@@ -528,6 +565,18 @@ class EmbeddingLayer : public BaseLayer<DataType> {
  private:
   DataType *weights_, *biases_;
   ActivationFunction act_;
+  // W8A8 INT8 staging (allocated by EnableInt8, 100% GPU, no per-Eval malloc).
+  bool use_int8_ = false;
+  int8_t* w_s8_ = nullptr;
+  float* w_scales_ = nullptr;
+  float* comb_scales_ = nullptr;
+  float inv_act_scale_ = 0.0f;
+  uint8_t act_zp_ = 0;
+  bool dynamic_act_ = false;
+  uint8_t* int8_buf_ = nullptr;
+  int32_t* s32_buf_ = nullptr;
+  int32_t* zero_co_ = nullptr;
+  float* row_scales_ = nullptr;
 };
 
 // The Attention body implementation
@@ -563,6 +612,22 @@ class AttentionBody : public BaseLayer<DataType> {
   // GPU allocations to hold various weights used by the attention net body.
   DataType *ip_emb_pre_w_, *ip_emb_pre_b_;  // input position preprocessing weights.
   DataType *ip_emb_w_, *ip_emb_b_;          // "embedding" layer in net body
+  // Wave-3 P3c ip_emb W8A8 INT8 (kind 16, static, SQ109 plane 109).
+  // Consumes calibrated w_i8/w_scales; input plane 109 is divided by 100
+  // before quantize (see ScalePlane109). 100% GPU.
+  bool use_ip_emb_int8_ = false;
+  int8_t* ip_emb_s8_ = nullptr;
+  float* ip_emb_w_scales_ = nullptr;
+  float* ip_emb_comb_scales_ = nullptr;
+  float ip_emb_inv_act_scale_ = 0.0f;
+  uint8_t ip_emb_act_zp_ = 0;
+  bool ip_emb_dynamic_act_ = false;
+  bool ip_emb_sq109_ = false;
+  int ip_emb_in_ch_ = 0;
+  uint8_t* ip_emb_u8_ = nullptr;
+  int32_t* ip_emb_s32_ = nullptr;
+  int32_t* ip_emb_zero_ = nullptr;
+  float* ip_emb_row_scales_ = nullptr;
   DataType *ip_emb_ln_g_, *ip_emb_ln_b_;  // input embedding layernorm gamma and beta
   DataType *ip_mult_gate_, *ip_add_gate_;   // input gating
   DataType *ip_emb_ffn_d1_w_, *ip_emb_ffn_d1_b_;  // input embedding FFN dense1 weights
@@ -627,6 +692,43 @@ class ValueHead : public BaseLayer<DataType> {
   DataType *ip1_val_w_, *ip1_val_b_;        // "FC1" in value head
   DataType *ip2_val_w_, *ip2_val_b_;        // "FC2" in value head
   DataType *ip_val_err_w_, *ip_val_err_b_;  // value error "FC" weights
+  // Wave-3 P3a (ip_val, ip1_val static) + P3d (ip2_val dynamic-row) W8A8 INT8
+  // (kind 19, subs 0/1/2 per-layer). Consume calibrated w_i8/w_scales;
+  // 100% GPU, no per-Eval malloc.
+  int max_batch_size_ = 0;
+  bool use_ip_val_int8_ = false;
+  int8_t* ip_val_s8_ = nullptr;
+  float* ip_val_w_scales_ = nullptr;
+  float* ip_val_comb_scales_ = nullptr;
+  float ip_val_inv_act_scale_ = 0.0f;
+  uint8_t ip_val_act_zp_ = 0;
+  bool ip_val_dynamic_ = false;
+  uint8_t* ip_val_u8_ = nullptr;
+  int32_t* ip_val_s32_ = nullptr;
+  int32_t* ip_val_zero_ = nullptr;
+  float* ip_val_row_scales_ = nullptr;
+  bool use_ip1_val_int8_ = false;
+  int8_t* ip1_val_s8_ = nullptr;
+  float* ip1_val_w_scales_ = nullptr;
+  float* ip1_val_comb_scales_ = nullptr;
+  float ip1_val_inv_act_scale_ = 0.0f;
+  uint8_t ip1_val_act_zp_ = 0;
+  bool ip1_val_dynamic_ = false;
+  uint8_t* ip1_val_u8_ = nullptr;
+  int32_t* ip1_val_s32_ = nullptr;
+  int32_t* ip1_val_zero_ = nullptr;
+  float* ip1_val_row_scales_ = nullptr;
+  bool use_ip2_val_int8_ = false;
+  int8_t* ip2_val_s8_ = nullptr;
+  float* ip2_val_w_scales_ = nullptr;
+  float* ip2_val_comb_scales_ = nullptr;
+  float ip2_val_inv_act_scale_ = 0.0f;
+  uint8_t ip2_val_act_zp_ = 0;
+  bool ip2_val_dynamic_ = false;
+  uint8_t* ip2_val_u8_ = nullptr;
+  int32_t* ip2_val_s32_ = nullptr;
+  int32_t* ip2_val_zero_ = nullptr;
+  float* ip2_val_row_scales_ = nullptr;
 
   int embedding_size_;
   int value_hidden_size_;

@@ -2026,6 +2026,157 @@ template void ComputePromotionLogits<float>(int N, int C, float* output,
                                             const float* keys, const float* ppo,
                                             const float* policy_attn_logits, sycl::queue &sycl_queue);
 
+template <typename T>
+void ScalePlane109(T* data, int rows, int cols, sycl::queue& sycl_queue) {
+  // Wave-3 P3c SQ109: INT8 ip_emb weights carry x100 in the plane-109 column,
+  // so the runtime divides input plane 109 by 100 before static uint8
+  // quantize. In-place on the ip_emb GEMM input buffer, which is dead after
+  // the GEMM (see AttentionBody::Eval); 100% GPU.
+  if (rows <= 0 || cols <= 109) return;
+  constexpr int kPlane = 109;
+  constexpr float kInv100 = 0.01f;
+  sycl_queue.parallel_for(
+      sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> idx) {
+        const size_t r = idx[0];
+        T* row = data + r * static_cast<size_t>(cols);
+        row[kPlane] =
+            static_cast<T>(static_cast<float>(row[kPlane]) * kInv100);
+      });
+}
+
+template void ScalePlane109<sycl::half>(sycl::half* data, int rows, int cols,
+                                        sycl::queue& sycl_queue);
+template void ScalePlane109<float>(float* data, int rows, int cols,
+                                   sycl::queue& sycl_queue);
+
+template <typename SrcType>
+void QuantizePromoK8Slice(uint8_t* dst_u8, float* row_scales, const SrcType* wk,
+                          int N, int C, float inv_scale, int zp, bool dynamic_act,
+                          sycl::queue& sycl_queue) {
+  // Wave-3 P3d promo: gather K-slice rows [56,64) of wk [N,64,C] + quantize to
+  // [N*8,C]. Dynamic: symmetric s8 per-row (scale=max(absmax,1e-6)/127,
+  // q=clamp(rint(x/scale),-127,127) stored +128); static: u8
+  // q=clamp(rint(x*inv_scale)+zp). 100% GPU.
+  if (N <= 0 || C <= 0) return;
+  const int rows = N * 8;
+  const float fzp = static_cast<float>(zp);
+  if (dynamic_act) {
+    // One 256-wide work-group per row (same occupancy rationale as
+    // quantizeSymmetricS8PerRow).
+    constexpr int kWG = 256;
+    sycl_queue.submit([&](sycl::handler& cgh) {
+      sycl::local_accessor<float, 1> red(sycl::range<1>(kWG), cgh);
+      cgh.parallel_for(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWG),
+                            sycl::range<1>(kWG)),
+          [=](sycl::nd_item<1> item) {
+            const int r = static_cast<int>(item.get_group(0));
+            const int lid = static_cast<int>(item.get_local_id(0));
+            const int n = r / 8;
+            const int w = r - n * 8;
+            const SrcType* row_in =
+                wk + (static_cast<size_t>(n) * 64 + 56 + w) * C;
+            float partial = 0.0f;
+            for (int c = lid; c < C; c += kWG) {
+              const float a = sycl::fabs(static_cast<float>(row_in[c]));
+              if (a > partial) partial = a;
+            }
+            red[lid] = partial;
+            item.barrier(sycl::access::fence_space::local_space);
+            for (int stride = kWG >> 1; stride > 0; stride >>= 1) {
+              if (lid < stride) {
+                const float other = red[lid + stride];
+                if (other > red[lid]) red[lid] = other;
+              }
+              item.barrier(sycl::access::fence_space::local_space);
+            }
+            const float absmax = red[0];
+            float scale = absmax / 127.0f;
+            if (!(scale >= 1e-6f)) scale = 1e-6f;
+            if (lid == 0) row_scales[r] = scale;
+            const float inv = 1.0f / scale;
+            uint8_t* row_out = dst_u8 + static_cast<size_t>(r) * C;
+            for (int c = lid; c < C; c += kWG) {
+              float qf = sycl::rint(static_cast<float>(row_in[c]) * inv);
+              if (qf > 127.0f) qf = 127.0f;
+              if (qf < -127.0f) qf = -127.0f;
+              row_out[c] =
+                  static_cast<uint8_t>(static_cast<int>(qf) + 128);
+            }
+          });
+    });
+    return;
+  }
+  const int total = rows * C;
+  const int kBlockSize = 256;
+  const int blocks = DivUp(total, kBlockSize);
+  sycl_queue.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(blocks * kBlockSize),
+                        sycl::range<1>(kBlockSize)),
+      [=](sycl::nd_item<1> item) {
+        const int tid = static_cast<int>(item.get_global_linear_id());
+        if (tid >= total) return;
+        const int r = tid / C;
+        const int c = tid - r * C;
+        const int n = r / 8;
+        const int w = r - n * 8;
+        const float x = static_cast<float>(
+            wk[(static_cast<size_t>(n) * 64 + 56 + w) * C + c]);
+        const float qf =
+            sycl::clamp(sycl::rint(x * inv_scale + fzp), 0.0f, 255.0f);
+        dst_u8[tid] = static_cast<uint8_t>(qf);
+      });
+}
+
+template void QuantizePromoK8Slice<float>(uint8_t* dst_u8, float* row_scales,
+                                          const float* wk, int N, int C,
+                                          float inv_scale, int zp,
+                                          bool dynamic_act,
+                                          sycl::queue& sycl_queue);
+template void QuantizePromoK8Slice<sycl::half>(
+    uint8_t* dst_u8, float* row_scales, const sycl::half* wk, int N, int C,
+    float inv_scale, int zp, bool dynamic_act, sycl::queue& sycl_queue);
+
+template <typename T>
+void PromoOffsetsEpilogue(T* output, const T* offsets,
+                          const T* policy_attn_logits, int N,
+                          sycl::queue& sycl_queue) {
+  // Wave-3 P3d promo epilogue over the INT8-GEMM offsets [N,8,4]: knight-row
+  // fold (offsets[w,c] += offsets[w,3]), add the policy slice, interleave
+  // into the policy output tail. Mirrors phases 2-3 of
+  // promotion_logits_kernel; 100% GPU.
+  if (N <= 0) return;
+  constexpr int kStride = 64 * 64 + 8 * 24;
+  sycl::range<3> blockDim(1, 8, 24);
+  sycl_queue.parallel_for(
+      sycl::nd_range<3>(sycl::range<3>(1, 1, static_cast<size_t>(N)) * blockDim,
+                        blockDim),
+      [=](sycl::nd_item<3> item) {
+        const int n = static_cast<int>(item.get_group(2));
+        const int y = static_cast<int>(item.get_local_id(1));
+        const int x = static_cast<int>(item.get_local_id(2));
+        const int threadInGroup = y * 24 + x;
+        const int w = x / 3;
+        const int c = x % 3;
+        const T* off = offsets + static_cast<size_t>(n) * 8 * 4;
+        const float promo = static_cast<float>(off[w * 4 + c]) +
+                            static_cast<float>(off[w * 4 + 3]);
+        const float logit = static_cast<float>(
+            policy_attn_logits[static_cast<size_t>(n) * kStride +
+                               (48 + y) * 64 + (56 + w)]);
+        output[static_cast<size_t>(n) * kStride + threadInGroup] =
+            static_cast<T>(promo + logit);
+      });
+}
+
+template void PromoOffsetsEpilogue<sycl::half>(sycl::half* output,
+                                               const sycl::half* offsets,
+                                               const sycl::half* policy_attn_logits,
+                                               int N, sycl::queue& sycl_queue);
+template void PromoOffsetsEpilogue<float>(float* output, const float* offsets,
+                                         const float* policy_attn_logits, int N,
+                                         sycl::queue& sycl_queue);
+
 template void convertNCHWtoNHWC<sycl::half, float>(sycl::half* output_tensor,
                                              const float* input_tensor, int Nin,
                                              int Cin, int Nout, int Cout, int H,
