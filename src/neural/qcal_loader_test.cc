@@ -1696,16 +1696,18 @@ void WinoF2DynGate(const char* src, const char* qcal, size_t nblocks,
       auto d = DecodeF32Vec(*bd);
       ASSERT_EQ(d.size(), fp_b.size());
       for (size_t i = 0; i < fp_b.size(); ++i) fp_b[i] += d[i];
-      const auto& bl = k == 0 ? loaded.weights.weights()
-                                        .residual((int)b)
-                                        .conv1()
-                                        .biases()
-                                : loaded.weights.weights()
-                                        .residual((int)b)
-                                        .conv2()
-                                        .biases();
-      max_bias = std::max(max_bias, MaxAbsDiff(LayerAdapter(bl).as_vector(),
-                                               fp_b));
+      const auto& bl =
+          k == 0 ? loaded.weights.weights().residual((int)b).conv1().biases()
+                 : loaded.weights.weights().residual((int)b).conv2().biases();
+      max_bias =
+          std::max(max_bias, MaxAbsDiff(LayerAdapter(bl).as_vector(), fp_b));
+      // Stage 6B follow-up: the backend consumes BaseWeights (post-fold),
+      // not the proto. The proto biases arrive BN-folded (loader applied
+      // folding + FBC delta); BaseWeights must not refold them (double-fold
+      // silently scaled biases ~5x and saturated the trunk).
+      const auto& cbb = k == 0 ? bw.residual[b].conv1 : bw.residual[b].conv2;
+      EXPECT_LE(MaxAbsDiff(cbb.biases, fp_b), 1e-6f)
+          << "double-folded biases " << b << "/" << k;
     }
   }
   EXPECT_EQ(total_diffs, 0u);

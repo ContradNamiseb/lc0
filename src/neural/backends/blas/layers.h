@@ -153,9 +153,20 @@ class ResidualBlock : public BaseLayer<use_eigen> {
   const bool nhwc_layout_;
   std::optional<Int8Weights> conv1_int8_;
   std::optional<Int8Weights> conv2_int8_;
+  // Stage 6B-2: per-conv fused Winograd F(2x2,3x3) dynamic INT8. Present when
+  // the conv carries winograd_f2 payloads and a VNNI/AVX2 dynamic kernel can
+  // run; takes precedence over the static path in Eval (NCHW).
+  std::optional<DynamicWinogradF2Int8> wino1_;
+  std::optional<DynamicWinogradF2Int8> wino2_;
   std::vector<float> se_w1_t_;
   std::vector<float> se_w2_t_;
 };
+
+// Stage 6B-2: true when this trunk conv can run the fused Winograd F(2x2,3x3)
+// dynamic INT8 path (winograd_f2 payloads with 16*Cout scales present, and a
+// VNNI/AVX2 dynamic kernel available on this CPU).
+bool CanUseWinogradF2Int8(const MultiHeadWeights::ConvBlock& conv,
+                          Int8Kernel int8_kernel);
 
 // A fully connected layer over each sample's whole input.
 // Wave 3 Task 1B: optional W8A8 INT8 (static via Int8Weights or dynamic-row

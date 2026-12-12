@@ -24,11 +24,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <random>
 #include <thread>
 #include <vector>
 
 #include "neural/backends/blas/int8/int8_layers.h"
+#include "neural/loader.h"
+#include "neural/network_legacy.h"
+#include "neural/qcal_loader.h"
 #include "utils/exception.h"
 
 namespace lczero {
@@ -1908,6 +1912,260 @@ TEST(BlasInt8VnniTest, Avx2LayerNormSoftmaxMhaGemmFp32AndPrepParity) {
   }
 }
 #endif
+
+// Stage 6B-2: Winograd F(2x2,3x3) dynamic INT8 numerical parity vs direct
+// FP32 spatial conv. Exercises the fused 3-pass DynamicWinogradF2Int8 path
+// (transform + per-(point, tile) quantize, 16 parallel per-point GEMMs,
+// inverse + bias + activation) on every available dynamic kernel with a
+// multi-thread pool. Tolerances mirror the SYCL CPU reference: the math must
+// match a transcription bug would miss by orders of magnitude more than INT8
+// noise.
+TEST(BlasInt8VnniTest, WinogradF2DynamicParity) {
+  std::vector<Int8Kernel> kernels;
+  if (CpuSupportsAvx512Vnni()) kernels.push_back(Int8Kernel::kVnniAvx512);
+  if (CpuSupportsAvx2()) kernels.push_back(Int8Kernel::kAvx2);
+  if (kernels.empty()) GTEST_SKIP();
+  std::mt19937 rng(1234);
+  std::uniform_real_distribution<float> dval(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> wval(-0.2f, 0.2f);
+  Int8ThreadPool pool(4);
+
+  constexpr double kG[4][3] = {
+      {1.0, 0.0, 0.0}, {0.5, 0.5, 0.5}, {0.5, -0.5, 0.5}, {0.0, 0.0, 1.0}};
+  for (Int8Kernel kernel : kernels) {
+    // (C, N, mish): small dims plus engine-realistic 128/192 trunk widths
+    // (multi-block GEMM paths, 16/36 KB per-point panels).
+    const int trials_C[5] = {16, 16, 32, 128, 192};
+    const int trials_N[5] = {1, 2, 2, 2, 1};
+    const bool trials_mish[5] = {false, true, false, false, true};
+    for (int trial = 0; trial < 5; ++trial) {
+      const int C = trials_C[trial];
+      const int N = trials_N[trial];
+      const bool mish = trials_mish[trial];
+      const ActivationFunction act = mish ? ACTIVATION_MISH : ACTIVATION_RELU;
+      std::vector<float> input(static_cast<size_t>(N) * C * 64);
+      for (auto& v : input) v = dval(rng);
+      std::vector<float> wspatial(static_cast<size_t>(C) * C * 9);
+      for (auto& v : wspatial) v = wval(rng);
+      std::vector<float> bias(C);
+      for (auto& v : bias) v = dval(rng) * 0.1f;
+      // Exact U = G W G^T in double (matches loader/emitter).
+      std::vector<int8_t> Uq(static_cast<size_t>(16) * C * C);
+      std::vector<float> wscales(static_cast<size_t>(16) * C);
+      for (int p = 0; p < 16; ++p) {
+        const int a = p / 4, b = p % 4;
+        for (int o = 0; o < C; ++o) {
+          float mx = 0.0f;
+          for (int ci = 0; ci < C; ++ci) {
+            double acc = 0.0;
+            for (int e = 0; e < 3; ++e) {
+              for (int f = 0; f < 3; ++f) {
+                acc +=
+                    kG[a][e] *
+                    wspatial[((static_cast<size_t>(o) * C + ci) * 3 + e) * 3 +
+                             f] *
+                    kG[b][f];
+              }
+            }
+            mx = std::max(mx, std::fabs(static_cast<float>(acc)));
+          }
+          const float sc = std::max(mx, 1e-6f) / 127.0f;
+          wscales[p * C + o] = sc;
+          for (int ci = 0; ci < C; ++ci) {
+            double acc = 0.0;
+            for (int e = 0; e < 3; ++e) {
+              for (int f = 0; f < 3; ++f) {
+                acc +=
+                    kG[a][e] *
+                    wspatial[((static_cast<size_t>(o) * C + ci) * 3 + e) * 3 +
+                             f] *
+                    kG[b][f];
+              }
+            }
+            float q = std::nearbyint(static_cast<float>(acc) / sc);
+            q = std::clamp(q, -127.0f, 127.0f);
+            Uq[(static_cast<size_t>(p) * C + o) * C + ci] =
+                static_cast<int8_t>(q);
+          }
+        }
+      }
+      auto cpu_direct = [&](bool do_act) {
+        std::vector<float> out(static_cast<size_t>(N) * C * 64, 0.0f);
+        for (int n = 0; n < N; ++n) {
+          for (int co = 0; co < C; ++co) {
+            for (int y = 0; y < 8; ++y) {
+              for (int x = 0; x < 8; ++x) {
+                double acc = bias[co];
+                for (int ci = 0; ci < C; ++ci) {
+                  for (int ky = 0; ky < 3; ++ky) {
+                    for (int kx = 0; kx < 3; ++kx) {
+                      const int iy = y + ky - 1, ix = x + kx - 1;
+                      const float iv =
+                          (iy >= 0 && iy < 8 && ix >= 0 && ix < 8)
+                              ? input[((static_cast<size_t>(n) * C + ci) * 8 +
+                                       iy) *
+                                          8 +
+                                      ix]
+                              : 0.0f;
+                      acc += static_cast<double>(iv) *
+                             wspatial[((static_cast<size_t>(co) * C + ci) * 3 +
+                                       ky) *
+                                          3 +
+                                      kx];
+                    }
+                  }
+                }
+                float v = static_cast<float>(acc);
+                if (do_act) v = Activate(v, act);
+                out[((static_cast<size_t>(n) * C + co) * 8 + y) * 8 + x] = v;
+              }
+            }
+          }
+        }
+        return out;
+      };
+      DynamicWinogradF2Int8 wino(Uq, wscales, static_cast<size_t>(C),
+                                 static_cast<size_t>(C), kernel);
+      for (bool do_act : {false, true}) {
+        Int8Scratch scratch;
+        scratch.pool = &pool;
+        std::vector<float> got(static_cast<size_t>(N) * C * 64, 0.0f);
+        wino.Forward(static_cast<size_t>(N), input.data(), bias.data(),
+                     do_act ? act : ACTIVATION_NONE, got.data(), scratch);
+        auto ref = cpu_direct(do_act);
+        ASSERT_EQ(got.size(), ref.size());
+        double sse = 0.0, ref_e = 0.0;
+        float mx = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+          const float diff = std::fabs(got[i] - ref[i]);
+          mx = std::max(mx, diff);
+          sse += static_cast<double>(diff) * diff;
+          ref_e += static_cast<double>(ref[i]) * ref[i];
+        }
+        const float rms = static_cast<float>(std::sqrt(sse / got.size()));
+        const float rel =
+            ref_e > 0 ? static_cast<float>(std::sqrt(sse / ref_e)) : 0.0f;
+        EXPECT_LE(mx, 0.35f) << "kernel " << Int8KernelName(kernel) << " trial "
+                             << trial << " act " << do_act;
+        EXPECT_LE(rms, 0.06f) << "kernel " << Int8KernelName(kernel)
+                              << " trial " << trial << " act " << do_act;
+        EXPECT_LE(rel, 0.06f) << "kernel " << Int8KernelName(kernel)
+                              << " trial " << trial << " act " << do_act;
+      }
+    }
+  }
+}
+
+// Stage 6B-2: real sidecar payloads (T74 Winograd F2 dynamic trunk) through
+// DynamicWinogradF2Int8 vs direct FP32 spatial conv with the same folded
+// biases. Closes the loop the synthetic parity test cannot: U_q/w_scales
+// layout and magnitudes exactly as the emitter + loader produce them.
+TEST(BlasInt8VnniTest, WinogradF2RealPayloadParity) {
+  const char* kSrc =
+      "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/t74-src.pb.gz";
+  const char* kQcal =
+      "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/winograd_int8/"
+      "results/t74_wino_f2_dyn.qcal";
+  std::ifstream src(kSrc, std::ios::binary), qc(kQcal, std::ios::binary);
+  if (!src.good() || !qc.good()) GTEST_SKIP();
+  auto loaded = LoadWeightsFromFileWithMetadata(kSrc);
+  const auto sidecar = LoadQcalFile(kQcal);
+  ApplyQcalToWeights(sidecar, loaded.proto_sha256, &loaded.weights);
+  BaseWeights bw(loaded.weights.weights());
+  ASSERT_EQ(bw.residual.size(), 10u);
+  std::vector<Int8Kernel> kernels;
+  if (CpuSupportsAvx512Vnni()) kernels.push_back(Int8Kernel::kVnniAvx512);
+  if (CpuSupportsAvx2()) kernels.push_back(Int8Kernel::kAvx2);
+  if (kernels.empty()) GTEST_SKIP();
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> dval(-1.0f, 1.0f);
+  Int8ThreadPool pool(4);
+
+  auto direct_spatial = [](const std::vector<float>& in, size_t n, size_t c,
+                           const std::vector<float>& w,
+                           const std::vector<float>& b, bool do_act) {
+    std::vector<float> out(n * c * 64, 0.0f);
+    for (size_t nn = 0; nn < n; ++nn)
+      for (size_t co = 0; co < c; ++co)
+        for (int y = 0; y < 8; ++y)
+          for (int x = 0; x < 8; ++x) {
+            double acc = b[co];
+            for (size_t ci = 0; ci < c; ++ci)
+              for (int ky = 0; ky < 3; ++ky)
+                for (int kx = 0; kx < 3; ++kx) {
+                  const int iy = y + ky - 1, ix = x + kx - 1;
+                  const float iv = (iy >= 0 && iy < 8 && ix >= 0 && ix < 8)
+                                       ? in[(nn * c + ci) * 64 + iy * 8 + ix]
+                                       : 0.0f;
+                  acc += static_cast<double>(iv) *
+                         w[((co * c + ci) * 3 + ky) * 3 + kx];
+                }
+            float v = static_cast<float>(acc);
+            if (do_act) v = v > 0.0f ? v : 0.0f;
+            out[(nn * c + co) * 64 + y * 8 + x] = v;
+          }
+    return out;
+  };
+
+  for (Int8Kernel kernel : kernels) {
+    // First three blocks, both convs: conv2 is the one whose engine outputs
+    // looked explosive, so cover both parities explicitly.
+    for (size_t blk = 0; blk < 3; ++blk) {
+      for (int k = 0; k < 2; ++k) {
+        const auto& cb =
+            k == 0 ? bw.residual[blk].conv1 : bw.residual[blk].conv2;
+        ASSERT_TRUE(cb.winograd_f2);
+        const size_t c = cb.biases.size();
+        ASSERT_EQ(cb.weights.size(), c * c * 9u);
+        ASSERT_EQ(cb.weights_i8.size(), 16u * c * c);
+        ASSERT_EQ(cb.w_scales.size(), 16u * c);
+        for (int trial = 0; trial < 2; ++trial) {
+          const size_t n = trial == 0 ? 1 : 2;
+          std::vector<float> in(n * c * 64);
+          // trial 0: symmetric (unit-test-like); trial 1: nonneg ReLU-ish
+          // trunk activations as seen in-engine.
+          for (auto& v : in) v = trial == 0 ? dval(rng) : std::fabs(dval(rng));
+          DynamicWinogradF2Int8 wino(cb.weights_i8, cb.w_scales, c, c, kernel);
+          for (bool do_act : {false, true}) {
+            Int8Scratch scratch;
+            scratch.pool = &pool;
+            std::vector<float> got(n * c * 64, 0.0f);
+            wino.Forward(n, in.data(), cb.biases.data(),
+                         do_act ? ACTIVATION_RELU : ACTIVATION_NONE, got.data(),
+                         scratch);
+            auto ref = direct_spatial(in, n, c, cb.weights, cb.biases, do_act);
+            double sse = 0.0, refe = 0.0;
+            float mx = 0.0f;
+            for (size_t i = 0; i < got.size(); ++i) {
+              const float d = std::fabs(got[i] - ref[i]);
+              mx = std::max(mx, d);
+              sse += static_cast<double>(d) * d;
+              refe += static_cast<double>(ref[i]) * ref[i];
+            }
+            const float rms = static_cast<float>(std::sqrt(sse / got.size()));
+            const float rel =
+                refe > 0 ? static_cast<float>(std::sqrt(sse / refe)) : 0.0f;
+            // Real folded weights have high-dynamic-range U rows (w_scales up
+            // to ~0.09); per-element INT8 noise is inherently larger than on
+            // synthetic weights, with sparse outliers on a few channels.
+            // Thresholds reflect that inherent noise (relative error stays
+            // small); the engine accuracy gate is authoritative (SYCL shows
+            // identical noise is tolerable at 97%+ top-move).
+            EXPECT_LE(mx, 1.5f)
+                << "kernel " << Int8KernelName(kernel) << " blk " << blk
+                << " conv" << (k + 1) << " act " << do_act;
+            EXPECT_LE(rms, 0.10f)
+                << "kernel " << Int8KernelName(kernel) << " blk " << blk
+                << " conv" << (k + 1) << " act " << do_act;
+            EXPECT_LE(rel, 0.10f)
+                << "kernel " << Int8KernelName(kernel) << " blk " << blk
+                << " conv" << (k + 1) << " act " << do_act;
+          }
+        }
+      }
+    }
+  }
+}
 
 }  // namespace
 }  // namespace blas_backend

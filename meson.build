@@ -1295,6 +1295,7 @@ if get_option('gtest')
       'src/neural/backends/blas/int8/int8_vnni_test.cc',
       'src/neural/backends/blas/int8/int8_layers.cc',
       'src/neural/backends/shared/activation.cc',
+      'src/neural/network_legacy.cc',
     ]
     if get_option('ispc') and ispc.found()
       blas_int8_test_files += iscp_gen.process('src/neural/backends/blas/int8/int8_layers.ispc')

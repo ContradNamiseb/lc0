@@ -72,6 +72,24 @@ void NchwToNhwc(size_t batch_size, size_t channels, const float* input,
 
 }  // namespace
 
+bool CanUseWinogradF2Int8(const MultiHeadWeights::ConvBlock& conv,
+                          Int8Kernel int8_kernel) {
+  const bool kernel_ok =
+      (int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+      (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2());
+  if (!kernel_ok || !conv.has_int8 || !conv.winograd_f2 || !conv.dynamic_act) {
+    return false;
+  }
+  const size_t out_c = conv.biases.size();
+  if (out_c == 0 || conv.w_scales.size() != 16 * out_c) return false;
+  const size_t per_point = conv.weights_i8.size() / 16;
+  if (per_point == 0 || conv.weights_i8.size() != 16 * per_point ||
+      per_point % out_c != 0) {
+    return false;
+  }
+  return true;
+}
+
 template <bool use_eigen>
 Workspace<use_eigen>::Workspace(size_t max_convolution_input_channels,
                                 size_t max_convolution_output_channels)
@@ -271,13 +289,30 @@ ResidualBlock<use_eigen>::ResidualBlock(
   if (!use_int8) return;
   const auto& conv1 = weights.conv1;
   const auto& conv2 = weights.conv2;
-  const bool allow_nr48 = nhwc_layout_ && conv1.has_int8 && conv2.has_int8;
-  if (conv1.has_int8) {
+  // Stage 6B-2: fused Winograd F2 dynamic INT8 takes precedence over the
+  // static panels, whose packing would be dimensionally wrong for the
+  // per-point U_q payloads.
+  if (CanUseWinogradF2Int8(conv1, int8_kernel)) {
+    wino1_.emplace(conv1.weights_i8, conv1.w_scales, conv1.biases.size(),
+                   conv1.weights_i8.size() / (16 * conv1.biases.size()),
+                   int8_kernel);
+  }
+  if (CanUseWinogradF2Int8(conv2, int8_kernel)) {
+    wino2_.emplace(conv2.weights_i8, conv2.w_scales, conv2.biases.size(),
+                   conv2.weights_i8.size() / (16 * conv2.biases.size()),
+                   int8_kernel);
+  }
+  const bool allow_nr48 =
+      nhwc_layout_ && conv1.has_int8 && conv2.has_int8 && !wino1_ && !wino2_;
+  // Static INT8 panels for spatial payloads only; winograd_f2 U_q payloads
+  // are per-point transformed weights and never valid here (a wino conv
+  // without a wino kernel falls back to FP32 Winograd below).
+  if (conv1.has_int8 && !conv1.winograd_f2) {
     conv1_int8_.emplace(conv1.weights_i8, conv1.w_scales, conv1.act_scale,
                         conv1.act_zp, int8_kernel, /*is_conv3x3=*/true,
                         allow_nr48);
   }
-  if (conv2.has_int8) {
+  if (conv2.has_int8 && !conv2.winograd_f2) {
     conv2_int8_.emplace(conv2.weights_i8, conv2.w_scales, conv2.act_scale,
                         conv2.act_zp, int8_kernel, /*is_conv3x3=*/true,
                         allow_nr48);
@@ -339,16 +374,28 @@ void ResidualBlock<use_eigen>::Eval(size_t batch_size, float* output,
   if (conv1_int8_) {
     conv1_int8_->Convolve3(batch_size, output, conv1_output.data(),
                            workspace.int8);
+  } else if (wino1_) {
+    // Stage 6B-2: fused Winograd F(2x2,3x3) dynamic INT8 (NCHW in and out,
+    // bias + activation fused in Pass 3).
+    wino1_->Forward(batch_size, output, conv1.biases.data(), activation_,
+                    conv1_output.data(), workspace.int8);
   } else {
     workspace.Winograd(batch_size)
         .Forward(batch_size, channels_, channels_, output, conv1.weights.data(),
                  conv1_output.data());
   }
-  BiasActivate(batch_size, channels_, conv1_output.data(), conv1.biases.data(),
-               activation_);
+  if (!wino1_) {
+    BiasActivate(batch_size, channels_, conv1_output.data(),
+                 conv1.biases.data(), activation_);
+  }
   if (conv2_int8_) {
     conv2_int8_->Convolve3(batch_size, conv1_output.data(), conv2_output.data(),
                            workspace.int8);
+  } else if (wino2_) {
+    // Stage 6B-2: conv2 runs dequant + inverse only (no bias); the existing
+    // FP32 SE/skip tail below adds the bias exactly once.
+    wino2_->Forward(batch_size, conv1_output.data(), nullptr, ACTIVATION_NONE,
+                    conv2_output.data(), workspace.int8);
   } else {
     workspace.Winograd(batch_size)
         .Forward(batch_size, channels_, channels_, conv1_output.data(),

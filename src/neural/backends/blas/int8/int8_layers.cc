@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -1930,6 +1931,287 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
   (void)output_nhwc;
   (void)scratch;
   throw Exception("DynamicConv3x3Int8 requires AVX-512 VNNI or AVX2.");
+#endif
+}
+
+// DynamicWinogradF2Int8
+
+DynamicWinogradF2Int8::DynamicWinogradF2Int8(const std::vector<int8_t>& U_q,
+                                             const std::vector<float>& w_scales,
+                                             size_t out_channels,
+                                             size_t in_channels,
+                                             Int8Kernel kernel)
+    : in_channels_(in_channels),
+      out_channels_(out_channels),
+      kernel_(kernel),
+      weight_scales_(w_scales),
+      weight_sum_scaled_(w_scales.size(), 0.0f) {
+  if (kernel_ != Int8Kernel::kVnniAvx512 && kernel_ != Int8Kernel::kAvx2) {
+    throw Exception("DynamicWinogradF2Int8 requires AVX-512 VNNI or AVX2.");
+  }
+  if (out_channels_ == 0 || in_channels_ == 0) {
+    throw Exception("DynamicWinogradF2Int8 needs nonzero channels.");
+  }
+  if (w_scales.size() != kPoints * out_channels_ ||
+      U_q.size() != kPoints * out_channels_ * in_channels_) {
+    throw Exception("Winograd F2 INT8 weights don't match their scales.");
+  }
+  for (float s : w_scales) {
+    if (!std::isfinite(s) || s <= 0.0f) {
+      throw Exception("Winograd F2 INT8 weight scale is invalid.");
+    }
+  }
+  // Per-(point, cout) -128*sum(U_q) correction, consumed by the existing
+  // GemmDynamicEpilogue* microkernels via row_mins = -128 * row_scale.
+  for (size_t p = 0; p < kPoints; ++p) {
+    for (size_t o = 0; o < out_channels_; ++o) {
+      int32_t w_sum = 0;
+      const int8_t* row = U_q.data() + (p * out_channels_ + o) * in_channels_;
+      for (size_t k = 0; k < in_channels_; ++k) w_sum += row[k];
+      weight_sum_scaled_[p * out_channels_ + o] =
+          w_scales[p * out_channels_ + o] * static_cast<float>(w_sum);
+    }
+  }
+  // Reuse the existing DynamicInt8Weights panel packing (nr=32 VNNI u8 panels
+  // are 128x128 = 16 KB and 192x192 = 36 KB per point, L1/L2-resident).
+  if (kernel_ == Int8Kernel::kAvx2) {
+    packed_i16_.resize(kPoints);
+    for (size_t p = 0; p < kPoints; ++p) {
+      PackGemmWeightsInt16(U_q.data() + p * out_channels_ * in_channels_,
+                           out_channels_, in_channels_, 16, packed_i16_[p]);
+    }
+  } else {
+    packed_u8_.resize(kPoints);
+    for (size_t p = 0; p < kPoints; ++p) {
+      PackGemmWeights(U_q.data() + p * out_channels_ * in_channels_,
+                      out_channels_, in_channels_, 32, packed_u8_[p]);
+    }
+  }
+}
+
+namespace {
+
+// One F(2x2,3x3) input-transform element V[a][b] for a single channel, in the
+// exact add/sub order of the loader/emitter reference (B^T d B with
+// B = [[1,0,0,0],[0,1,-1,1],[-1,1,1,0],[0,0,0,-1]]). `board` is one channel's
+// 8x8 row-major planes; out of board reads zero (same padding as direct).
+inline void WinoTransform16(const float* board, int ti, int tj,
+                            float v_out[16]) {
+  float dd[4][4];
+  for (int y = 0; y < 4; ++y) {
+    const int py = 2 * ti + y - 1;
+    for (int x = 0; x < 4; ++x) {
+      const int px = 2 * tj + x - 1;
+      dd[y][x] =
+          (py >= 0 && py < 8 && px >= 0 && px < 8) ? board[py * 8 + px] : 0.0f;
+    }
+  }
+  float e[4][4];
+  for (int y = 0; y < 4; ++y) {
+    e[y][0] = dd[y][0] - dd[y][2];
+    e[y][1] = dd[y][1] + dd[y][2];
+    e[y][2] = dd[y][2] - dd[y][1];
+    e[y][3] = dd[y][1] - dd[y][3];
+  }
+  for (int b = 0; b < 4; ++b) {
+    const float eb0 = e[0][b], eb1 = e[1][b], eb2 = e[2][b], eb3 = e[3][b];
+    v_out[0 * 4 + b] = eb0 - eb2;
+    v_out[1 * 4 + b] = eb1 + eb2;
+    v_out[2 * 4 + b] = eb2 - eb1;
+    v_out[3 * 4 + b] = eb1 - eb3;
+  }
+}
+
+}  // namespace
+
+void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
+                                    const float* biases,
+                                    ActivationFunction activation,
+                                    float* output_nchw,
+                                    Int8Scratch& scratch) const {
+  if (batch_size == 0) return;
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+  const size_t rows = batch_size * kTiles;
+  const size_t in_c = in_channels_;
+  const size_t out_c = out_channels_;
+  const bool use_avx2 = (kernel_ == Int8Kernel::kAvx2);
+#ifdef LC0_HAS_AVX512_VNNI
+  const bool allow_vnni512 =
+      !use_avx2 && CpuSupportsAvx512Vnni() && !packed_u8_.empty();
+#else
+  const bool allow_vnni512 = false;
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+  const bool allow_avx2 = use_avx2 && CpuSupportsAvx2() && !packed_i16_.empty();
+#else
+  const bool allow_avx2 = false;
+#endif
+  if (!allow_vnni512 && !allow_avx2) {
+    throw Exception("DynamicWinogradF2Int8 kernel not available on CPU.");
+  }
+  // A null bias means "no bias" (the caller applies it, e.g. the residual
+  // SE/skip tail for conv2); otherwise Pass 3 fuses Y = A^T M A + bias + act.
+  const bool has_bias = (biases != nullptr);
+
+  // Size scratch (grow-once buffers reused across Evals, no per-Eval malloc).
+  if (use_avx2) {
+    scratch.wino_vq_i16.Resize(kPoints * rows * in_c);
+  } else {
+    scratch.wino_vq.Resize(kPoints * rows * in_c);
+  }
+  scratch.wino_m.Resize(kPoints * rows * out_c);
+  if (scratch.wino_row_scales.size() < kPoints * rows) {
+    scratch.wino_row_scales.resize(kPoints * rows);
+    scratch.wino_row_mins.resize(kPoints * rows);
+  }
+  uint8_t* vq_u8 = use_avx2 ? nullptr : scratch.wino_vq.data();
+  int16_t* vq_i16 = use_avx2 ? scratch.wino_vq_i16.data() : nullptr;
+  float* row_scales = scratch.wino_row_scales.data();
+  float* row_mins = scratch.wino_row_mins.data();
+  float* m_all = scratch.wino_m.data();
+  Int8ThreadPool* pool = scratch.pool;
+
+  // Pass 1: fused V = B^T d B + per-(point, tile) dynamic symmetric quantize
+  // (u = clamp(rint(v / scale), -127, 127) + 128, scale = max(amax, 1e-6) /
+  // 127). Parallelized across boards; each board's 16 tiles stay L1-local.
+  auto run_pass1 = [&](size_t b0, size_t b1, size_t) {
+    for (size_t n = b0; n < b1; ++n) {
+      const float* board_base = input_nchw + n * in_c * kSquares;
+      for (int t = 0; t < 16; ++t) {
+        const int ti = t / 4, tj = t % 4;
+        const size_t r = n * kTiles + t;
+        float amax[kPoints] = {};
+        for (size_t c = 0; c < in_c; ++c) {
+          float vv[kPoints];
+          WinoTransform16(board_base + c * kSquares, ti, tj, vv);
+          for (size_t p = 0; p < kPoints; ++p) {
+            const float a = std::fabs(vv[p]);
+            if (a > amax[p]) amax[p] = a;
+          }
+        }
+        float inv[kPoints];
+        for (size_t p = 0; p < kPoints; ++p) {
+          float scale = amax[p] / 127.0f;
+          if (!(scale >= 1e-6f)) scale = 1e-6f;
+          row_scales[p * rows + r] = scale;
+          row_mins[p * rows + r] = -128.0f * scale;
+          inv[p] = 1.0f / scale;
+        }
+        for (size_t c = 0; c < in_c; ++c) {
+          float vv[kPoints];
+          WinoTransform16(board_base + c * kSquares, ti, tj, vv);
+          for (size_t p = 0; p < kPoints; ++p) {
+            float qf = vv[p] * inv[p];
+            // nearbyint matches the emitter's rint (round-half-even); the
+            // lane order is fixed so the CPU result is deterministic.
+            int qi = static_cast<int>(std::nearbyint(qf));
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            const uint8_t u = static_cast<uint8_t>(qi + 128);
+            if (use_avx2) {
+              vq_i16[(p * rows + r) * in_c + c] = static_cast<int16_t>(u);
+            } else {
+              vq_u8[(p * rows + r) * in_c + c] = u;
+            }
+          }
+        }
+      }
+    }
+  };
+  if (pool && pool->num_threads() > 1 && batch_size > 1) {
+    pool->ParallelFor(batch_size, 1, run_pass1);
+  } else {
+    run_pass1(0, batch_size, 0);
+  }
+
+  // Pass 2: 16 independent per-point GEMMs M_p = V_p * U_p^T with the fused
+  // row_scale*w_scale dequant of the existing vpdpbusd/vpmaddwd epilogues.
+  // Parallelized across points so each thread's panel + rows stay L1/L2.
+  auto run_pass2 = [&](size_t p0, size_t p1, size_t) {
+    for (size_t p = p0; p < p1; ++p) {
+      const float* rsc = row_scales + p * rows;
+      const float* rmn = row_mins + p * rows;
+      float* m_out = m_all + p * rows * out_c;
+      if (use_avx2) {
+#ifdef LC0_HAS_AVX2_INT8
+        const size_t n_blocks = (out_c + 15) / 16;
+        GemmDynamicEpilogueAvx2I16(
+            0, rows, 0, n_blocks, out_c, in_c, vq_i16 + p * rows * in_c, rsc,
+            rmn, packed_i16_[p].data(), weight_scales_.data() + p * out_c,
+            weight_sum_scaled_.data() + p * out_c, nullptr, ACTIVATION_NONE,
+            m_out);
+#else
+        throw Exception("DynamicWinogradF2Int8 AVX2 kernel not compiled.");
+#endif
+      } else {
+#ifdef LC0_HAS_AVX512_VNNI
+        const size_t n_blocks = (out_c + 31) / 32;
+        GemmDynamicEpilogueAvx512(
+            0, rows, 0, n_blocks, out_c, in_c, vq_u8 + p * rows * in_c, rsc,
+            rmn, packed_u8_[p].data(), weight_scales_.data() + p * out_c,
+            weight_sum_scaled_.data() + p * out_c, nullptr, ACTIVATION_NONE,
+            m_out);
+#else
+        throw Exception("DynamicWinogradF2Int8 VNNI kernel not compiled.");
+#endif
+      }
+    }
+  };
+  if (pool && pool->num_threads() > 1) {
+    pool->ParallelFor(kPoints, 1, run_pass2);
+  } else {
+    run_pass2(0, kPoints, 0);
+  }
+
+  // Pass 3: fused inverse Y = A^T M A + bias + activation. The dequant
+  // M*row_scale*w_scale already fused into Pass 2's epilogue (identical
+  // math); M here is float. Parallelized across boards.
+  static const float kAt[2][4] = {{1.0f, 1.0f, 1.0f, 0.0f},
+                                  {0.0f, 1.0f, -1.0f, -1.0f}};
+  auto run_pass3 = [&](size_t b0, size_t b1, size_t) {
+    for (size_t n = b0; n < b1; ++n) {
+      for (int t = 0; t < 16; ++t) {
+        const int ti = t / 4, tj = t % 4;
+        const size_t r = n * kTiles + t;
+        for (size_t co = 0; co < out_c; ++co) {
+          float m[4][4];
+          for (size_t p = 0; p < kPoints; ++p) {
+            m[p / 4][p % 4] = m_all[(p * rows + r) * out_c + co];
+          }
+          const float b0v = has_bias ? biases[co] : 0.0f;
+          for (int x = 0; x < 2; ++x) {
+            for (int y = 0; y < 2; ++y) {
+              float s = 0.0f;
+              for (int a = 0; a < 4; ++a) {
+                const float atx = kAt[x][a];
+                if (atx == 0.0f) continue;
+                for (int bb = 0; bb < 4; ++bb) {
+                  const float aty = kAt[y][bb];
+                  if (aty == 0.0f) continue;
+                  s += atx * m[a][bb] * aty;
+                }
+              }
+              output_nchw[(n * out_c + co) * kSquares + (2 * ti + x) * 8 +
+                          (2 * tj + y)] = Activate(s + b0v, activation);
+            }
+          }
+        }
+      }
+    }
+  };
+  if (pool && pool->num_threads() > 1 && batch_size > 1) {
+    pool->ParallelFor(batch_size, 1, run_pass3);
+  } else {
+    run_pass3(0, batch_size, 0);
+  }
+#else
+  (void)batch_size;
+  (void)input_nchw;
+  (void)biases;
+  (void)activation;
+  (void)output_nchw;
+  (void)scratch;
+  throw Exception("DynamicWinogradF2Int8 requires AVX-512 VNNI or AVX2.");
 #endif
 }
 

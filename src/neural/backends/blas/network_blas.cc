@@ -603,13 +603,18 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   num_residual_blocks_ = weights_.residual.size();
   if (num_residual_blocks_ > 0) {
     bool all_res_int8 = use_int8 && custom_kernel;
+    bool any_wino_f2 = false;
     for (const auto& residual : weights_.residual) {
       if (!residual.conv1.has_int8 || !residual.conv2.has_int8) {
         all_res_int8 = false;
-        break;
       }
+      any_wino_f2 = any_wino_f2 || residual.conv1.winograd_f2 ||
+                    residual.conv2.winograd_f2;
     }
-    use_nhwc_residual_tower_ = all_res_int8;
+    // Stage 6B-2: the fused Winograd F2 INT8 trunk runs NCHW (Pass 1/3 on
+    // NCHW tensors), so any winograd_f2 payload forces the NCHW tower even
+    // for mixed nets.
+    use_nhwc_residual_tower_ = all_res_int8 && !any_wino_f2;
     use_int8_input_conv_ =
         use_nhwc_residual_tower_ &&
         ((int8_kernel_ == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
@@ -620,11 +625,16 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
                                                         channels, kInputPlanes);
     }
     for (auto& residual : weights_.residual) {
-      if (!(use_int8 && residual.conv1.has_int8)) {
+      // Winograd F2 payloads always keep folded FP32 spatial weights valid
+      // (fallback when no VNNI/AVX2 dynamic kernel runs); never skip their
+      // transform on has_int8 alone.
+      if (!(use_int8 && residual.conv1.has_int8 &&
+            !residual.conv1.winograd_f2)) {
         residual.conv1.weights = WinogradFilterTransformF(
             residual.conv1.weights, channels, channels);
       }
-      if (!(use_int8 && residual.conv2.has_int8)) {
+      if (!(use_int8 && residual.conv2.has_int8 &&
+            !residual.conv2.winograd_f2)) {
         residual.conv2.weights = WinogradFilterTransformF(
             residual.conv2.weights, channels, channels);
       }
@@ -837,6 +847,14 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (int8_layers > 0 && use_int8) {
     CERR << "Using W8A8 INT8 for " << int8_layers << " layers ("
          << Int8KernelName(int8_kernel_) << ").";
+    size_t wino_f2_convs = 0;
+    for (const auto& residual : weights_.residual) {
+      wino_f2_convs += residual.conv1.winograd_f2 + residual.conv2.winograd_f2;
+    }
+    if (wino_f2_convs > 0) {
+      CERR << "Using fused Winograd F(2x2,3x3) dynamic INT8 for "
+           << wino_f2_convs << " trunk convolutions.";
+    }
     const size_t calibrated_dynamic_layers = CountCalibratedDynamicLayers(
         weights_, policy_weights, int8_kernel_, use_int8_conv_policy_);
     if (calibrated_dynamic_layers > 0) {

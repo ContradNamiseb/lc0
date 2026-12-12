@@ -62,6 +62,19 @@ struct Int8Scratch {
   std::vector<Conv3x3ThreadScratch> conv3_scratch;
   // Scratch for fused MHA V projection ([batch_size][64][d_model]).
   std::vector<float> mha_v;
+  // Stage 6B-2 fused F(2x2,3x3) dynamic INT8 Winograd scratch. wino_vq holds
+  // the per-(point, tile) symmetrically quantized input transform
+  // ([16][rows][inputs], u8 = q + 128 on VNNI, u16 on AVX2); wino_row_scales
+  // and wino_row_mins carry the per-(point, tile) symmetric scales
+  // (mins = -128 * scale) so the existing GemmDynamicEpilogue* microkernels
+  // apply their -128*sum(U_q) correction unchanged; wino_m holds the
+  // dequantized per-point GEMM outputs ([16][rows][outputs]) feeding the
+  // fused inverse transform.
+  AlignedBuffer<uint8_t> wino_vq;
+  AlignedBuffer<int16_t> wino_vq_i16;
+  AlignedBuffer<float> wino_m;
+  std::vector<float> wino_row_scales;
+  std::vector<float> wino_row_mins;
   // Non-owning pointer to the network's INT8 thread pool (nullptr for 1
   // thread).
   Int8ThreadPool* pool = nullptr;
@@ -282,6 +295,53 @@ class DynamicConv3x3Int8 {
   AlignedBuffer<int16_t> packed_weights_i16_;
   std::vector<float> weight_scales_;
   std::vector<int32_t> weight_sums_;
+};
+
+// Fused F(2x2,3x3) dynamic INT8 Winograd convolution for the residual trunk
+// (Stage 6B-2). The transformed weights U = G W G^T arrive pre-quantized per
+// [16*Cout, Cin] row (U_q + per-(point, cout) w_scales from the QCAL
+// sidecar); activations are dynamically quantized per (point, tile) row as
+// symmetric int8 shifted to unsigned (u = q + 128, mins = -128 * scale) so
+// the existing GemmDynamicEpilogue* vpdpbusd/vpmaddwd microkernels apply
+// their -128*sum(U_q) correction unchanged. Three passes, all sized to keep
+// the per-point working set in L1/L2 (128x128 = 16 KB, 192x192 = 36 KB):
+// Pass 1 fuses the input transform V = B^T d B with per-(point, tile)
+// dynamic symmetric quantize; Pass 2 runs the 16 independent per-point
+// GEMMs (with fused row_scale*w_scale dequant in the epilogue) across the
+// Int8ThreadPool; Pass 3 fuses the inverse Y = A^T M A with bias and
+// activation (pass biases=nullptr for a bias-free conv2 so the existing
+// FP32 SE/skip tails add the bias exactly once).
+class DynamicWinogradF2Int8 {
+ public:
+  static constexpr size_t kPoints = 16;
+  static constexpr size_t kTiles = 16;
+
+  // U_q is row-major [16*Cout, Cin] ((p*Cout+o)*Cin+c) and w_scales holds
+  // 16*Cout per-(point, cout) scales. Only kVnniAvx512 (when the CPU has
+  // AVX-512 VNNI) and kAvx2 are supported, matching DynamicInt8Weights.
+  DynamicWinogradF2Int8(const std::vector<int8_t>& U_q,
+                        const std::vector<float>& w_scales, size_t out_channels,
+                        size_t in_channels, Int8Kernel kernel);
+
+  Int8Kernel kernel() const { return kernel_; }
+  size_t out_channels() const { return out_channels_; }
+  size_t in_channels() const { return in_channels_; }
+
+  // NCHW in and out ([batch][channels][64]). A null `biases` skips the
+  // bias (bias-free conv2; the residual tail adds it).
+  void Forward(size_t batch_size, const float* input_nchw, const float* biases,
+               ActivationFunction activation, float* output_nchw,
+               Int8Scratch& scratch) const;
+
+ private:
+  size_t in_channels_;
+  size_t out_channels_;
+  Int8Kernel kernel_;
+  // One packed panel per point (nr=32 VNNI u8, nr=16 AVX2 i16).
+  std::vector<AlignedBuffer<int8_t>> packed_u8_;
+  std::vector<AlignedBuffer<int16_t>> packed_i16_;
+  std::vector<float> weight_scales_;      // [16*Cout]
+  std::vector<float> weight_sum_scaled_;  // [16*Cout]
 };
 
 }  // namespace blas_backend
