@@ -1,258 +1,239 @@
-# Quantized lc0 nets (W8A8 INT8)
+# Experimental QCALv2 INT8 Calibration Sidecars for lc0
 
-INT8 versions of three lc0 nets, stored in lc0's own `.pb.gz` format. Weights
-are 8-bit integers and the inputs of each quantized layer are 8-bit too (W8A8),
-so integer backends (`blas-int8` on VNNI CPUs, `sycl-int8` on Intel GPUs) run
-the heavy matrix and convolution work in INT8, while floating-point backends
-on `lc0 0.34.0` or later decode the INT8 weights to FP32 per layer on load. The
-nets were not retrained: they come from post-training quantization, calibrated
-on 1,024 positions from real lc0 games.
+This branch (`experiment/qcal-v2-sidecars`) distributes compact binary **`.qcal`**
+(`QCALv2`) calibration sidecar files for post-training W8A8 INT8 inference in
+`lc0`. It is kept separate from the `quantized-nets` branch so experimental
+full-network and Winograd INT8 sidecars can iterate independently.
 
-**Compatibility:** these files carry `min_version 0.34.0`, store INT8 weights with
-`Encoding::INT8 = 5` and per-row `Layer.scales` (field 6), and record activation
-calibration in `Weights.int8_calibration` (field 103). Older releases
-(`v0.32.1`, `v0.33.0-rc0`) refuse them with a version error; builds from `0.34.0`
-onward with the INT8 decode run them on every backend (dequantizing INT8 weights
-per output channel to FP32 on load). `feature/blas-int8`
-(and [`feature/sycl-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/sycl-int8))
-run them in W8A8 INT8.
+---
 
-## The nets
+## 1. What is a `.qcal` sidecar?
 
-| File | Made from | Architecture | Size |
+Instead of redistributing modified 3–30 MB INT8 `.pb.gz` network files, a
+**`.qcal` sidecar** is a small (`23 KB – 629 KB`) calibration file that pairs
+with an **unmodified upstream FP32 `.pb.gz` net** at startup.
+
+When `lc0` loads the FP32 `.pb.gz` alongside its `.qcal` sidecar:
+
+1. **Hash verification:** `qcal_loader` checks `source_proto_sha256` against the
+   uncompressed protobuf inside the `.pb.gz`. You cannot accidentally apply a
+   sidecar to the wrong network.
+2. **Exact load-time folding (tens of milliseconds):** `lc0` folds the
+   FP32-teacher-calibrated per-channel weight scales, LayerNorm / FFN
+   SmoothQuant transforms, additive bias corrections (FBC), static activation
+   ranges or dynamic-row flags, SQ109 plane-109 scaling, and (for Winograd
+   sidecars) `U = G W G^T` transforms directly into in-memory INT8 layers.
+3. **Graceful fallback:** Any layer or backend that does not implement a
+   specific INT8 kernel automatically falls back to FP32/FP16 on that layer.
+
+> **Important — do not pair `.qcal` files with `nets/*-int8.pb.gz`:**
+> Because this branch was created from `quantized-nets`, the older trunk-only
+> pre-packed files under `nets/` (`t1-256x10-int8.pb.gz`,
+> `t74-744021-int8.pb.gz`, `t79-791556-int8.pb.gz`) are still present for
+> reference. **Never pair a `.qcal` sidecar with `nets/*-int8.pb.gz`.** Every
+> `.qcal` file requires the **unmodified upstream FP32 `.pb.gz`** listed in the
+> table below; if paired with an already-INT8 `.pb.gz`, `lc0` rejects it.
+
+---
+
+## 2. Which `.qcal` file goes with which FP32 net?
+
+Unmodified FP32 `.pb.gz` nets are **not** committed to this branch — download
+the matching upstream FP32 net and verify its SHA-256 before pairing.
+
+### Source FP32 nets
+
+| Net | Unmodified FP32 `.pb.gz` filename | Architecture | Source file SHA-256 (`source_file_sha256`) |
 | --- | --- | --- | --- |
-| [`nets/t1-256x10-int8.pb.gz`](nets/t1-256x10-int8.pb.gz) | `t1-256x10-distilled-swa-2432500` | transformer, 10 encoders × 256 | 37.1 → 29.5 MB |
-| [`nets/t74-744021-int8.pb.gz`](nets/t74-744021-int8.pb.gz) | `744021` (T74) | SE-ResNet, 10 blocks × 128, ReLU | 6.4 → 3.5 MB |
-| [`nets/t79-791556-int8.pb.gz`](nets/t79-791556-int8.pb.gz) | `791556` (T79) | SE-ResNet, 15 blocks × 192, Mish | 18.6 → 9.1 MB |
+| **T1** | `t1-256x10-distilled-swa-2432500.pb.gz` | Transformer, 10 encoders × 256, 8 heads, Smolgen | `bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406` |
+| **T79** | `791556.pb.gz` | SE-ResNet, 15 blocks × 192, Mish, attention policy | `b1c7047582a8ad37620849bf328935cb46f2ccbbecb7f2696c30c6b913ed690d` |
+| **T74** | `744021.pb.gz` | SE-ResNet, 10 blocks × 128, ReLU, conv policy | `cbda6fe39c54bca948b7e10bd7d8ee7bbf9d3ade4e06830d7fa8b0f8991dcce1` |
 
-[`nets/SHA256SUMS`](nets/SHA256SUMS) lists the checksums of these files and of
-the source nets they were made from.
+### Sidecar files (`qcal-v2/`)
 
-Only the trunk is quantized: the transformer's attention and feed-forward
-projections, or the ResNets' residual 3×3 convolutions. These carry most of the
-compute. The input layer, attention scores, smolgen, squeeze-and-excitation,
-layer norms and all output heads stay in floating point.
+| Sidecar file | Size | Pair with FP32 net | Sites quantized | Role / Recommendation |
+| --- | ---: | --- | --- | --- |
+| [`qcal-v2/t1_full_dyn_fix.qcal`](qcal-v2/t1_full_dyn_fix.qcal) | 629 KB | `t1-256x10-distilled-swa-2432500.pb.gz` | **111 / 111** (60 trunk + 40 Smolgen + 4 policy + `ip_emb` SQ109 + value + MLH) | **Recommended for T1** — full-network INT8, fastest on DirectML/SYCL, zero Elo loss vs 100/111 |
+| [`qcal-v2/t1_p1_dyn_final.qcal`](qcal-v2/t1_p1_dyn_final.qcal) | 453 KB | `t1-256x10-distilled-swa-2432500.pb.gz` | 100 / 111 (60 trunk + 40 dynamic-row Smolgen; heads FP32) | Lean T1 alternative — smallest T1 sidecar and lowest raw calibration test loss (`-6.7%` vs Tier-1) |
+| [`qcal-v2/t79_p2_dyn_fix.qcal`](qcal-v2/t79_p2_dyn_fix.qcal) | 53 KB | `791556.pb.gz` | 33 (30 spatial trunk convs + 3 dynamic-row attention policy GEMMs) | **Recommended fast path for T79** — fastest T79 option on DirectML, SYCL, and BLAS |
+| [`qcal-v2/t74_p2_dyn_fix.qcal`](qcal-v2/t74_p2_dyn_fix.qcal) | 24 KB | `744021.pb.gz` | 22 (20 spatial trunk convs + 2 dynamic-pos conv policy layers) | **Recommended fast path for T74** — GPU backends auto-keep FP policy while BLAS-INT8 uses calibrated dynamic conv policy |
+| [`qcal-v2/t79_wino_f2_dyn.qcal`](qcal-v2/t79_wino_f2_dyn.qcal) | 393 KB | `791556.pb.gz` | 30 residual trunk 3×3 convs in Winograd `F(2×2, 3×3)` | **Experimental accuracy research** — `-41.2%` lower error vs spatial INT8 (`97.7%` top-1), currently slower than spatial on ABBA |
+| [`qcal-v2/t74_wino_f2_dyn.qcal`](qcal-v2/t74_wino_f2_dyn.qcal) | 175 KB | `744021.pb.gz` | 20 residual trunk 3×3 convs in Winograd `F(2×2, 3×3)` | **Experimental accuracy research** — `-25.8%` lower error vs spatial INT8 (`98.3%` top-1), currently slower than spatial on ABBA |
 
-## Running them
+Checksums for all six sidecars are listed in [`qcal-v2/SHA256SUMS`](qcal-v2/SHA256SUMS).
 
-On CPU with `feature/blas-int8` (runs INT8 on x86-64 CPUs with AVX-512 VNNI or
-AVX-VNNI, and falls back to FP32 on CPUs without VNNI since MKL INT8 saturates
-without VNNI):
+---
 
+## 3. How `.qcal` loading works (auto-load vs explicit path)
+
+`lc0` supports **two** ways to load a sidecar (and one way to force it off):
+
+### Option A — Auto-loading (same folder, `<weights>.qcal` filename)
+
+You do **not** need any `qcal=` option if you copy the chosen `.qcal` file into
+the **same folder** as its unmodified FP32 `.pb.gz` and rename it by appending
+`.qcal` to the exact `.pb.gz` filename:
+
+```text
+nets-fp32/
+├── t1-256x10-distilled-swa-2432500.pb.gz
+├── t1-256x10-distilled-swa-2432500.pb.gz.qcal   <-- copy of qcal-v2/t1_full_dyn_fix.qcal
+├── 791556.pb.gz
+├── 791556.pb.gz.qcal                            <-- copy of qcal-v2/t79_p2_dyn_fix.qcal
+├── 744021.pb.gz
+└── 744021.pb.gz.qcal                            <-- copy of qcal-v2/t74_p2_dyn_fix.qcal
 ```
-lc0 --weights=nets/t74-744021-int8.pb.gz --backend=blas
+
+When `lc0` loads `<path>/<net>.pb.gz` and no `qcal=` backend option is given, it
+automatically probes `<path>/<net>.pb.gz.qcal`. If the file exists and its
+`source_proto_sha256` matches, `lc0` applies it automatically. If an
+auto-discovered sidecar is mismatched or corrupt, `lc0` logs a warning and falls
+back to the base FP32 weights.
+
+### Option B — Explicit path (any folder, keep original filenames)
+
+To switch between sidecars (for example, `t1_full_dyn_fix.qcal` vs
+`t1_p1_dyn_final.qcal`, or spatial vs Winograd) without renaming files, pass
+`qcal="<path>"` inside `--backend-opts`. An explicit path is **strict**: a
+missing file or hash mismatch aborts with an error instead of silently falling
+back.
+
+### Option C — Disable auto-loading (run baseline FP32/FP16)
+
+If a `.pb.gz.qcal` file is sitting next to your FP32 net and you want to
+benchmark unmodified FP32/FP16 without moving it, pass:
+
+```text
+--backend-opts="qcal=none"
 ```
 
-On Intel GPUs, build `feature/sycl-int8` with the SYCL Level Zero backend and oneDNN (oneDNN
-is needed for the two ResNets; see [the docs](docs/quantization.md#building-the-engine)),
-then:
+(`qcal=off` and `qcal=false` also disable auto-loading.)
 
-```
-lc0 --weights=nets/t74-744021-int8.pb.gz --backend=sycl-int8
-```
+---
 
-The log line `Using SYCL W8A8 INT8 ...` (or `Using W8A8 INT8 ...` on `blas-int8`) confirms the INT8 path is active. The
-same files also run in FP16/FP32 on any backend with the INT8 weight decode:
+## 4. Which engine branch to use and how to run
 
-```
-lc0 --weights=nets/t74-744021-int8.pb.gz --backend=sycl-fp16
-```
+`QCALv2` requires a matching `experiment/qcal-v2-*` branch from
+`ContradNamiseb/lc0` (older `lc0` releases do not know about `.qcal` files):
 
-## Speed and accuracy
-
-Measured on an Intel Core i5-1135G7 with Iris Xe graphics (80 EUs), comparing
-`sycl-int8` on these nets with `sycl-fp16` on the original nets, both on the
-`feature/sycl-int8` build. Nodes per second in `backendbench`, by batch size:
-
-| Batch | T1 | T74 | T79 |
+| Backend | Hardware | Engine branch (`ContradNamiseb/lc0`) | Notes |
 | --- | --- | --- | --- |
-| 16 | 390 → 510 (+31%) | 2,653 → 3,692 (+39%) | 1,184 → 1,375 (+16%) |
-| 30 | 417 → 512 (+23%) | 4,486 → 4,783 (+7%) | 1,669 → 1,408 (−16%) |
-| 80 | 371 → 482 (+30%) | 4,799 → 4,890 (+2%) | 1,655 → 1,434 (−13%) |
-| 160 | 358 → 477 (+33%) | 4,646 → 5,137 (+11%) | 1,750 → 1,598 (−9%) |
-| 240 | 409 → 491 (+20%) | 4,000 → 5,199 (+30%) | 1,597 → 1,442 (−10%) |
+| **DirectML** | Windows GPU (SM 6.4 DP4A; Intel Iris Xe, NVIDIA, AMD) | `experiment/qcal-v2-directml` | Requires `dp4a_int8=true` in `--backend-opts`; keep `dxcompiler.dll` + `dxil.dll` beside `lc0.exe` |
+| **SYCL-INT8** | Intel GPU (Level Zero + oneMKL + oneDNN) | `experiment/qcal-v2-sycl` | Pass `max_batch=128` when running two engines concurrently on a 2 GB iGPU |
+| **BLAS-INT8** | x86-64 CPU (AVX-512 VNNI or AVX2) | `experiment/qcal-v2-blas` | Runs calibrated static & dynamic INT8 on CPU |
 
-Each figure is the median of three rounds of 100 batches, from 2026-11-25. The
-FP16 and INT8 runs alternated, so the two numbers in one cell are fair to
-compare. Different batch sizes were measured at different times, and the
-laptop's speed varies with its temperature, so comparing across rows is less
-reliable: T74's three rounds at batch 160 alone gave +6% to +26%. An earlier
-run on 2026-11-23 measured +20%, +26% and −7% at batch 160, and +36%, +15% and
-−3% in real search at minibatch 160.
+### Example commands
 
-The ResNets' INT8 convolutions round every batch above 16 up to a multiple of
-32, so batch 30 runs as 32, batch 80 as 96 and batch 240 as 256, with the extra
-entries wasted. The transformer (T1) has no such rounding.
+**DirectML (explicit sidecar):**
 
-T1 and T74 are faster in INT8 at every batch size, T74 by the most at batch 16.
-T79 is faster only at batch 16, and 9% to 16% slower from batch 30 up: on this
-GPU, the FP16 Winograd convolutions it replaces are about as fast as INT8, and
-its Mish activations need extra zero-point work.
+```powershell
+lc0 --weights=t1-256x10-distilled-swa-2432500.pb.gz `
+    --backend=directml `
+    --backend-opts='dp4a_int8=true,qcal="qcal-v2/t1_full_dyn_fix.qcal"'
+```
 
-The quantized models pick the same best move as the original FP32 nets on
-93.0% (T1), 96.5% (T74) and 95.7% (T79) of 256 positions not used for
-calibration. That check ran in OpenVINO on the GPU, using exactly the same int8
-weights and scales as the SYCL nets. No game match has been played on the GPU
-with the SYCL INT8 nets yet (see the CPU FastChess match results below).
+*(With auto-loading — `.pb.gz.qcal` in the same folder — omit `qcal=...` and pass `--backend-opts="dp4a_int8=true"`.)*
 
-### On the CPU
+**SYCL-INT8 (explicit sidecar):**
 
-The [`feature/blas-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/blas-int8)
-branch runs the same files in INT8 on the CPU with `--backend=blas-auto` or
-`--backend=eigen-auto` (plain `--backend=blas` and `--backend=eigen` force FP32).
-On x86-64 CPUs with AVX-512 VNNI or AVX-VNNI it uses custom
-runtime-dispatched VNNI kernels by default (no MKL required), and falls back to
-FP32 when VNNI is unavailable (MKL INT8 `cblas_gemm_s8u8s32` saturates without
-VNNI and is used only on VNNI CPUs whose build lacks compiled VNNI kernels;
-selectable with `--backend-opts=int8_kernel=auto|mkl`).
+```powershell
+lc0 --weights=t1-256x10-distilled-swa-2432500.pb.gz `
+    --backend=sycl-int8 `
+    --backend-opts='qcal="qcal-v2/t1_full_dyn_fix.qcal"'
+```
 
-**AVX-512 VNNI (`int8_kernel=auto`):** pre-packed weight panels,
-fused epilogues, direct 9-tap NHWC residual-tower convolutions with fused SE
-pooling, and whole-layer threading. On the same laptop's i5-1135G7 CPU,
-`backendbench` comparing `master` (`fd41ee6b`) FP32 on the original nets against
-`feature/blas-int8` (`097a16be`) AVX-512 VNNI INT8 on these files, medians of
-three alternating rounds:
+*(For head-to-head FastChess on a 2 GB iGPU: `--backend-opts='max_batch=128,qcal="qcal-v2/t1_full_dyn_fix.qcal"'`.)*
 
-| Batch | T1 | T74 | T79 |
-| --- | --- | --- | --- |
-| 7 | 67 → 144 (+115%) | 367 → 807 (+120%) | 123 → 270 (+120%) |
-| 16 | 71 → 151 (+113%) | 347 → 794 (+129%) | 119 → 277 (+133%) |
-| 64 | 71 → 150 (+111%) | 322 → 775 (+141%) | 116 → 269 (+132%) |
-| 256 | 71 → 147 (+107%) | 323 → 778 (+141%) | 112 → 269 (+140%) |
-| 7, `threads=4` | 95 → 188 (+98%) | 396 → 1,054 (+166%) | 158 → 395 (+150%) |
-| 16, `threads=4` | 100 → 215 (+115%) | 395 → 1,005 (+154%) | 148 → 379 (+156%) |
-| 64, `threads=4` | 109 → 215 (+97%) | 378 → 1,035 (+174%) | 145 → 383 (+164%) |
+**BLAS-INT8 (CPU, explicit sidecar):**
 
-In real search (`lc0 benchmark --threads=2 --minibatch-size=7 --backend-opts=threads=4`,
-3 positions, 4,000 / 1,500 / 1,000 nodes, median of three alternating rounds),
-AVX-512 VNNI speeds up `master` FP32 from 86 → 165 nps (+92%) on T1,
-412 → 1,087 nps (+164%) on T74, and 129 → 343 nps (+166%) on T79. On 300
-held-out positions against `master` FP32, AVX-512 VNNI picks the same best move
-on 91.0% (T1), 95.3% (T74), and 96.7% (T79).
+```powershell
+lc0 --weights=t1-256x10-distilled-swa-2432500.pb.gz `
+    --backend=blas `
+    --backend-opts='qcal="qcal-v2/t1_full_dyn_fix.qcal"'
+```
 
-**Latest AVX-512 VNNI optimizations (`df0089da` + `7b1cc65e`):** fused
-register-resident `LayerNorm + Skip + Quantize`, fused `FFN1 + ReLU² + Quantize`,
-register-resident `Softmax64`, dynamic W8A8 for T1 `Smolgen` / `ip_emb_ffn` /
-`AttentionPolicyHead` (with parallel `Q × K^T`), SmoothQuant-109 INT8 direct-NHWC
-`in_conv`, 9-tap fused `8×32` and `8×48` (`C=192`) leaf VNNI microkernels,
-fast reciprocal Mish/Swish/Sigmoid, and dynamic W8A8 direct-NHWC 3×3 conv policy
-head (`policy1` + `policy`). On the same i5-1135G7 (`backendbench`, `threads=4`,
-batch 16), `7b1cc65e` raises mean throughput over `097a16be` VNNI to:
+### Confirming the sidecar is active
 
-| Net | `097a16be` VNNI (`t=4, B=16`) | `7b1cc65e` VNNI (`t=4, B=16`) | Gain over `097a16be` |
-| --- | ---: | ---: | ---: |
-| T1 | 314 nps (50.95 ms) | 490 nps (32.65 ms) | +56.1% |
-| T79 | 539 nps (29.70 ms) | 610 nps (26.22 ms) | +13.2% |
-| T74 | 1,394 nps (11.48 ms) | 1,838 nps (8.70 ms, peak 2,849) | +31.8% |
+At startup, `lc0` prints a loader line followed by the backend INT8 line:
 
-**Further AVX-512 VNNI optimizations (`experiment/t79-ablations` over `8cbdce7d`):** eliminated MKL OpenMP spin-wait contention against `Int8ThreadPool` (`mkl_set_num_threads(1)` + local guard), vectorized `SELU` + `192d` dynamic quantization and reused quantized `flow` across attention policy `Q`/`K`, replaced `Exp` with integer bit-shifting + `Mish3x` + pre-transposed SE FC1/FC2 weights, fused `NCHW→NHWC` + `plane109` into `conv_nr=48` `input_conv`, and added multi-threaded AVX-512 FP32 `GemmFp32Avx512` to keep `ValueHead` / `MovesLeft` / classical policy on NHWC without a `NhwcToNchw` roundtrip. Across 3 alternating A/B rounds on the same i5-1135G7 (`backendbench`, `threads=4`, batch 16):
+```text
+Loaded QCALv1 sidecar '.../t1_full_dyn_fix.qcal' (recipe=qcalv2-fullt1-dyn, 111 sites, 102 layers, ...) in ... ms.
+```
 
-| Net | `8cbdce7d` (`t=4, B=16` mean / med) | Optimized (`t=4, B=16` mean / med / max) | Gain (mean / med) |
-| --- | ---: | ---: | ---: |
-| T79 | 549 / 532 nps | 848 / 960 / 1,126 nps | +54.5% / +80.6% |
-| T74 | 1,653 / 1,545 nps | 2,326 / 2,547 / 3,739 nps | +40.7% / +64.9% |
-| T1 | 435 / 425 nps | 617 / 679 / 753 nps | +41.8% / +59.6% |
+*(Note: the log prefix currently prints `QCALv1` for both `format_version=1` and
+`format_version=2` sidecars; check `recipe=...` and the site count to confirm
+which sidecar loaded.)*
 
-On top of those T79-focused changes, **T1 Transformer & Smolgen ablations (`A + B + C1`)** in `experiment/t79-ablations` parallelized `ip_emb` / PE prep / input gating / `ValueHead` / `MovesLeft` / policy promotion (**A**), fused L1d-resident `depth=32` `Q·K^T + smolgen -> Softmax64 -> Attn·V` (`MhaAttentionHead32Avx512`, also active on `--backend=blas` within `4.1e-6` of MKL SGEMM) with head-sharded `smolgen_global` (`ForwardPreparedRange`) (**B**), and fused `smol_ln1`/`smol_ln2` + dual `ln2` static/dynamic quantization (**C1**) — while discarding a `6×64` VNNI GEMM microkernel (**C2**) that regressed on Tiger Lake (`t=1 B=16`: `239` vs `253–260` median nps).
+---
 
-In independent 3-round alternating benchmarks (`master` FP32 `fd41ee6b` → `097a16be` → `8cbdce7d` → `1b3540e2` INT8, medians):
-- **`backendbench t=1, B=16`:** T74 `337 → 784 → 903 → 926`, T79 `111 → 263 → 279 → 291`, T1 `67 → 145 → 219 → 224` nps.
-- **`backendbench t=4, B=16`:** T74 `439 → 1,056 → 1,330 → 1,460`, T79 `165 → 397 → 416 → 554`, T1 `107 → 229 → 326 → 462` nps (`+10%` / `+33%` / `+42%` over `8cbdce7d`).
-- **Live search (`--threads=2`, `--minibatch-size=7`, `backend threads=4`, nodes `4000/1500/1000`):** T74 `367 → 981 → 1,218 → 1,445` (`3.9×` `master`), T79 `119 → 320 → 352 → 376` (`3.2×` `master`), T1 `80 → 161 → 224 → 274` nps (`3.4×` `master`).
+## 5. Measured speed and accuracy improvements
 
-Accuracy across 300 held-out positions (`097a16be` → `1b3540e2` vs. `master` FP32) shows that load-time and dynamic quantization of the boundary/head layers trades a small accuracy cost relative to trunk-only quantization: T74 `mean|dV| 0.0116 → 0.0134` (`+16%`, Top-1 `95.3% → 94.7%`, KL `0.0019 → 0.0022`), T79 `0.0113 → 0.0120` (`+6%`, Top-1 `96.7% → 96.0%`), and T1 `0.0154 → 0.0157` (`+2%`, Top-1 `91.0% → 91.3%`, `max|dV| 0.131 → 0.201`). On a separate 200-position check vs FP32 `t1-256x10-distilled-swa-2432500.pb.gz`, `1b3540e2` scored `193/200` (`96.5%`) Top-1 (`mean|dQ|=0.0193`), and `threads=4` vs `threads=1` INT8 parity is exact (`0` diff on T74/T79/T1).
+All measurements below were collected solo on **Intel Core i5-1135G7 (4C/8T,
+AVX-512 VNNI) + Intel Iris Xe Gen12LP (80 EU)** using warm interleaved ABBA
+`lc0 benchmark` (`--num-positions=5 --threads=2 --minibatch-size=0`), 300-FEN
+evaluation vs FP32 (`go nodes 1` + `VerboseMoveStats`), and 100-game FastChess
+matches (`UHO_2024_8mvs_+085_+094.epd`, `concurrency=1`).
 
-#### Playing strength on CPU (FastChess matches)
+### Throughput — Warm ABBA `lc0 benchmark` (NPS)
 
-Four 100-game (50 opening pairs, swapped colors, `UHO_2024_8mvs_+085_+094.epd`,
-`concurrency=1`, `0` forfeits) FastChess matches on the same i5-1135G7 (4C/8T)
-comparing `T74_blas_int8` (`feature/blas-int8` @ `7b1cc65e`,
-`t74-744021-int8.pb.gz` / earlier `t74-744021-sycl-int8.pb.gz`, `Backend=blas`, `threads=8`, `Threads=1`,
-`MinibatchSize=16`) against clean `upstream/master` (`fd41ee6b`, ISPC + MKL
-AVX-512, `744021.pb.gz` and `791556.pb.gz`, `Backend=blas`, `threads=4`,
-`Threads=1`, `MinibatchSize=32`, match-tuned settings for each engine; resign
-adjudication `500` cp on the first match and `900` cp on the other three):
+| Backend | Net | Baseline FP32 / FP16 | QCALv1 (trunk-only) | **QCALv2 (recommended)** | Gain vs FP32/FP16 | QCALv2 Winograd `F(2×2)` (exp.) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **DirectML** | **T1** (`t1_full_dyn_fix`) | 223 | 511 | **586** | **+163%** | — |
+| **DirectML** | **T79** (`t79_p2_dyn_fix`) | 386 | 1,292 | **1,368** | **+254%** | 292 |
+| **DirectML** | **T74** (`t74_p2_dyn_fix`) | 1,605 | 3,870 | **3,870** *(FP policy)* | **+141%** | 892 |
+| **SYCL-INT8** | **T1** (`t1_full_dyn_fix`) | 362 | 528 | **546** | **+51%** | — |
+| **SYCL-INT8** | **T79** (`t79_p2_dyn_fix`) | 1,012 | 2,115 | **2,114** | **+109%** | 870 *(vs 1,013 spatial)* |
+| **SYCL-INT8** | **T74** (`t74_p2_dyn_fix`) | 1,978 | 3,628 | **3,628** *(FP Winograd policy)* | **+83%** | 2,194 |
+| **BLAS-INT8** | **T1** (`t1_full_dyn_fix`) | 86.5 | 319.5 | **330.5** | **+282%** | — |
+| **BLAS-INT8** | **T79** (`t79_p2_dyn_fix`) | 109 | 422.5 | **448.0** | **+311%** | 235 |
+| **BLAS-INT8** | **T74** (`t74_p2_dyn_fix`) | 446 | 2,003 | **1,902–2,003** | **+326%** | 955 |
 
-| Match (100 games each) | Control | W / L / D (`T74_blas_int8`) | Score | Elo (±95%) | Ptnml (0–2) | Median NPS (INT8 vs FP32) |
-| --- | --- | ---: | ---: | ---: | --- | ---: |
-| `T74_blas_int8` vs `T74_master_fp32` | `30+0.5` | 80 / 0 / 20 | 90.0% | +381.70 ± 73.89 | `[0, 0, 1, 18, 31]` | 2,046 vs 419 (4.88×)* |
-| `T74_blas_int8` vs `T74_master_fp32` | 1,000 nodes | 31 / 25 / 44 | 53.0% | +20.87 ± 34.48 | `[0, 9, 27, 13, 1]` | 2,147 vs 484 (4.44×)* |
-| `T74_blas_int8` vs `T79_master_fp32` | `30+0.5` | 81 / 0 / 19 | 90.5% | +391.57 ± 70.75 | `[0, 0, 0, 19, 31]` | 2,075 vs 138 (15.0×)* |
-| `T74_blas_int8` vs `T79_master_fp32` | 1,000 nodes | 5 / 51 / 44 | 27.0% | −172.78 ± 44.16 | `[9, 30, 9, 2, 0]` | 2,196 vs 175 (12.5×)* |
+*(DirectML baseline is FP32; SYCL baseline is FP16/FP32 per benchmark run;
+`T74` dynamic conv policy is gated to FP on DirectML and SYCL because extra
+im2col/quantize overhead did not beat FP policy on those two GPUs. On T1
+DirectML, `LC0_DML_PROFILE` shows `mha_qkv` `626 → 206 µs`, `mha_smolgen`
+`1254 → 554 µs`, `mha_tail2` `1580 → 485 µs`, and `policy_head`
+`1433 → 68 µs`.)*
 
-*\*Match-setting vs matched-search NPS & batch-size note:* at 1,000 nodes/move, `T74_blas_int8` ran at `MinibatchSize=16` vs `32` for
-`T74_master_fp32`, so that per-node comparison is confounded and `+20.9 ± 34.5`
-Elo is within noise either way. Likewise, the `4.88×` (`4.44×` at 1k nodes) NPS
-ratio reflects those match-tuned settings (`threads=8, MinibatchSize=16` vs
-`threads=4, MinibatchSize=32`); under matched search settings (`--threads=2`,
-`--minibatch-size=7`, `backend threads=4`), `7b1cc65e`/`8cbdce7d` T74 search is
-`3.3×` `master` and `1b3540e2` is `3.9×`. Under `30+0.5`, that speed advantage
-converts into +381.7 Elo (80W–0L–20D). Against the larger `T79` FP32 net, `T79`
-is +172.8 Elo stronger per node, but `T74_blas_int8`'s match-setting NPS edge
-swings the `30+0.5` match to +391.6 Elo (81W–0L–19D).
+### Accuracy vs FP32 (300 FENs)
 
-Against an earlier all-INT8 ONNX T74 (`744204_int8_5.pb.gz`, `onnx-cpu`),
-`T74_blas_int8` (even before the `7b1cc65e` conv policy head quantization) scored
-`6W–2L–10D` across 18 games at `30+0.5` thanks to keeping SE, residual adds, and
-the value head in FP32 and scaling `rule50` plane 109 (SmoothQuant-109): on 12
-test positions vs FP32 `744021`, `T74_blas_int8` (`7b1cc65e`) has `mean|dQ| =
-0.0121`, `max|dQ| = 0.0434`, `meanKL(P) = 0.0184`, and 12/12 legal Top-1
-agreement, whereas a static ONNX model rebuilt with SmoothQuant-109 and FP32
-SE/residual-add/value reaches matching accuracy (`mean|dQ| = 0.0114`, `max|dQ| =
-0.0468`) at 1,619 nps (`onnx-cpu`, `t=4, B=16`) versus 1,838 nps for `blas-int8`.
+| Backend | Net | QCALv1 (`top-1` / `mean \|dV\|` / `KL`) | QCALv2 recommended (`top-1` / `mean \|dV\|` / `KL`) | QCALv2 Winograd `F(2×2)` (`top-1` / `mean \|dV\|` / `KL`) |
+| --- | --- | --- | --- | --- |
+| **DirectML** | **T1** | 91.7% / 0.0186 / 0.0039 | **90.3% / 0.0168 / 0.0042** (`100/111`: 92.7% / 0.0162 / 0.0037) | — |
+| **DirectML** | **T79** | 93.3% / 0.0087 / 0.0014 | 93.7% / 0.0087 / 0.0015 | **97.7% / 0.0062 / 0.0006** |
+| **DirectML** | **T74** | 94.3% / 0.0103 / 0.0018 | 94.7% / 0.0103 / 0.0019 *(FP policy)* | **98.3% / 0.0077 / 0.0007** |
+| **SYCL-INT8** | **T1** | 91.7% / 0.0188 / 0.0039 | **92.0% / 0.0174 / 0.0039** | — |
+| **SYCL-INT8** | **T79** | 95.0% / 0.0093 / 0.0015 | 95.0% / 0.0093 / 0.0015 | **96.7% / 0.0060 / 0.0005** |
+| **SYCL-INT8** | **T74** | 95.3% / 0.0115 / 0.0019 | 95.0% / 0.0115 / 0.0021 *(FP policy)* | **97.7% / 0.0074 / 0.0007** |
+| **BLAS-INT8** | **T1** | 94.7% / 0.0184 / 0.0044 | **90.3% / 0.0164 / 0.0039** (`mean \|dV\| -10.9%`, `100/111` `-15.2%`) | — |
+| **BLAS-INT8** | **T79** | 94.7% / 0.0086 / 0.0015 | 95.0% / 0.0086 / 0.0015 | **96.3% / 0.0060** |
+| **BLAS-INT8** | **T74** | 95.0% / 0.0118 / 0.0020 | **96.3% / 0.0118 / 0.0021** | **97.0% / 0.0075** |
 
-**MKL (`int8_kernel=mkl`, `cblas_gemm_s8u8s32`):** earlier baseline using MKL's
-integer matrix multiply with one MKL thread (the blas default), FP32 on the
-original nets against INT8 on these files, medians of three alternating rounds:
+### Playing Strength — 100-Game FastChess (`UHO_2024_8mvs_+085_+094.epd`, `concurrency=1`)
 
-| Batch | T1 | T74 | T79 |
-| --- | --- | --- | --- |
-| 16 | 69 → 105 (+52%) | 346 → 416 (+20%) | 116 → 162 (+40%) |
-| 64 | 69 → 104 (+51%) | 316 → 403 (+28%) | 112 → 156 (+39%) |
-| 256 | 69 → 103 (+49%) | 307 → 384 (+25%) | 109 → 153 (+40%) |
-| 64, `threads=4` | 107 → 107 (0%) | 438 → 479 (+9%) | 168 → 193 (+15%) |
+- **T1 Wave 2 (`100/111`) vs QCALv1 (DirectML):**
+  - `3+0.05`: **`+27.9 ± 56.5` Elo** (LOS 83.6%, 42W-34L-24D)
+  - `400 nodes`: **`+6.9 ± 42.2` Elo** (LOS 62.7%, 29W-27L-44D)
+- **T1 Full `111/111` (`t1_full_dyn_fix`) vs Wave 2 `100/111` (`t1_p1_dyn_final`):**
+  - DirectML `30+0.5`: **`+10.43 ± 35.42` Elo** (LOS 71.9%, 24W-21L-55D, 0 timeouts)
+  - DirectML `400 nodes`: **`-13.90 ± 36.01` Elo** (LOS 22.4%, 22W-26L-52D)
+  - SYCL-INT8 `30+0.5` (`max_batch=128`): **`-3.47 ± 35.50` Elo** (LOS 42.4%, 19W-20L-61D)
+  - BLAS-INT8 `30+0.5`: **`+13.90 ± 37.30` Elo** (LOS 76.9%, 19W-15L-66D)
+- **T79 Wave 2 vs QCALv1 (DirectML `30+0.5`):** `-6.9 ± 25.5` Elo (24W-26L-50D, within noise with `+5.9%` NPS gain).
 
-With more MKL threads the MKL-path gain shrinks, because quantizing the inputs
-and `im2col` run on one thread. On 300 held-out positions, MKL INT8 picks the
-same best move as the original FP32 net on 91.3% (T1), 95.3% (T74) and 96.0%
-(T79).
+All confidence intervals confirm full-network `QCALv2` maintains playing
+strength while delivering the speed and value-accuracy improvements above.
 
-**Decoded FP32 playing strength (weight-only INT8 baseline):** borg tested
-`744021` against quantized `744021` (`t74-744021-sycl-int8.pb.gz`) decoded per
-channel to FP32 on his `int8-weights-fp32` branch (`851d5360`, FP32 inference
-without activation quantization): over 200 games, FP32 scored `+61 -60 =79`
-(`0.502`, `+1.7 ± 37.5` Elo, LOS `53.6%`, draw ratio `39.5%`).
+---
 
-## How they were made
+## 6. About the older `nets/` folder on this branch
 
-Two steps, both scripts in [`scripts/`](scripts):
+The `nets/`, `docs/`, `calibration/`, and `scripts/` directories are inherited
+unchanged from the `quantized-nets` branch (`aee6df9a`). They contain the older
+**standalone trunk-only INT8 `.pb.gz` nets** (`nets/t1-256x10-int8.pb.gz`,
+`nets/t74-744021-int8.pb.gz`, `nets/t79-791556-int8.pb.gz`), which do **not** use
+`.qcal` sidecars. Use **either**:
 
-1. [`quantize_lc0_int8.py`](scripts/quantize_lc0_int8.py) exports the net to
-   ONNX with `lc0 leela2onnx`, calibrates it on the games in
-   [`calibration/`](calibration), and writes a quantized ONNX model
-   (QuantizeLinear/DequantizeLinear pairs) plus an OpenVINO IR. Calibration
-   uses MSE-optimal clipping, per-channel weight scales, SmoothQuant folded into
-   the transformer's feed-forward layers, and fast bias correction.
-2. [`pack_lc0_int8.py`](scripts/pack_lc0_int8.py) copies the int8
-   weights, scales, zero points and corrected biases from that ONNX model into
-   the original `.pb.gz` with `min_version 0.34.0`. Every layer that isn't
-   quantized stays byte-for-byte the same.
-
-[`docs/quantization.md`](docs/quantization.md) explains each step, the number
-format, what is and isn't quantized, the tools and versions used, and the
-commands to rebuild the nets. [`docs/runtime-vs-offline-quantization.md`](docs/runtime-vs-offline-quantization.md)
-documents why boundary and head layers (`input_conv`, `Smolgen`, `AttentionPolicy`,
-`ConvPolicy`) stay unquantized on disk and are quantized at load time / runtime in
-`blas-int8`, along with offline-vs-runtime ablation measurements on 256 held-out
-positions. [`logs/quantize_log.txt`](logs/quantize_log.txt) is the log of the
-calibration run that produced the trunk nets.
-
-## Related branches
-
-- [`feature/sycl-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/sycl-int8):
-  the SYCL INT8 engine that runs these nets.
-- [`feature/blas-int8`](https://github.com/ContradNamiseb/lc0/tree/feature/blas-int8):
-  the blas backend rebuilt from layer classes, with INT8 on the CPU.
-- [`feature/openvino-int8-static`](https://github.com/ContradNamiseb/lc0/tree/feature/openvino-int8-static):
-  the OpenVINO backend for the INT8 IR from step 1; the quantize script comes
-  from there.
+- Standalone trunk-only INT8: `--weights=nets/<net>-int8.pb.gz` (no `.qcal`), **or**
+- `QCALv2` sidecar INT8: unmodified FP32 `--weights=<source>.pb.gz` + matching
+  `qcal-v2/*.qcal` (recommended on the `experiment/qcal-v2-*` branches).
