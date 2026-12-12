@@ -50,6 +50,10 @@ struct BaseWeights {
     float act_scale = 0.0f;
     uint8_t act_zp = 0;
     bool dynamic_act = false;
+    // Stage 6B: per-point Winograd F(2x2,3x3) dynamic INT8. weights_i8 holds
+    // U_q row-major [16, C_out, C_in], w_scales holds 16*C_out scales, and
+    // weights stays valid FP32 spatial for graceful fallback.
+    bool winograd_f2 = false;
   };
 
   struct SEunit {
