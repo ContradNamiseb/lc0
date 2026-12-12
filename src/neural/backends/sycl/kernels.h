@@ -252,5 +252,28 @@ template <typename DataType>
 void addSkipAct_NHWC(DataType* output, const DataType* skip,
                      const DataType* conv2_out, int total_elems,
                      ActivationFunction act, sycl::queue& sycl_queue);
+
+// Stage 6B-2: fused F(2x2,3x3) dynamic INT8 Winograd kernels (SYCL, oneMKL).
+// Pass 1: fused input-transform V=B^T d B + per-point-per-tile dynamic
+// symmetric quantize. Input NCHW [N,C,8,8] -> Vq int8 [16,rows=N*16,C]
+// row-major (stride rows*C per point) + row_scales [rows,16] float
+// (r*16+p). ONE kernel, zero FP32 V write. 100% GPU.
+template <typename SrcType>
+void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
+                                 const SrcType* src, int N, int C,
+                                 sycl::queue& sycl_queue);
+
+// Pass 3: fused dequant + inverse Y=A^T M A + bias + activation.
+// M int32 [16,rows=N*16,Cout] row-major [rows,Cout] per point
+// (stride rows*Cout), row_scales [rows,16], w_scales [16*Cout] per
+// (point,Cout), bias [Cout] float -> output NCHW [N,Cout,8,8].
+// ONE kernel. 100% GPU. The conv2 bias-only variant uses
+// ACTIVATION_NONE and the existing SE/skip tail handles the handoff.
+template <typename DstType>
+void WinogradF2InverseDequant(int N, int Cout, DstType* output,
+                              const int32_t* M, const float* row_scales,
+                              const float* w_scales, const float* bias,
+                              ActivationFunction act,
+                              sycl::queue& sycl_queue);
 }  // namespace sycldnn_backend
 }  // namespace lczero

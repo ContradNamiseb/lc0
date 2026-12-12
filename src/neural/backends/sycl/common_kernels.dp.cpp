@@ -3091,5 +3091,169 @@ template void addSkipAct_NHWC<sycl::half>(sycl::half* output,
                                           int total_elems,
                                           ActivationFunction act,
                                           sycl::queue& sycl_queue);
+
+// Stage 6B-2: fused F(2x2,3x3) dynamic INT8 Winograd Pass 1.
+// Input NCHW [N,C,8,8] -> Vq int8 [16,rows=N*16,C] + row_scales [rows,16].
+// One work-group per (n,tile,point) with C threads; per-thread V via pure
+// add/sub (B^T d B), group-wide absmax via reduce_over_group, then dynamic
+// symmetric quantize q=clamp(rint(v/scale),-127,127), scale=max(amax,1e-6)/127.
+// Zero FP32 V write. 100% GPU.
+template <typename SrcType>
+void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
+                                 const SrcType* src, int N, int C,
+                                 sycl::queue& sycl_queue) {
+  if (N <= 0 || C <= 0 || Vq == nullptr || row_scales == nullptr ||
+      src == nullptr) {
+    return;
+  }
+  const int kTiles = 16;
+  const int kPoints = 16;
+  const int rows = N * kTiles;
+  const size_t num_groups = static_cast<size_t>(N) * kTiles * kPoints;
+  sycl_queue.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(num_groups * static_cast<size_t>(C)),
+                        sycl::range<1>(static_cast<size_t>(C))),
+      [=](sycl::nd_item<1> item) {
+        const sycl::group<1> grp = item.get_group();
+        const size_t gid = grp.get_group_linear_id();
+        const int p = static_cast<int>(gid % 16u);
+        const int tile = static_cast<int>((gid / 16u) % 16u);
+        const int n = static_cast<int>(gid / 256u);
+        const int c = static_cast<int>(item.get_local_linear_id());
+        if (n >= N || c >= C) return;
+        const int ti = tile / 4;
+        const int tj = tile % 4;
+        const int a = p / 4;
+        const int b = p % 4;
+        const SrcType* board =
+            src + (static_cast<size_t>(n) * C + c) * 64u;
+        float dd[4][4];
+        for (int y = 0; y < 4; ++y) {
+          const int py = 2 * ti + y - 1;
+          for (int x = 0; x < 4; ++x) {
+            const int px = 2 * tj + x - 1;
+            float v = 0.0f;
+            if (py >= 0 && py < 8 && px >= 0 && px < 8) {
+              v = static_cast<float>(board[py * 8 + px]);
+            }
+            dd[y][x] = v;
+          }
+        }
+        float eb[4];
+        for (int y = 0; y < 4; ++y) {
+          const float e0 = dd[y][0] - dd[y][2];
+          const float e1 = dd[y][1] + dd[y][2];
+          const float e2 = dd[y][2] - dd[y][1];
+          const float e3 = dd[y][1] - dd[y][3];
+          eb[y] = (b == 0) ? e0 : (b == 1) ? e1 : (b == 2) ? e2 : e3;
+        }
+        const float v = (a == 0)   ? (eb[0] - eb[2])
+                        : (a == 1) ? (eb[1] + eb[2])
+                        : (a == 2) ? (eb[2] - eb[1])
+                                   : (eb[1] - eb[3]);
+        const float am = sycl::fabs(v);
+        const float amax =
+            sycl::reduce_over_group(grp, am, sycl::maximum<float>());
+        float scale = amax / 127.0f;
+        if (!(scale >= 1e-6f)) scale = 1e-6f;
+        const int r = n * 16 + tile;
+        if (c == 0) row_scales[static_cast<size_t>(r) * 16u + p] = scale;
+        const float inv = 1.0f / scale;
+        float qf = sycl::rint(v * inv);
+        if (qf > 127.0f) qf = 127.0f;
+        if (qf < -127.0f) qf = -127.0f;
+        Vq[(static_cast<size_t>(p) * rows + r) * C + c] =
+            static_cast<int8_t>(static_cast<int>(qf));
+      });
+}
+
+template void WinogradF2TransformQuantize<float>(int8_t* Vq, float* row_scales,
+                                                 const float* src, int N,
+                                                 int C,
+                                                 sycl::queue& sycl_queue);
+template void WinogradF2TransformQuantize<sycl::half>(
+    int8_t* Vq, float* row_scales, const sycl::half* src, int N, int C,
+    sycl::queue& sycl_queue);
+
+// Stage 6B-2: fused F(2x2,3x3) dynamic INT8 Winograd Pass 3.
+// M int32 [16,rows,Cout] + row_scales [rows,16] + w_scales [16*Cout] +
+// bias [Cout] -> Y=A^T M A + bias (+act) NCHW [N,Cout,8,8].
+// One thread per (n,tile,co); 16 gathers + 64-mul inverse (pure add/sub
+// via At rows [1,1,1,0]/[0,1,-1,-1]). 100% GPU.
+template <typename DstType>
+void WinogradF2InverseDequant(int N, int Cout, DstType* output,
+                              const int32_t* M, const float* row_scales,
+                              const float* w_scales, const float* bias,
+                              ActivationFunction act,
+                              sycl::queue& sycl_queue) {
+  if (N <= 0 || Cout <= 0 || output == nullptr || M == nullptr ||
+      row_scales == nullptr || w_scales == nullptr || bias == nullptr) {
+    return;
+  }
+  const int kTiles = 16;
+  const int rows = N * kTiles;
+  const size_t total = static_cast<size_t>(N) * kTiles * Cout;
+  sycl_queue.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+    const size_t flat = idx[0];
+    const int co = static_cast<int>(flat % static_cast<size_t>(Cout));
+    const int nt = static_cast<int>(flat / static_cast<size_t>(Cout));
+    const int n = nt / 16;
+    const int tile = nt % 16;
+    const int ti = tile / 4;
+    const int tj = tile % 4;
+    float m[4][4];
+    for (int p = 0; p < 16; ++p) {
+      const int a = p / 4;
+      const int bb = p % 4;
+      const int32_t acc =
+          M[(static_cast<size_t>(p) * rows + nt) * Cout + co];
+      const float rs = row_scales[static_cast<size_t>(nt) * 16u + p];
+      const float ws = w_scales[static_cast<size_t>(p) * Cout + co];
+      m[a][bb] = static_cast<float>(acc) * rs * ws;
+    }
+    // Y[x][y] = sum_ab At[x][a] m[a][b] At[y][b].
+    const float At[2][4] = {{1.0f, 1.0f, 1.0f, 0.0f},
+                            {0.0f, 1.0f, -1.0f, -1.0f}};
+    const float b0 = bias[co];
+    for (int x = 0; x < 2; ++x) {
+      for (int y = 0; y < 2; ++y) {
+        float s = 0.0f;
+        for (int a = 0; a < 4; ++a) {
+          const float atx = At[x][a];
+          if (atx == 0.0f) continue;
+          for (int bb = 0; bb < 4; ++bb) {
+            const float aty = At[y][bb];
+            if (aty == 0.0f) continue;
+            s += atx * m[a][bb] * aty;
+          }
+        }
+        float v = s + b0;
+        if (act == ACTIVATION_RELU) {
+          v = v > 0.0f ? v : 0.0f;
+        } else if (act == ACTIVATION_MISH) {
+          const float sp = (v > 0.0f ? v : 0.0f) +
+                           sycl::log(1.0f + sycl::exp(-sycl::fabs(v)));
+          v = v * sycl::tanh(sp);
+        }
+        const int oy = 2 * ti + x;
+        const int ox = 2 * tj + y;
+        output[(static_cast<size_t>(n) * Cout + co) * 64u + oy * 8u + ox] =
+            static_cast<DstType>(v);
+      }
+    }
+  });
+}
+
+template void WinogradF2InverseDequant<float>(int N, int Cout, float* output,
+                                              const int32_t* M,
+                                              const float* row_scales,
+                                              const float* w_scales,
+                                              const float* bias,
+                                              ActivationFunction act,
+                                              sycl::queue& sycl_queue);
+template void WinogradF2InverseDequant<sycl::half>(
+    int N, int Cout, sycl::half* output, const int32_t* M,
+    const float* row_scales, const float* w_scales, const float* bias,
+    ActivationFunction act, sycl::queue& sycl_queue);
 }  // namespace sycldnn_backend
 }  // namespace lczero

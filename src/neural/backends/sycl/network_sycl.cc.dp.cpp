@@ -279,15 +279,27 @@ class SyclNetwork : public Network {
           break;
         }
       }
+      // Stage 6B-2: Winograd F2 dynamic trunk takes precedence over the
+      // static oneDNN tower when every residual block carries winograd_f2.
+      bool has_wino_f2_weights = !weights.residual.empty();
+      for (const auto& res : weights.residual) {
+        if (!res.conv1.winograd_f2 || !res.conv2.winograd_f2 ||
+            !res.conv1.has_int8 || !res.conv2.has_int8 ||
+            !res.conv1.dynamic_act || !res.conv2.dynamic_act) {
+          has_wino_f2_weights = false;
+          break;
+        }
+      }
       use_int8_ = has_int8_encoder_weights;
 #ifdef USE_SYCL_DNNL
-      use_int8_residual_ = has_int8_residual_weights;
+      use_int8_residual_ = has_int8_residual_weights && !has_wino_f2_weights;
+      use_wino_f2_ = has_wino_f2_weights;
 #endif
-      if (!use_int8_ && !use_int8_residual_) {
+      if (!use_int8_ && !use_int8_residual_ && !use_wino_f2_) {
         CERR << "WARNING: sycl-int8 requested, but no usable INT8 layers were "
                 "found in this net/build; running in FP16.";
       }
-      if ((use_int8_ || use_int8_residual_) && multi_stream_) {
+      if ((use_int8_ || use_int8_residual_ || use_wino_f2_) && multi_stream_) {
         CERR << "SYCL INT8: disabling multi_stream for shared INT8 scratch safety.";
         multi_stream_ = false;
       }
@@ -446,7 +458,12 @@ class SyclNetwork : public Network {
       // Residual block(s).
 #ifdef USE_SYCL_DNNL
       if constexpr (kEnableInt8) {
-        if (use_int8_residual_) {
+        if (use_wino_f2_) {
+          auto tower = std::make_unique<Int8WinogradF2Tower<BufferType>>(
+              getLastLayer(), weights.residual, kNumFilters, act,
+              *sycl_queue_);
+          network_.emplace_back(std::move(tower));
+        } else if (use_int8_residual_) {
           const bool hectoplies =
               nf.input() >= pblczero::NetworkFormat::
                                  INPUT_112_WITH_CANONICALIZATION_HECTOPLIES;
@@ -465,7 +482,7 @@ class SyclNetwork : public Network {
           network_.emplace_back(std::move(tower));
         }
       }
-      if (!use_int8_residual_)
+      if (!use_int8_residual_ && !use_wino_f2_)
 #endif
       for (int block = 0; block < numBlocks_; block++) {
         bool has_se = weights.residual[block].has_se;
@@ -843,12 +860,13 @@ class SyclNetwork : public Network {
 
       // Residual block(s).
       if constexpr (kEnableInt8) {
-        if (use_int8_residual_ && !int8_input_conv_embedded_) {
+        if ((use_int8_residual_ || use_wino_f2_) &&
+            !int8_input_conv_embedded_) {
           network_[l++]->Eval(batchSize, tensor_mem[2], tensor_mem[2], nullptr,
                               scratch_mem, scratch_size_, io_sycl_queue_, nullptr);
         }
       }
-      if (!use_int8_residual_) {
+      if (!use_int8_residual_ && !use_wino_f2_) {
         for (int block = 0; block < numBlocks_; block++) {
           if (use_res_block_winograd_fuse_opt_) {
             network_[l++]->Eval(batchSize, tensor_mem[2], skip_connection,
@@ -1091,6 +1109,7 @@ class SyclNetwork : public Network {
   bool use_int8_ = false;
   bool int8_input_conv_embedded_ = false;
   bool use_int8_residual_ = false;
+  bool use_wino_f2_ = false;
   bool allow_cache_opt_;  // try to fit residual block activations in L2 cache
 
 

@@ -24,8 +24,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1706,11 +1708,214 @@ void WinoF2DynGate(const char* src, const char* qcal, size_t nblocks,
                                         .biases();
       max_bias = std::max(max_bias, MaxAbsDiff(LayerAdapter(bl).as_vector(),
                                                fp_b));
+      // Stage 6B follow-up: the backend consumes BaseWeights (post-fold),
+      // not the proto. The proto biases arrive BN-folded (loader applied
+      // folding + FBC delta); BaseWeights must not refold them (double-fold
+      // silently scaled biases ~5x and saturated the trunk).
+      const auto& cbb = k == 0 ? bw.residual[b].conv1 : bw.residual[b].conv2;
+      EXPECT_LE(MaxAbsDiff(cbb.biases, fp_b), 1e-6f)
+          << "double-folded biases " << b << "/" << k;
     }
   }
   EXPECT_EQ(total_diffs, 0u);
   EXPECT_LE(max_bias, 1e-6f);
   EXPECT_LE(max_wdiff, 1e-6f);
+}
+
+// Stage 6B-2: Winograd F(2x2,3x3) dynamic INT8 numerical parity vs direct
+// FP32 spatial conv (CPU reference, no GPU needed). Validates the 3-pass
+// contract the SYCL kernels implement: fused input-transform + per-point-
+// per-tile dynamic quantize, per-point GEMM, fused dequant + inverse +
+// bias + activation. Uses the exact F(2,3) G/Bt/At fractions from the
+// loader/emitter so a math/transcription bug misses by orders of magnitude
+// more than INT8 noise.
+TEST(QcalLoaderV2, WinoF2DynamicParityCpu) {
+  using namespace QcalV2Gate;
+  using namespace WinoGate;
+  std::mt19937 rng(1234);
+  std::uniform_real_distribution<float> dval(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> wval(-0.2f, 0.2f);
+  for (int trial = 0; trial < 3; ++trial) {
+    const int C = (trial == 2) ? 32 : 16;
+    const int N = (trial == 0) ? 1 : 2;
+    const bool mish = (trial == 1);
+    std::vector<float> input(static_cast<size_t>(N) * C * 64);
+    for (auto& v : input) v = dval(rng);
+    std::vector<float> wspatial(static_cast<size_t>(C) * C * 9);
+    for (auto& v : wspatial) v = wval(rng);
+    std::vector<float> bias(C);
+    for (auto& v : bias) v = dval(rng) * 0.1f;
+    // Exact U = G W G^T in double (matches loader).
+    std::vector<float> U = WinogradU(wspatial, C, C);
+    // Per-point-per-out scales from absmax (like emitter, no tie-fix).
+    std::vector<float> wscales(16u * C);
+    std::vector<int8_t> Uq(U.size());
+    for (size_t p = 0; p < 16u; ++p) {
+      for (int o = 0; o < C; ++o) {
+        float mx = 0.0f;
+        for (int ci = 0; ci < C; ++ci) {
+          mx = std::max(
+              mx, std::fabs(U[(p * C + o) * C + ci]));
+        }
+        float sc = std::max(mx, 1e-6f) / 127.0f;
+        wscales[p * C + o] = sc;
+        for (int ci = 0; ci < C; ++ci) {
+          float q = std::nearbyint(U[(p * C + o) * C + ci] / sc);
+          q = std::clamp(q, -127.0f, 127.0f);
+          Uq[(p * C + o) * C + ci] = static_cast<int8_t>(q);
+        }
+      }
+    }
+    auto cpu_wino = [&](bool do_act) {
+      std::vector<float> out(static_cast<size_t>(N) * C * 64, 0.0f);
+      auto at = [&](int n, int c, int y, int x) -> float {
+        return input[((static_cast<size_t>(n) * C + c) * 8 + y) * 8 + x];
+      };
+      for (int n = 0; n < N; ++n) {
+        for (int t = 0; t < 16; ++t) {
+          const int ti = t / 4, tj = t % 4;
+          for (int co = 0; co < C; ++co) {
+            float Mp[4][4] = {};
+            for (int p = 0; p < 16; ++p) {
+              const int a = p / 4, b = p % 4;
+              float amax = 0.0f;
+              for (int ci = 0; ci < C; ++ci) {
+                float dd[4][4];
+                for (int y = 0; y < 4; ++y)
+                  for (int xx = 0; xx < 4; ++xx) {
+                    int py = 2 * ti + y - 1, px = 2 * tj + xx - 1;
+                    dd[y][xx] = (py >= 0 && py < 8 && px >= 0 && px < 8)
+                                    ? at(n, ci, py, px)
+                                    : 0.0f;
+                  }
+                float e[4][4];
+                for (int y = 0; y < 4; ++y) {
+                  e[y][0] = dd[y][0] - dd[y][2];
+                  e[y][1] = dd[y][1] + dd[y][2];
+                  e[y][2] = dd[y][2] - dd[y][1];
+                  e[y][3] = dd[y][1] - dd[y][3];
+                }
+                float v = (a == 0)   ? (e[0][b] - e[2][b])
+                          : (a == 1) ? (e[1][b] + e[2][b])
+                          : (a == 2) ? (e[2][b] - e[1][b])
+                                     : (e[1][b] - e[3][b]);
+                amax = std::max(amax, std::fabs(v));
+              }
+              const float sc = std::max(amax, 1e-6f) / 127.0f;
+              double acc = 0.0;
+              for (int ci = 0; ci < C; ++ci) {
+                float dd[4][4];
+                for (int y = 0; y < 4; ++y)
+                  for (int xx = 0; xx < 4; ++xx) {
+                    int py = 2 * ti + y - 1, px = 2 * tj + xx - 1;
+                    dd[y][xx] = (py >= 0 && py < 8 && px >= 0 && px < 8)
+                                    ? at(n, ci, py, px)
+                                    : 0.0f;
+                  }
+                float e[4][4];
+                for (int y = 0; y < 4; ++y) {
+                  e[y][0] = dd[y][0] - dd[y][2];
+                  e[y][1] = dd[y][1] + dd[y][2];
+                  e[y][2] = dd[y][2] - dd[y][1];
+                  e[y][3] = dd[y][1] - dd[y][3];
+                }
+                float v = (a == 0)   ? (e[0][b] - e[2][b])
+                          : (a == 1) ? (e[1][b] + e[2][b])
+                          : (a == 2) ? (e[2][b] - e[1][b])
+                                     : (e[1][b] - e[3][b]);
+                int q = static_cast<int>(std::nearbyint(v / sc));
+                q = std::clamp(q, -127, 127);
+                int8_t w8 = Uq[(static_cast<size_t>(p) * C + co) * C + ci];
+                acc += static_cast<double>(q) * static_cast<double>(w8);
+              }
+              Mp[a][b] = static_cast<float>(
+                  acc * static_cast<double>(sc) *
+                  static_cast<double>(wscales[static_cast<size_t>(p) * C + co]));
+            }
+            const float At[2][4] = {{1, 1, 1, 0}, {0, 1, -1, -1}};
+            for (int x = 0; x < 2; ++x)
+              for (int yy = 0; yy < 2; ++yy) {
+                double s = 0.0;
+                for (int a = 0; a < 4; ++a)
+                  for (int bb = 0; bb < 4; ++bb)
+                    s += static_cast<double>(At[x][a]) * Mp[a][bb] *
+                         At[yy][bb];
+                float v = static_cast<float>(s) + bias[co];
+                if (do_act) {
+                  if (!mish) {
+                    v = v > 0.0f ? v : 0.0f;
+                  } else {
+                    float sp = (v > 0.0f ? v : 0.0f) +
+                               std::log(1.0f + std::exp(-std::fabs(v)));
+                    v = v * std::tanh(sp);
+                  }
+                }
+                out[((static_cast<size_t>(n) * C + co) * 8 + (2 * ti + x)) * 8 +
+                    (2 * tj + yy)] = v;
+              }
+          }
+        }
+      }
+      return out;
+    };
+    auto cpu_direct = [&](bool do_act) {
+      std::vector<float> out(static_cast<size_t>(N) * C * 64, 0.0f);
+      for (int n = 0; n < N; ++n)
+        for (int co = 0; co < C; ++co)
+          for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+              double acc = bias[co];
+              for (int ci = 0; ci < C; ++ci)
+                for (int ky = 0; ky < 3; ++ky)
+                  for (int kx = 0; kx < 3; ++kx) {
+                    int iy = y + ky - 1, ix = x + kx - 1;
+                    float iv = (iy >= 0 && iy < 8 && ix >= 0 && ix < 8)
+                                   ? input[((static_cast<size_t>(n) * C + ci) *
+                                            8 +
+                                            iy) *
+                                               8 +
+                                           ix]
+                                   : 0.0f;
+                    acc += static_cast<double>(iv) *
+                           wspatial[((static_cast<size_t>(co) * C + ci) * 3 +
+                                     ky) *
+                                        3 +
+                                    kx];
+                  }
+              float v = static_cast<float>(acc);
+              if (do_act) {
+                if (!mish) {
+                  v = v > 0.0f ? v : 0.0f;
+                } else {
+                  float sp = (v > 0.0f ? v : 0.0f) +
+                             std::log(1.0f + std::exp(-std::fabs(v)));
+                  v = v * std::tanh(sp);
+                }
+              }
+              out[((static_cast<size_t>(n) * C + co) * 8 + y) * 8 + x] = v;
+            }
+      return out;
+    };
+    for (bool do_act : {false, true}) {
+      auto w = cpu_wino(do_act);
+      auto d = cpu_direct(do_act);
+      ASSERT_EQ(w.size(), d.size());
+      double sse = 0.0, ref = 0.0;
+      float mx = 0.0f;
+      for (size_t i = 0; i < w.size(); ++i) {
+        float diff = std::fabs(w[i] - d[i]);
+        mx = std::max(mx, diff);
+        sse += static_cast<double>(diff) * diff;
+        ref += static_cast<double>(d[i]) * d[i];
+      }
+      float rms = static_cast<float>(std::sqrt(sse / w.size()));
+      float rel = ref > 0 ? static_cast<float>(std::sqrt(sse / ref)) : 0.0f;
+      EXPECT_LE(mx, 0.35f) << "trial " << trial << " act " << do_act
+                           << " max " << mx;
+      EXPECT_LE(rms, 0.06f) << "trial " << trial << " act " << do_act;
+      EXPECT_LE(rel, 0.06f) << "trial " << trial << " act " << do_act;
+    }
+  }
 }
 }  // namespace WinoGate
 

@@ -812,6 +812,40 @@ class Int8ResidualTower : public BaseLayer<DataType> {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Stage 6B-2: F(2x2,3x3) dynamic INT8 Winograd residual tower (SYCL, oneMKL).
+// Consumes QCALv2 winograd_f2 U_q [16,C,C] + w_scales [16*C] + FBC biases
+// directly (no runtime weight re-quant). 3-pass per conv:
+//   Pass 1 fused input-transform V=B^T d B + per-point-per-tile dynamic
+//     quantize (ONE kernel, zero FP32 V write),
+//   Pass 2 ONE strided batched oneMKL s8*s8->s32 gemm_batch (batch=16),
+//   Pass 3 fused dequant + inverse Y=A^T M A + bias + activation
+//     (+ skip/SE handoff via the existing FP32 tail).
+template <typename DataType>
+class Int8WinogradF2Tower : public BaseLayer<DataType> {
+  using BaseLayer<DataType>::C;
+  using BaseLayer<DataType>::H;
+  using BaseLayer<DataType>::W;
+  using BaseLayer<DataType>::GetC;
+  using BaseLayer<DataType>::GetH;
+  using BaseLayer<DataType>::GetW;
+  using BaseLayer<DataType>::sycl_queue_;
+
+ public:
+  Int8WinogradF2Tower(BaseLayer<DataType>* ip,
+                      const std::vector<MultiHeadWeights::Residual>& residuals,
+                      int num_filters, ActivationFunction act,
+                      sycl::queue& sycl_queue);
+  ~Int8WinogradF2Tower();
+
+  void Eval(int N, DataType* output, const DataType* input,
+            const DataType* input2, void* scratch, size_t scratch_size,
+            sycl::queue& sycl_queue, DataType*** = nullptr) override;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 #endif
 
 

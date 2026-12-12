@@ -4765,6 +4765,264 @@ void Int8ResidualTower<DataType>::Eval(int N, DataType* output,
 
 template class Int8ResidualTower<sycl::half>;
 template class Int8ResidualTower<float>;
+
+// Stage 6B-2: F(2x2,3x3) dynamic INT8 Winograd residual tower.
+template <typename DataType>
+struct Int8WinogradF2Tower<DataType>::Impl {
+  struct Block {
+    int8_t* U1 = nullptr;
+    int8_t* U2 = nullptr;
+    float* ws1 = nullptr;
+    float* ws2 = nullptr;
+    float* b1 = nullptr;
+    float* b2 = nullptr;
+    bool has_se = false;
+    int se_k = 0;
+    DataType* se_w1 = nullptr;
+    DataType* se_b1 = nullptr;
+    DataType* se_w2 = nullptr;
+    DataType* se_b2 = nullptr;
+  };
+
+  sycl::queue cached_q_;
+  int C_;
+  ActivationFunction act_;
+  std::vector<Block> blocks_;
+  void* extra_ = nullptr;
+  size_t extra_size_ = 0;
+
+  Impl(const std::vector<MultiHeadWeights::Residual>& residuals,
+       int num_filters, ActivationFunction act, sycl::queue& q)
+      : cached_q_(q), C_(num_filters), act_(act) {
+    if (act_ != ACTIVATION_RELU && act_ != ACTIVATION_MISH) {
+      throw Exception("Unsupported activation for Winograd F2 INT8 tower.");
+    }
+    blocks_.reserve(residuals.size());
+    for (const auto& res : residuals) {
+      if (!res.conv1.winograd_f2 || !res.conv2.winograd_f2 ||
+          !res.conv1.has_int8 || !res.conv2.has_int8) {
+        throw Exception(
+            "Int8WinogradF2Tower requires winograd_f2 INT8 on all blocks.");
+      }
+      const size_t u_elems = static_cast<size_t>(16) * C_ * C_;
+      const size_t ws_elems = static_cast<size_t>(16) * C_;
+      if (res.conv1.weights_i8.size() != u_elems ||
+          res.conv2.weights_i8.size() != u_elems ||
+          res.conv1.w_scales.size() != ws_elems ||
+          res.conv2.w_scales.size() != ws_elems ||
+          res.conv1.biases.size() != static_cast<size_t>(C_) ||
+          res.conv2.biases.size() != static_cast<size_t>(C_)) {
+        throw Exception("Invalid Winograd F2 INT8 weight dimensions.");
+      }
+      Block blk;
+      auto upload_s8 = [&](const std::vector<int8_t>& src) {
+        int8_t* p = sycl::malloc_device<int8_t>(src.size(), q);
+        q.memcpy(p, src.data(), src.size()).wait();
+        return p;
+      };
+      auto upload_f = [&](const std::vector<float>& src) {
+        float* p = sycl::malloc_device<float>(src.size(), q);
+        q.memcpy(p, src.data(), src.size() * sizeof(float)).wait();
+        return p;
+      };
+      blk.U1 = upload_s8(res.conv1.weights_i8);
+      blk.U2 = upload_s8(res.conv2.weights_i8);
+      blk.ws1 = upload_f(res.conv1.w_scales);
+      blk.ws2 = upload_f(res.conv2.w_scales);
+      blk.b1 = upload_f(res.conv1.biases);
+      blk.b2 = upload_f(res.conv2.biases);
+      blk.has_se = res.has_se;
+      if (blk.has_se) {
+        blk.se_k = static_cast<int>(res.se.b1.size());
+        auto upload_dt = [&](const std::vector<float>& src) {
+          DataType* p =
+              sycl::malloc_device<DataType>(src.size(), q);
+          // Convert via scratch-less kernel (copyTypeConverted needs queue).
+          // Upload as float staging then convert on device.
+          float* tmp = sycl::malloc_device<float>(src.size(), q);
+          q.memcpy(tmp, src.data(), src.size() * sizeof(float)).wait();
+          copyTypeConverted(p, tmp, static_cast<int>(src.size()), q);
+          q.wait();
+          sycl::free(tmp, q);
+          return p;
+        };
+        blk.se_w1 = upload_dt(res.se.w1);
+        blk.se_b1 = upload_dt(res.se.b1);
+        blk.se_w2 = upload_dt(res.se.w2);
+        blk.se_b2 = upload_dt(res.se.b2);
+      }
+      blocks_.push_back(blk);
+    }
+    // Keep the FP32 fallback valid message for parity with DirectML staging.
+    CERR << "Using SYCL W8A8 Winograd F(2x2,3x3) dynamic INT8 residual tower ("
+         << blocks_.size() << " blocks, "
+         << (act_ == ACTIVATION_MISH ? "Mish" : "ReLU") << ").";
+  }
+
+  ~Impl() {
+    cached_q_.wait();
+    for (auto& blk : blocks_) {
+      if (blk.U1) sycl::free(blk.U1, cached_q_);
+      if (blk.U2) sycl::free(blk.U2, cached_q_);
+      if (blk.ws1) sycl::free(blk.ws1, cached_q_);
+      if (blk.ws2) sycl::free(blk.ws2, cached_q_);
+      if (blk.b1) sycl::free(blk.b1, cached_q_);
+      if (blk.b2) sycl::free(blk.b2, cached_q_);
+      if (blk.se_w1) sycl::free(blk.se_w1, cached_q_);
+      if (blk.se_b1) sycl::free(blk.se_b1, cached_q_);
+      if (blk.se_w2) sycl::free(blk.se_w2, cached_q_);
+      if (blk.se_b2) sycl::free(blk.se_b2, cached_q_);
+    }
+    if (extra_) sycl::free(extra_, cached_q_);
+  }
+
+  void eval(int N, DataType* output, const DataType* input, void* scratch,
+            size_t scratch_size, sycl::queue& sycl_queue) {
+    if (N <= 0) return;
+    if (sycl_queue != cached_q_) cached_q_ = sycl_queue;
+    const int C = C_;
+    const int rows = N * 16;
+    const size_t dt_sz = sizeof(DataType);
+    const size_t tmp_elems = static_cast<size_t>(N) * C * 64;
+    const size_t tmp_bytes = tmp_elems * dt_sz;
+    const size_t vq_bytes = static_cast<size_t>(16) * rows * C;
+    const size_t sc_bytes = static_cast<size_t>(rows) * 16 * sizeof(float);
+    const size_t m_bytes =
+        static_cast<size_t>(16) * rows * C * sizeof(int32_t);
+    const size_t need =
+        2 * tmp_bytes + vq_bytes + sc_bytes + m_bytes;
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    if (need > scratch_size) {
+      if (need > extra_size_) {
+        if (extra_) {
+          sycl_queue.wait();
+          sycl::free(extra_, sycl_queue);
+        }
+        extra_ = sycl::malloc_device(need, sycl_queue);
+        extra_size_ = need;
+      }
+      base = static_cast<uint8_t*>(extra_);
+    }
+    auto* tmp1 = reinterpret_cast<DataType*>(base);
+    auto* tmp2 = reinterpret_cast<DataType*>(base + tmp_bytes);
+    auto* vq = reinterpret_cast<int8_t*>(base + 2 * tmp_bytes);
+    auto* rsc = reinterpret_cast<float*>(base + 2 * tmp_bytes + vq_bytes);
+    auto* mm = reinterpret_cast<int32_t*>(base + 2 * tmp_bytes + vq_bytes +
+                                          sc_bytes);
+    // In-place tower: cur starts at input (== output buffer on entry).
+    // Each block reads cur (skip) and writes back into cur via tail.
+    // tmp1/tmp2 hold conv intermediates; vq/rsc/mm are reused per conv.
+    const DataType* cur_in = input;
+    DataType* cur_out = output;
+    // If input != output (should not happen for tower, but handle), copy.
+    // The network calls the tower in-place (output==input==tensor_mem[2]),
+    // so cur_in == cur_out initially.
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+      const Block& blk = blocks_[bi];
+      const DataType* block_in =
+          (bi == 0) ? cur_in : static_cast<const DataType*>(cur_out);
+      // Conv1: block_in -> tmp1 (with act).
+      WinogradF2TransformQuantize(vq, rsc, block_in, N, C, sycl_queue);
+      {
+        const int64_t m = C, n = rows, k = C;
+        oneapi::mkl::blas::column_major::gemm_batch(
+            sycl_queue, oneapi::mkl::transpose::trans,
+            oneapi::mkl::transpose::nontrans, m, n, k, 1.0f, blk.U1, k,
+            k * m, vq, k, k * n, 0.0f, mm, m, m * n, 16);
+      }
+      WinogradF2InverseDequant(N, C, tmp1, mm, rsc, blk.ws1, blk.b1, act_,
+                               sycl_queue);
+      // Conv2: tmp1 -> tmp2 (bias-only, tail handles act/skip/SE).
+      WinogradF2TransformQuantize(vq, rsc, tmp1, N, C, sycl_queue);
+      {
+        const int64_t m = C, n = rows, k = C;
+        oneapi::mkl::blas::column_major::gemm_batch(
+            sycl_queue, oneapi::mkl::transpose::trans,
+            oneapi::mkl::transpose::nontrans, m, n, k, 1.0f, blk.U2, k,
+            k * m, vq, k, k * n, 0.0f, mm, m, m * n, 16);
+      }
+      WinogradF2InverseDequant(N, C, tmp2, mm, rsc, blk.ws2, blk.b2,
+                               ACTIVATION_NONE, sycl_queue);
+      // Tail: tmp2 (conv2 bias-only) + skip (block_in) -> cur_out (+SE+act).
+      if (blk.has_se) {
+        // SE tail in NCHW via existing FP32 kernels + small GEMMs.
+        // avg [N,C] -> fc1 [N,se_k] (act) -> fc2 [N,2*C] -> globalScale.
+        const int se_k = blk.se_k;
+        // Reuse tmp1 as avg/fc scratch? Need N*C + N*se_k + N*2*C floats.
+        // Carve from vq/mm region (large enough) as DataType scratch.
+        // Simplest: use tmp1 (N*C*64) as scratch for SE vectors (needs at
+        // most N*(C+se_k+2*C) <= N*C*64 for C>=3). Safe.
+        DataType* se_scratch = tmp1;
+        // avg: [N,C]
+        DataType* avg = se_scratch;
+        globalAvgPool(N, C, avg, tmp2, (DataType*)nullptr, false, sycl_queue);
+        // fc1: [N,C] * [C,se_k] -> [N,se_k]
+        DataType* fc1 = avg + static_cast<size_t>(N) * C;
+        {
+          const float alpha = 1.0f, beta = 0.0f;
+          oneapi::mkl::blas::column_major::gemm(
+              sycl_queue, oneapi::mkl::transpose::trans,
+              oneapi::mkl::transpose::nontrans, se_k, N, C, alpha, blk.se_w1,
+              C, avg, C, beta, fc1, se_k);
+        }
+        addVectors(fc1, blk.se_b1, fc1, N * se_k, se_k, N * se_k, act_,
+                   sycl_queue);
+        DataType* fc2 = fc1 + static_cast<size_t>(N) * se_k;
+        {
+          const float alpha = 1.0f, beta = 0.0f;
+          oneapi::mkl::blas::column_major::gemm(
+              sycl_queue, oneapi::mkl::transpose::trans,
+              oneapi::mkl::transpose::nontrans, 2 * C, N, se_k, alpha,
+              blk.se_w2, se_k, fc1, se_k, beta, fc2, 2 * C);
+        }
+        addVectors(fc2, blk.se_b2, fc2, N * 2 * C, 2 * C, N * 2 * C,
+                   ACTIVATION_NONE, sycl_queue);
+        // globalScale expects output initially holding skip.
+        // Copy skip (block_in) into cur_out first (if different).
+        if (cur_out != block_in) {
+          sycl_queue.memcpy(cur_out, block_in, tmp_bytes).wait();
+        } else if (bi != 0 || cur_out != input) {
+          // In-place: cur_out already holds skip (block_in == cur_out).
+        } else {
+          // First block in-place: cur_out == block_in already.
+        }
+        globalScale(N, C, cur_out, tmp2, fc2, (DataType*)nullptr, false, act_,
+                    sycl_queue);
+      } else {
+        // No SE: out = tmp2 + skip + act.
+        addVectors(cur_out, tmp2, const_cast<DataType*>(block_in),
+                   static_cast<int>(tmp_elems), static_cast<int>(tmp_elems),
+                   static_cast<int>(tmp_elems), act_, sycl_queue);
+      }
+      // Next block reads cur_out.
+      cur_in = cur_out;
+    }
+  }
+};
+
+template <typename DataType>
+Int8WinogradF2Tower<DataType>::Int8WinogradF2Tower(
+    BaseLayer<DataType>* ip,
+    const std::vector<MultiHeadWeights::Residual>& residuals, int num_filters,
+    ActivationFunction act, sycl::queue& sycl_queue)
+    : BaseLayer<DataType>(num_filters, 8, 8, ip, false, sycl_queue),
+      impl_(std::make_unique<Impl>(residuals, num_filters, act, sycl_queue)) {}
+
+template <typename DataType>
+Int8WinogradF2Tower<DataType>::~Int8WinogradF2Tower() = default;
+
+template <typename DataType>
+void Int8WinogradF2Tower<DataType>::Eval(int N, DataType* output,
+                                        const DataType* input,
+                                        const DataType* /*input2*/,
+                                        void* scratch, size_t scratch_size,
+                                        sycl::queue& sycl_queue,
+                                        DataType***) {
+  impl_->eval(N, output, input, scratch, scratch_size, sycl_queue);
+}
+
+template class Int8WinogradF2Tower<sycl::half>;
+template class Int8WinogradF2Tower<float>;
 #endif
 
 #ifdef USE_CUBLAS
