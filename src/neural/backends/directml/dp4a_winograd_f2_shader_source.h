@@ -16,14 +16,17 @@ inline constexpr char kDp4aWinogradF2ShaderSource[] = R"HLSL(
 // (scale = max(absmax_over_Cin, 1e-6) / 127, q in [-127, 127] signed,
 // no zero-point shift, so the GEMM needs no (128 - zp) correction).
 // Weights U = G W G^T are pre-quantized per (point, C_out) at load time
-// (qcal sidecar TAG_W_SCALES) and stored row-major [16, C_out, C_in].
+// (qcal sidecar TAG_W_SCALES) and stored k4-major [16, K4, C_out] words
+// (K4 = C_in/4, 4 packed int8 per word) for the tiled Pass-2 GEMM.
 //
 // Pass 1 (fused input transform + dynamic quantize, ONE dispatch):
 //   FP32 NCHW [N, C, 8, 8] -> V_q int8 [N, 16, 16, C] + row_scales [N,16,16].
 //   16 tiles per board (4x4 tiles at stride 2 over pad-1 input); the tile
 //   loads follow E2-nest order (inner 3-tap row first) for locality.
 // Pass 2 (batched 16-point INT8 GEMM, ONE dispatch, z = point):
-//   M[p, row, co] (int32) = sum_i V_q * U_q, rows = 16*N, no dequant yet.
+//   SLM/register-tiled DP4A (dp4a_gemm.hlsl 64x64 pattern): each thread owns
+//   an 8x4 register tile; M[p, row, co] (int32), rows = 16*N, no dequant yet.
+//   U_q is k4-major [16, K4, Cout] words at load time (dp4a W contract).
 // Pass 3a/3b (fused dequant + inverse + bias [+ act], ONE dispatch each):
 //   Y = A^T M A (pure add/sub) * row_scale * w_scale + bias[co] (+ act);
 //   conv1 fuses act (ReLU/Mish), conv2 writes bias-only FP32 NCHW h2 and the
@@ -77,7 +80,10 @@ float ActivateW(float x) {
 // Dispatch: (N * 16, 1, 1) groups of [256,1,1] (one group per board tile).
 // Thread (p, g): point p = tid/16, channel-group g = tid%16, each owning
 // CIN/16 consecutive channels (8 for C=128, 12 for C=192; both 4-aligned
-// for packed stores). Requires CIN % 64 == 0.
+// for packed stores). Single NCHW sweep: each channel's 4x4 patch is loaded
+// once (one Load4 per patch row on interior tile columns), transformed to V,
+// cached in registers for the quantize phase, and absmax-reduced; the scale
+// broadcast then quantizes from registers. Requires CIN % 64 == 0.
 // ===========================================================================
 cbuffer WinoTqParams : register(b0) {
   uint wq_batch;
@@ -103,33 +109,50 @@ void WinoF2TransformQuantize(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadI
   const uint ch_per = CIN_ / 16u;
   const uint c0 = g * ch_per;
   const uint nchw_board = n * CIN_ * 64u;
+  // V for every owned channel, cached in registers across the scale
+  // broadcast below: the second NCHW sweep and second transform the old
+  // code did become a register re-read (bit-identical values). Patch rows
+  // are 4 contiguous x, so one Load4 covers a row on interior tile columns;
+  // the pad-1 fringe columns fall back to scalar loads.
+  float v_cache[12];
   float mx = 0.0f;
+  const int wq_px0 = (int)(2u * tj) - 1;
+  [unroll]
   for (uint ci = 0u; ci < ch_per; ++ci) {
     const uint c = c0 + ci;
     const uint crow = nchw_board + c * 64u;
-    float dd[4][4];
+    float eb[4];
+    [unroll]
     for (uint y = 0u; y < 4u; ++y) {
       const int pyy = (int)(2u * ti + y) - 1;
-      for (uint x = 0u; x < 4u; ++x) {
-        const int pxx = (int)(2u * tj + x) - 1;
-        float v = 0.0f;
-        if (pyy >= 0 && pyy < 8 && pxx >= 0 && pxx < 8)
-          v = asfloat(wq_src_nchw.Load((crow + (uint)pyy * 8u + (uint)pxx) << 2));
-        dd[y][x] = v;
+      float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+      if (pyy >= 0 && pyy < 8) {
+        const uint rbase = crow + (uint)pyy * 8u;
+        if (wq_px0 >= 0 && wq_px0 + 3 < 8) {
+          const float4 rv = asfloat(wq_src_nchw.Load4((rbase + (uint)wq_px0) << 2));
+          t0 = rv.x;
+          t1 = rv.y;
+          t2 = rv.z;
+          t3 = rv.w;
+        } else {
+          if (wq_px0 >= 0 && wq_px0 < 8)
+            t0 = asfloat(wq_src_nchw.Load((rbase + (uint)wq_px0) << 2));
+          if (wq_px0 + 1 >= 0 && wq_px0 + 1 < 8)
+            t1 = asfloat(wq_src_nchw.Load((rbase + (uint)(wq_px0 + 1)) << 2));
+          if (wq_px0 + 2 >= 0 && wq_px0 + 2 < 8)
+            t2 = asfloat(wq_src_nchw.Load((rbase + (uint)(wq_px0 + 2)) << 2));
+          if (wq_px0 + 3 >= 0 && wq_px0 + 3 < 8)
+            t3 = asfloat(wq_src_nchw.Load((rbase + (uint)(wq_px0 + 3)) << 2));
+        }
       }
+      float e0, e1, e2, e3;
+      ERow(t0, t1, t2, t3, e0, e1, e2, e3);
+      eb[y] = (b == 0u) ? e0 : ((b == 1u) ? e1 : ((b == 2u) ? e2 : e3));
     }
-    float e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3;
-    ERow(dd[0][0], dd[0][1], dd[0][2], dd[0][3], e0, e1, e2, e3);
-    ERow(dd[1][0], dd[1][1], dd[1][2], dd[1][3], f0, f1, f2, f3);
-    ERow(dd[2][0], dd[2][1], dd[2][2], dd[2][3], g0, g1, g2, g3);
-    ERow(dd[3][0], dd[3][1], dd[3][2], dd[3][3], h0, h1, h2, h3);
-    float eb0 = (b == 0u) ? e0 : ((b == 1u) ? e1 : ((b == 2u) ? e2 : e3));
-    float eb1 = (b == 0u) ? f0 : ((b == 1u) ? f1 : ((b == 2u) ? f2 : f3));
-    float eb2 = (b == 0u) ? g0 : ((b == 1u) ? g1 : ((b == 2u) ? g2 : g3));
-    float eb3 = (b == 0u) ? h0 : ((b == 1u) ? h1 : ((b == 2u) ? h2 : h3));
-    float v = (a == 0u) ? (eb0 - eb2)
-              : ((a == 1u) ? (eb1 + eb2)
-                 : ((a == 2u) ? (eb2 - eb1) : (eb1 - eb3)));
+    float v = (a == 0u) ? (eb[0] - eb[2])
+              : ((a == 1u) ? (eb[1] + eb[2])
+                 : ((a == 2u) ? (eb[2] - eb[1]) : (eb[1] - eb[3])));
+    v_cache[ci] = v;
     mx = max(mx, abs(v));
   }
   wq_absmax[p][g] = mx;
@@ -148,34 +171,11 @@ void WinoF2TransformQuantize(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadI
   const uint vq_row = (p * rows + (n * 16u + tile)) * c4n;
   for (uint ci = 0u; ci < ch_per; ci += 4u) {
     const uint c = c0 + ci;
-    const uint crow = nchw_board + c * 64u;
     uint packed = 0u;
+    [unroll]
     for (uint k = 0u; k < 4u; ++k) {
-      const uint rr = crow + k * 64u;
-      float dd[4][4];
-      for (uint y = 0u; y < 4u; ++y) {
-        const int pyy = (int)(2u * ti + y) - 1;
-        for (uint x = 0u; x < 4u; ++x) {
-          const int pxx = (int)(2u * tj + x) - 1;
-          float v = 0.0f;
-          if (pyy >= 0 && pyy < 8 && pxx >= 0 && pxx < 8)
-            v = asfloat(wq_src_nchw.Load((rr + (uint)pyy * 8u + (uint)pxx) << 2));
-          dd[y][x] = v;
-        }
-      }
-      float e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3;
-      ERow(dd[0][0], dd[0][1], dd[0][2], dd[0][3], e0, e1, e2, e3);
-      ERow(dd[1][0], dd[1][1], dd[1][2], dd[1][3], f0, f1, f2, f3);
-      ERow(dd[2][0], dd[2][1], dd[2][2], dd[2][3], g0, g1, g2, g3);
-      ERow(dd[3][0], dd[3][1], dd[3][2], dd[3][3], h0, h1, h2, h3);
-      float eb0 = (b == 0u) ? e0 : ((b == 1u) ? e1 : ((b == 2u) ? e2 : e3));
-      float eb1 = (b == 0u) ? f0 : ((b == 1u) ? f1 : ((b == 2u) ? f2 : f3));
-      float eb2 = (b == 0u) ? g0 : ((b == 1u) ? g1 : ((b == 2u) ? g2 : g3));
-      float eb3 = (b == 0u) ? h0 : ((b == 1u) ? h1 : ((b == 2u) ? h2 : h3));
-      float v = (a == 0u) ? (eb0 - eb2)
-                : ((a == 1u) ? (eb1 + eb2)
-                   : ((a == 2u) ? (eb2 - eb1) : (eb1 - eb3)));
-      int q = (int)round(v * inv);
+      // V was cached in registers above: same value, no second NCHW sweep.
+      int q = (int)round(v_cache[ci + k] * inv);
       q = clamp(q, -127, 127);
       packed |= ((uint)(q & 255) << (k * 8u));
     }
@@ -188,10 +188,23 @@ void WinoF2TransformQuantize(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadI
 
 // ===========================================================================
 // Pass 2: Batched 16-point INT8 GEMM -> int32 M [16, 16*N, COUT_].
-// M[p, row, co] = sum_i V_q[p, row, i] * U_q[p, co, i].
-// Dispatch: (ceil(16*N*COUT / 64), 1, 16); SV_GroupID.z = point p.
-// Each thread owns one (row, co) output for its point; DP4A loop over Cin.
-// Requires CIN % 4 == 0.
+// M[p, row, co] = sum_i V_q * U_q, rows = 16*N, no dequant yet (Pass 3
+// multiplies by row_scale * w_scale).
+//
+// SLM/register-tiled DP4A GEMM reusing the dp4a_gemm.hlsl pattern: a 64x64
+// output tile per workgroup ([numthreads(16, 8, 1)] = 128 threads,
+// BK = 8 words = 32 channels per step); each thread owns an 8x4 register
+// tile (8 int4 accumulators, 32 int32 outputs), with 1 Load4 of A and 1
+// Load4 of B per thread per K-step, broadcast SLM A reads and
+// zero-bank-conflict split SLM B reads.
+// Dispatch: (ceil(COUT/64), ceil(rows/64), 16); SV_GroupID.z = point p.
+// A (V_q): the per-point slice is dense row-major [rows, CIN], i.e. the
+// dp4a A contract ([M, K/4] uint32 words). U_q is repacked at load time to
+// k4-major [16, K4, COUT] words, i.e. the dp4a W contract ([K/4, N]
+// uint32 words, contiguous in N for vectorized B loads).
+// Requires CIN % 32 == 0 (the host gates C % 64 == 0) and COUT % 4 == 0.
+// Accumulators start from a variable zero (never a literal in
+// dot4add_i8packed, per #3169).
 // ===========================================================================
 cbuffer WinoGemmParams : register(b0) {
   uint wg_batch;
@@ -202,31 +215,145 @@ RWByteAddressBuffer wg_vq : register(u0);
 RWByteAddressBuffer wg_uq : register(u1);
 RWByteAddressBuffer wg_m : register(u2);
 
-[numthreads(64, 1, 1)]
+groupshared uint wino_as[8][65];
+groupshared uint wino_bs0[8][16];
+groupshared uint wino_bs1[8][16];
+groupshared uint wino_bs2[8][16];
+groupshared uint wino_bs3[8][16];
+
+[numthreads(16, 8, 1)]
 void WinoF2GemmInt32(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   const uint p = gid.z;
   if (p >= 16u) return;
   const uint rows = wg_batch * 16u;
-  const uint flat = gid.x * 64u + tid.x;
-  const uint row = flat / wg_cout;
-  const uint co = flat % wg_cout;
-  if (row >= rows || co >= wg_cout) return;
-  // V_q byte address: ((p * rows) + row) * CIN + i.
-  const uint vq_base = (p * rows + row) * CIN_;
-  // U_q byte address: ((p * COUT_) + co) * CIN + i.
-  const uint uq_base = (p * COUT_ + co) * CIN_;
   const uint k4n = CIN_ / 4u;
+  const uint tx = tid.x;
+  const uint ty = tid.y;
+  const uint flat_tid = (ty << 4) + tx;
+
+  const uint m_base = gid.y << 6;
+  const uint n_base = gid.x << 6;
+
+  const uint a_row = flat_tid >> 1;
+  const uint a_k4_off = (flat_tid & 1u) << 2;
+  const uint a_gm = m_base + a_row;
+
+  const uint b_kk = flat_tid >> 4;
+  const uint b_ng = flat_tid & 15u;
+  const uint b_gn = n_base + (b_ng << 2);
+
+  const uint r0 = ty << 3;
+
   int z = 0;
-  int4 acc = int4(z, z, z, z);
-  // Single scalar accumulator is enough (one output per thread).
-  int s = z;
-  for (uint k4 = 0u; k4 < k4n; ++k4) {
-    const uint av = wg_vq.Load(vq_base + (k4 << 2));
-    const uint bv = wg_uq.Load(uq_base + (k4 << 2));
-    s = dot4add_i8packed(av, bv, s);
+  int4 acc0 = int4(z, z, z, z);
+  int4 acc1 = int4(z, z, z, z);
+  int4 acc2 = int4(z, z, z, z);
+  int4 acc3 = int4(z, z, z, z);
+  int4 acc4 = int4(z, z, z, z);
+  int4 acc5 = int4(z, z, z, z);
+  int4 acc6 = int4(z, z, z, z);
+  int4 acc7 = int4(z, z, z, z);
+
+  uint w0 = 0u;
+  for (uint k4_base = 0u; k4_base < k4n; k4_base += 8u) {
+    uint4 a4 = uint4(w0, w0, w0, w0);
+    if (a_gm < rows) {
+      a4 = wg_vq.Load4(((p * rows + a_gm) * k4n + k4_base + a_k4_off) << 2);
+    }
+    wino_as[a_k4_off + 0u][a_row] = a4.x;
+    wino_as[a_k4_off + 1u][a_row] = a4.y;
+    wino_as[a_k4_off + 2u][a_row] = a4.z;
+    wino_as[a_k4_off + 3u][a_row] = a4.w;
+
+    uint4 b4 = uint4(w0, w0, w0, w0);
+    if (b_gn < wg_cout) {
+      b4 = wg_uq.Load4(((p * k4n + k4_base + b_kk) * wg_cout + b_gn) << 2);
+    }
+    wino_bs0[b_kk][b_ng] = b4.x;
+    wino_bs1[b_kk][b_ng] = b4.y;
+    wino_bs2[b_kk][b_ng] = b4.z;
+    wino_bs3[b_kk][b_ng] = b4.w;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint kk = 0u; kk < 8u; ++kk) {
+      const uint b0 = wino_bs0[kk][tx];
+      const uint b1 = wino_bs1[kk][tx];
+      const uint b2 = wino_bs2[kk][tx];
+      const uint b3 = wino_bs3[kk][tx];
+
+      const uint av0 = wino_as[kk][r0 + 0u];
+      acc0.x = dot4add_i8packed(av0, b0, acc0.x);
+      acc0.y = dot4add_i8packed(av0, b1, acc0.y);
+      acc0.z = dot4add_i8packed(av0, b2, acc0.z);
+      acc0.w = dot4add_i8packed(av0, b3, acc0.w);
+
+      const uint av1 = wino_as[kk][r0 + 1u];
+      acc1.x = dot4add_i8packed(av1, b0, acc1.x);
+      acc1.y = dot4add_i8packed(av1, b1, acc1.y);
+      acc1.z = dot4add_i8packed(av1, b2, acc1.z);
+      acc1.w = dot4add_i8packed(av1, b3, acc1.w);
+
+      const uint av2 = wino_as[kk][r0 + 2u];
+      acc2.x = dot4add_i8packed(av2, b0, acc2.x);
+      acc2.y = dot4add_i8packed(av2, b1, acc2.y);
+      acc2.z = dot4add_i8packed(av2, b2, acc2.z);
+      acc2.w = dot4add_i8packed(av2, b3, acc2.w);
+
+      const uint av3 = wino_as[kk][r0 + 3u];
+      acc3.x = dot4add_i8packed(av3, b0, acc3.x);
+      acc3.y = dot4add_i8packed(av3, b1, acc3.y);
+      acc3.z = dot4add_i8packed(av3, b2, acc3.z);
+      acc3.w = dot4add_i8packed(av3, b3, acc3.w);
+
+      const uint av4 = wino_as[kk][r0 + 4u];
+      acc4.x = dot4add_i8packed(av4, b0, acc4.x);
+      acc4.y = dot4add_i8packed(av4, b1, acc4.y);
+      acc4.z = dot4add_i8packed(av4, b2, acc4.z);
+      acc4.w = dot4add_i8packed(av4, b3, acc4.w);
+
+      const uint av5 = wino_as[kk][r0 + 5u];
+      acc5.x = dot4add_i8packed(av5, b0, acc5.x);
+      acc5.y = dot4add_i8packed(av5, b1, acc5.y);
+      acc5.z = dot4add_i8packed(av5, b2, acc5.z);
+      acc5.w = dot4add_i8packed(av5, b3, acc5.w);
+
+      const uint av6 = wino_as[kk][r0 + 6u];
+      acc6.x = dot4add_i8packed(av6, b0, acc6.x);
+      acc6.y = dot4add_i8packed(av6, b1, acc6.y);
+      acc6.z = dot4add_i8packed(av6, b2, acc6.z);
+      acc6.w = dot4add_i8packed(av6, b3, acc6.w);
+
+      const uint av7 = wino_as[kk][r0 + 7u];
+      acc7.x = dot4add_i8packed(av7, b0, acc7.x);
+      acc7.y = dot4add_i8packed(av7, b1, acc7.y);
+      acc7.z = dot4add_i8packed(av7, b2, acc7.z);
+      acc7.w = dot4add_i8packed(av7, b3, acc7.w);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
   }
-  acc.x = s;
-  wg_m.Store(((p * rows + row) * wg_cout + co) << 2, (uint)s);
+
+  const uint col = n_base + (tx << 2);
+  if (col >= wg_cout) return;
+
+  const uint gm0 = m_base + r0;
+  if (gm0 + 0u < rows)
+    wg_m.Store4(((p * rows + gm0 + 0u) * wg_cout + col) << 2, asuint(acc0));
+  if (gm0 + 1u < rows)
+    wg_m.Store4(((p * rows + gm0 + 1u) * wg_cout + col) << 2, asuint(acc1));
+  if (gm0 + 2u < rows)
+    wg_m.Store4(((p * rows + gm0 + 2u) * wg_cout + col) << 2, asuint(acc2));
+  if (gm0 + 3u < rows)
+    wg_m.Store4(((p * rows + gm0 + 3u) * wg_cout + col) << 2, asuint(acc3));
+  if (gm0 + 4u < rows)
+    wg_m.Store4(((p * rows + gm0 + 4u) * wg_cout + col) << 2, asuint(acc4));
+  if (gm0 + 5u < rows)
+    wg_m.Store4(((p * rows + gm0 + 5u) * wg_cout + col) << 2, asuint(acc5));
+  if (gm0 + 6u < rows)
+    wg_m.Store4(((p * rows + gm0 + 6u) * wg_cout + col) << 2, asuint(acc6));
+  if (gm0 + 7u < rows)
+    wg_m.Store4(((p * rows + gm0 + 7u) * wg_cout + col) << 2, asuint(acc7));
 }
 
 // ===========================================================================

@@ -328,10 +328,25 @@ void RunWinoCase(int C, bool mish, bool do_act, int kN = 2) {
       dev.device.Get(), static_cast<size_t>(kN) * C * 64u * sizeof(float),
       D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
   auto in_buf = upload(input.data(), input.size() * sizeof(float));
-  std::vector<uint8_t> uq_bytes(uq.size());
-  for (size_t i = 0; i < uq.size(); ++i)
-    uq_bytes[i] = static_cast<uint8_t>(uq[i]);
-  auto uq_buf = upload(uq_bytes.data(), uq_bytes.size());
+  // k4-major [16, K4, C] words, matching PackWinoF2ForDp4a in layers.cc:
+  // the word for (point p, channel-group k4, output co) packs input
+  // channels k4*4..k4*4+3 of uq row (p, co).
+  const size_t k4n = static_cast<size_t>(C) / 4u;
+  std::vector<uint32_t> uq_words(16u * k4n * static_cast<size_t>(C), 0u);
+  for (int p = 0; p < 16; ++p) {
+    for (size_t k4 = 0; k4 < k4n; ++k4) {
+      for (int co = 0; co < C; ++co) {
+        const int8_t* row =
+            uq.data() + (static_cast<size_t>(p) * C + co) * C + k4 * 4u;
+        uq_words[(static_cast<size_t>(p) * k4n + k4) * C + co] =
+            static_cast<uint32_t>(static_cast<uint8_t>(row[0])) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(row[1])) << 8) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(row[2])) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(row[3])) << 24);
+      }
+    }
+  }
+  auto uq_buf = upload(uq_words.data(), uq_words.size() * sizeof(uint32_t));
   auto sb_buf = upload(sb.data(), sb.size() * sizeof(float));
 
   ComPtr<ID3D12CommandAllocator> allocator;

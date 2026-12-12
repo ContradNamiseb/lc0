@@ -2227,6 +2227,8 @@ void Dp4aWinogradF2Layer::RecordTransformQuantize(
   command_list->SetComputeRootUnorderedAccessView(1, src_nchw.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(2, dst_vq.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(3, dst_row_scales.GpuVA());
+  // One group per board tile: 256 threads cover all 16 points x 16
+  // channel-groups of the tile's transform+quantize.
   command_list->Dispatch(batch * 16u, 1, 1);
 
   D3D12_RESOURCE_BARRIER barrier = {};
@@ -2245,9 +2247,10 @@ void Dp4aWinogradF2Layer::RecordGemm(ID3D12GraphicsCommandList* command_list,
   command_list->SetComputeRootUnorderedAccessView(1, vq.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(2, uq.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(3, dst_m.GpuVA());
+  // SLM/register-tiled GEMM (dp4a_gemm.hlsl 64x64 pattern, [16,8,1] threads):
+  // x tiles Cout, y tiles rows = batch*16, z selects the Winograd point.
   const uint32_t rows = batch * 16u;
-  const uint32_t outs = rows * channels_;
-  command_list->Dispatch((outs + 63u) / 64u, 1, 16);
+  command_list->Dispatch((channels_ + 63u) / 64u, (rows + 63u) / 64u, 16);
 
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -3179,13 +3182,31 @@ void PackGemmDynRowInt8(const std::vector<int8_t>& w_i8,
 }
 
 // Stage 6B: Winograd F(2x2,3x3) dynamic trunk conv packing. U_q uploads
-// verbatim row-major [16, C, C] int8 (the GEMM core reads that layout
-// natively); SB[p, co] = {w_scale[p, co], bias[co]} (bias repeated per
-// point; the loader already applied the FBC delta to conv.biases).
+// k4-major [16, K4, C] words (K4 = C/4, 4 packed int8 per word): the word
+// for (point p, channel-group k4, output co) packs input channels
+// k4*4..k4*4+3 of spatial row co, i.e. the dp4a W contract ([K/4, N]
+// words, contiguous in N) per point. SB[p, co] = {w_scale[p, co],
+// bias[co]} (bias repeated per point; the loader already applied the FBC
+// delta to conv.biases).
 void PackWinoF2ForDp4a(const BaseWeights::ConvBlock& conv, uint32_t C,
                        DmlWeightUploader& uploader, DmlPtr* out_w,
                        DmlPtr* out_sb) {
-  *out_w = uploader.AddRaw(conv.weights_i8.data(), conv.weights_i8.size());
+  const uint32_t K4 = C / 4u;
+  std::vector<uint32_t> packed(16u * K4 * C, 0u);
+  const int8_t* w = conv.weights_i8.data();
+  for (uint32_t p = 0; p < 16u; ++p) {
+    for (uint32_t k4 = 0; k4 < K4; ++k4) {
+      for (uint32_t co = 0; co < C; ++co) {
+        const int8_t* row = w + (static_cast<size_t>(p) * C + co) * C + k4 * 4u;
+        packed[(static_cast<size_t>(p) * K4 + k4) * C + co] =
+            static_cast<uint32_t>(static_cast<uint8_t>(row[0])) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(row[1])) << 8) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(row[2])) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(row[3])) << 24);
+      }
+    }
+  }
+  *out_w = uploader.AddRaw(packed.data(), packed.size() * sizeof(uint32_t));
   std::vector<float> sb(2u * 16u * C, 0.0f);
   for (uint32_t p = 0; p < 16u; ++p) {
     for (uint32_t co = 0; co < C; ++co) {
