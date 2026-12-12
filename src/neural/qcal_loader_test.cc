@@ -1704,6 +1704,13 @@ void WinoF2DynGate(const char* src, const char* qcal, size_t nblocks,
                                         .biases();
       max_bias = std::max(max_bias, MaxAbsDiff(LayerAdapter(bl).as_vector(),
                                                fp_b));
+      // Stage 6B follow-up: the backend consumes BaseWeights (post-fold),
+      // not the proto. The proto biases arrive BN-folded (loader applied
+      // folding + FBC delta); BaseWeights must not refold them (double-fold
+      // silently scaled biases ~5x and saturated the trunk).
+      const auto& cbb = k == 0 ? bw.residual[b].conv1 : bw.residual[b].conv2;
+      EXPECT_LE(MaxAbsDiff(cbb.biases, fp_b), 1e-6f)
+          << "double-folded biases " << b << "/" << k;
     }
   }
   EXPECT_EQ(total_diffs, 0u);

@@ -1118,6 +1118,16 @@ if get_option('gtest')
         include_directories: includes + include_directories('third_party/directml'),
         dependencies: [deps, gtest]),
       args: '--gtest_output=xml:kda_parity_directml.xml', timeout: 600)
+
+    # Stage 6B: Winograd F2 INT8 parity vs independent CPU references.
+    test('WinoF2ParityDirectML',
+      executable('wino_f2_test_directml',
+                 'src/neural/backends/directml/test_wino_f2_directml.cc',
+                 'src/neural/backends/directml/layers.cc', pb_files,
+                 'src/utils/logging.cc',
+        include_directories: includes + include_directories('third_party/directml'),
+        dependencies: [gtest] + dml_deps),
+      args: '--gtest_output=xml:wino_f2_directml.xml', timeout: 600)
   endif
 endif
 

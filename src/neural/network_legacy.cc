@@ -715,6 +715,17 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
     }
   }
 
+  // Stage 6B: for Winograd F2 sites the proto biases are already BN-folded
+  // by the loader (which also applied the FBC delta). The fold below must
+  // still run for the (unfolded) FP32 spatial weights kept for fallback,
+  // but it must not refold the biases, so stash them for the site branch.
+  const bool keep_wino_biases =
+      site != nullptr && site->has_flags() &&
+      ((site->flags() & kFlagWinogradF2) != 0u) &&
+      site->has_winograd_f2_weights();
+  const std::vector<float> wino_biases =
+      keep_wino_biases ? biases : std::vector<float>();
+
   if (bn_means.size() != 0) {
     // Fold batch norm into weights and biases.
     // Variance to gamma.
@@ -748,6 +759,10 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
   // Stage 6B: Winograd F(2x2,3x3) dynamic INT8 trunk conv. U_q + scales come
   // from the site record; FP32 spatial weights stay valid for fallback.
   if (site->has_flags() && ((site->flags() & kFlagWinogradF2) != 0u)) {
+    // The fold above refolded the already-folded proto biases (with FBC
+    // delta); restore the loader's values (see the keep_wino_biases stash).
+    // This also keeps the FP32 fallback below numerically valid.
+    if (!wino_biases.empty()) biases = wino_biases;
     if (!site->has_winograd_f2_weights()) {
       CERR << "WARNING: Disabling Winograd INT8 for " << name
            << " (site lacks winograd_f2_weights); running layer in FP32.";

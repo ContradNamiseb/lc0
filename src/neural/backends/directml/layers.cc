@@ -56,6 +56,7 @@
 #include "neural/backends/directml/attention_preprocess_shader_source.h"
 #include "neural/backends/directml/dp4a_conv3x3_shader_source.h"
 #include "neural/backends/directml/dp4a_gemm_shader_source.h"
+#include "neural/backends/directml/dp4a_winograd_f2_shader_source.h"
 #include "neural/backends/directml/kda_local_conv_shader_source.h"
 #include "neural/backends/directml/kda_recurrence_shader_source.h"
 #include "neural/backends/directml/kda_rms_gate_shader_source.h"
@@ -2153,6 +2154,146 @@ void Dp4aConv3x3Layer::RecordConvDynPosFloat(
   command_list->ResourceBarrier(1, &barrier);
 }
 
+// ===========================================================================
+// SM 6.4 DP4A INT8 Winograd F(2x2,3x3) dynamic trunk conv dispatcher.
+// ===========================================================================
+
+struct WinoF2TqConstants {
+  uint32_t batch;
+};
+static_assert(sizeof(WinoF2TqConstants) == 4);
+
+struct WinoF2GemmConstants {
+  uint32_t batch;
+  uint32_t cout;
+};
+static_assert(sizeof(WinoF2GemmConstants) == 8);
+
+struct WinoF2InvConstants {
+  uint32_t batch;
+  uint32_t cout;
+};
+static_assert(sizeof(WinoF2InvConstants) == 8);
+
+Dp4aWinogradF2Layer::Dp4aWinogradF2Layer(ID3D12Device* device,
+                                         uint32_t channels,
+                                         ActivationFunction activation)
+    : channels_(channels), device_(device) {
+  std::vector<std::pair<std::string, std::string>> defines = {
+      {"CIN_", std::to_string(channels)},
+      {"COUT_", std::to_string(channels)}};
+  if (activation == ACTIVATION_MISH) {
+    defines.emplace_back("MISH_ACTIVATION", "1");
+  }
+  ComPtr<ID3DBlob> tq_shader = CompileHlslSm64(
+      kDp4aWinogradF2ShaderSource, sizeof(kDp4aWinogradF2ShaderSource) - 1,
+      "dp4a_winograd_f2.hlsl", "WinoF2TransformQuantize", defines);
+  ComPtr<ID3DBlob> gemm_shader = CompileHlslSm64(
+      kDp4aWinogradF2ShaderSource, sizeof(kDp4aWinogradF2ShaderSource) - 1,
+      "dp4a_winograd_f2.hlsl", "WinoF2GemmInt32", defines);
+  ComPtr<ID3DBlob> inva_shader = CompileHlslSm64(
+      kDp4aWinogradF2ShaderSource, sizeof(kDp4aWinogradF2ShaderSource) - 1,
+      "dp4a_winograd_f2.hlsl", "WinoF2InverseActNchw", defines);
+  ComPtr<ID3DBlob> invb_shader = CompileHlslSm64(
+      kDp4aWinogradF2ShaderSource, sizeof(kDp4aWinogradF2ShaderSource) - 1,
+      "dp4a_winograd_f2.hlsl", "WinoF2InverseBiasNchw", defines);
+
+  tq_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(WinoF2TqConstants) / 4, 0, 3);
+  tq_pso_ = CreateComputePso(device_.Get(), tq_root_signature_.Get(),
+                              tq_shader.Get());
+
+  gemm_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(WinoF2GemmConstants) / 4, 0, 3);
+  gemm_pso_ = CreateComputePso(device_.Get(), gemm_root_signature_.Get(),
+                               gemm_shader.Get());
+
+  inv_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(WinoF2InvConstants) / 4, 0, 4);
+  inv_act_pso_ = CreateComputePso(device_.Get(), inv_root_signature_.Get(),
+                                  inva_shader.Get());
+  inv_bias_pso_ = CreateComputePso(device_.Get(), inv_root_signature_.Get(),
+                                   invb_shader.Get());
+}
+
+void Dp4aWinogradF2Layer::RecordTransformQuantize(
+    ID3D12GraphicsCommandList* command_list, uint32_t batch, DmlPtr src_nchw,
+    DmlPtr dst_vq, DmlPtr dst_row_scales) {
+  WinoF2TqConstants constants{batch};
+  command_list->SetComputeRootSignature(tq_root_signature_.Get());
+  command_list->SetPipelineState(tq_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(WinoF2TqConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, src_nchw.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, dst_vq.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, dst_row_scales.GpuVA());
+  command_list->Dispatch(batch * 16u, 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aWinogradF2Layer::RecordGemm(ID3D12GraphicsCommandList* command_list,
+                                     uint32_t batch, DmlPtr vq, DmlPtr uq,
+                                     DmlPtr dst_m) {
+  WinoF2GemmConstants constants{batch, channels_};
+  command_list->SetComputeRootSignature(gemm_root_signature_.Get());
+  command_list->SetPipelineState(gemm_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(WinoF2GemmConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, vq.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, uq.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, dst_m.GpuVA());
+  const uint32_t rows = batch * 16u;
+  const uint32_t outs = rows * channels_;
+  command_list->Dispatch((outs + 63u) / 64u, 1, 16);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aWinogradF2Layer::RecordInverseAct(
+    ID3D12GraphicsCommandList* command_list, uint32_t batch, DmlPtr m,
+    DmlPtr row_scales, DmlPtr scale_bias, DmlPtr dst_nchw) {
+  WinoF2InvConstants constants{batch, channels_};
+  command_list->SetComputeRootSignature(inv_root_signature_.Get());
+  command_list->SetPipelineState(inv_act_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(WinoF2InvConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, m.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, row_scales.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, dst_nchw.GpuVA());
+  const uint32_t outs = batch * 16u * channels_;
+  command_list->Dispatch((outs + 63u) / 64u, 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void Dp4aWinogradF2Layer::RecordInverseBias(
+    ID3D12GraphicsCommandList* command_list, uint32_t batch, DmlPtr m,
+    DmlPtr row_scales, DmlPtr scale_bias, DmlPtr dst_nchw) {
+  WinoF2InvConstants constants{batch, channels_};
+  command_list->SetComputeRootSignature(inv_root_signature_.Get());
+  command_list->SetPipelineState(inv_bias_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(
+      0, sizeof(WinoF2InvConstants) / 4, &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, m.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, row_scales.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, dst_nchw.GpuVA());
+  const uint32_t outs = batch * 16u * channels_;
+  command_list->Dispatch((outs + 63u) / 64u, 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
 struct Dp4aQuantGemmConstants {
   uint32_t M;
   uint32_t K4;
@@ -3037,7 +3178,25 @@ void PackGemmDynRowInt8(const std::vector<int8_t>& w_i8,
   *out_sb = uploader.AddRaw(sb.data(), sb.size() * sizeof(float));
 }
 
-// Static W8A8 GEMM packing for T1 head GEMMs (QCALv2 static sites): signed
+// Stage 6B: Winograd F(2x2,3x3) dynamic trunk conv packing. U_q uploads
+// verbatim row-major [16, C, C] int8 (the GEMM core reads that layout
+// natively); SB[p, co] = {w_scale[p, co], bias[co]} (bias repeated per
+// point; the loader already applied the FBC delta to conv.biases).
+void PackWinoF2ForDp4a(const BaseWeights::ConvBlock& conv, uint32_t C,
+                       DmlWeightUploader& uploader, DmlPtr* out_w,
+                       DmlPtr* out_sb) {
+  *out_w = uploader.AddRaw(conv.weights_i8.data(), conv.weights_i8.size());
+  std::vector<float> sb(2u * 16u * C, 0.0f);
+  for (uint32_t p = 0; p < 16u; ++p) {
+    for (uint32_t co = 0; co < C; ++co) {
+      sb[(static_cast<size_t>(p) * C + co) * 2u + 0u] =
+          conv.w_scales[static_cast<size_t>(p) * C + co];
+      sb[(static_cast<size_t>(p) * C + co) * 2u + 1u] =
+          co < conv.biases.size() ? conv.biases[co] : 0.0f;
+    }
+  }
+  *out_sb = uploader.AddRaw(sb.data(), sb.size() * sizeof(float));
+}
 // int8 weights repacked to [K/4, N] words with the blas-int8 (128 - zp)
 // correction folded into SB[n] = {act_scale * w_scale[n],
 // bias[n] + act_scale * w_scale[n] * (128 - zp) * sum_w[n]}. K padding with
@@ -3091,6 +3250,7 @@ template <typename DataType>
 void ResidualBlock<DataType>::MaybeInitDp4a(int C,
                                             ActivationFunction activation,
                                             DmlDeviceContext& ctx) {
+  if (wino_int8_) return;
   if constexpr (std::is_same<DataType, float>::value) {
     if (ctx.dp4a_int8() && ctx.supports_sm64() && DxcAvailable() &&
         blocks_.size() == 1 && blocks_[0].has_dp4a && blocks_[0].has_se &&
@@ -3107,10 +3267,29 @@ void ResidualBlock<DataType>::MaybeInitDp4a(int C,
 }
 
 template <typename DataType>
+void ResidualBlock<DataType>::MaybeInitWino(int C,
+                                             ActivationFunction activation,
+                                             DmlDeviceContext& ctx) {
+  if constexpr (std::is_same<DataType, float>::value) {
+    if (ctx.dp4a_int8() && ctx.supports_sm64() && DxcAvailable() &&
+        blocks_.size() == 1 && blocks_[0].has_wino && blocks_[0].has_se &&
+        blocks_[0].se_k > 0 && !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+        (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU)) {
+      wino_ = std::make_unique<Dp4aWinogradF2Layer>(
+          ctx.device(), static_cast<uint32_t>(C), activation);
+      se_tail_ = std::make_unique<SeTailLayer>(
+          ctx.device(), static_cast<uint32_t>(C),
+          static_cast<uint32_t>(blocks_[0].se_k), activation, false);
+      wino_int8_ = true;
+    }
+  }
+}
+
+template <typename DataType>
 void ResidualBlock<DataType>::MaybeInitSeTail(int C,
                                               ActivationFunction activation,
                                               DmlDeviceContext& ctx) {
-  if (dp4a_int8_) return;
+  if (wino_int8_ || dp4a_int8_) return;
   if constexpr (std::is_same<DataType, float>::value) {
     // T79 C=192 Mish keeps the N>=8 kernel. T74 C=128 ReLU wins at
     // B=32/64 but is unstable at B=8, so its kernel starts at N>=32.
@@ -3136,6 +3315,17 @@ ResidualBlock<DataType>::ResidualBlock(
   BlockWeights blk;
   blk.has_se = weights.has_se;
   blk.se_k = se_k;
+  const bool can_wino =
+      std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
+      ctx.supports_sm64() && DxcAvailable() && blk.has_se && se_k > 0 &&
+      !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+      (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU) &&
+      weights.conv1.winograd_f2 && weights.conv2.winograd_f2 &&
+      weights.conv1.has_int8 && weights.conv2.has_int8 &&
+      weights.conv1.weights_i8.size() == static_cast<size_t>(16) * C * C &&
+      weights.conv2.weights_i8.size() == static_cast<size_t>(16) * C * C &&
+      weights.conv1.w_scales.size() == static_cast<size_t>(16) * C &&
+      weights.conv2.w_scales.size() == static_cast<size_t>(16) * C;
   const bool can_dp4a =
       std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
       ctx.supports_sm64() && DxcAvailable() && blk.has_se && se_k > 0 &&
@@ -3144,9 +3334,14 @@ ResidualBlock<DataType>::ResidualBlock(
       weights.conv1.has_int8 && weights.conv2.has_int8 &&
       weights.conv1.weights_i8.size() == static_cast<size_t>(C) * C * 9 &&
       weights.conv2.weights_i8.size() == static_cast<size_t>(C) * C * 9;
-  if (can_dp4a) {
-    blk.has_dp4a = true;
-    PackConv3x3Int8ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
+  if (can_wino) {
+    blk.has_wino = true;
+    PackWinoF2ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
+                       &blk.conv1_w_wino, &blk.conv1_sb_wino);
+    PackWinoF2ForDp4a(weights.conv2, static_cast<uint32_t>(C), uploader,
+                       &blk.conv2_w_wino, &blk.conv2_sb_wino);
+  } else if (can_dp4a) {
+    blk.has_dp4a = true; PackConv3x3Int8ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
                            &blk.conv1_w_i8, &blk.conv1_sb, &blk.conv1_inv_scale,
                            &blk.conv1_zp, &blk.conv1_s_pad);
     PackConv3x3Int8ForDp4a(weights.conv2, static_cast<uint32_t>(C), uploader,
@@ -3165,6 +3360,7 @@ ResidualBlock<DataType>::ResidualBlock(
     blk.se_b2 = uploader.Add(weights.se.b2);
   }
   blocks_.push_back(std::move(blk));
+  MaybeInitWino(C, activation, ctx);
   MaybeInitDp4a(C, activation, ctx);
   MaybeInitSeTail(C, activation, ctx);
 }
@@ -3182,6 +3378,17 @@ ResidualBlock<DataType>::ResidualBlock(
     BlockWeights blk;
     blk.has_se = weights.has_se;
     blk.se_k = weights.has_se ? static_cast<int>(weights.se.w1.size() / C) : 0;
+    const bool can_wino =
+        count == 1 && std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
+        ctx.supports_sm64() && DxcAvailable() && blk.has_se && blk.se_k > 0 &&
+        !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+        (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU) &&
+        weights.conv1.winograd_f2 && weights.conv2.winograd_f2 &&
+        weights.conv1.has_int8 && weights.conv2.has_int8 &&
+        weights.conv1.weights_i8.size() == static_cast<size_t>(16) * C * C &&
+        weights.conv2.weights_i8.size() == static_cast<size_t>(16) * C * C &&
+        weights.conv1.w_scales.size() == static_cast<size_t>(16) * C &&
+        weights.conv2.w_scales.size() == static_cast<size_t>(16) * C;
     const bool can_dp4a =
         count == 1 && std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
         ctx.supports_sm64() && DxcAvailable() && blk.has_se && blk.se_k > 0 &&
@@ -3190,9 +3397,14 @@ ResidualBlock<DataType>::ResidualBlock(
         weights.conv1.has_int8 && weights.conv2.has_int8 &&
         weights.conv1.weights_i8.size() == static_cast<size_t>(C) * C * 9 &&
         weights.conv2.weights_i8.size() == static_cast<size_t>(C) * C * 9;
-    if (can_dp4a) {
-      blk.has_dp4a = true;
-      PackConv3x3Int8ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
+    if (can_wino) {
+      blk.has_wino = true;
+      PackWinoF2ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
+                         &blk.conv1_w_wino, &blk.conv1_sb_wino);
+      PackWinoF2ForDp4a(weights.conv2, static_cast<uint32_t>(C), uploader,
+                         &blk.conv2_w_wino, &blk.conv2_sb_wino);
+    } else if (can_dp4a) {
+      blk.has_dp4a = true;   PackConv3x3Int8ForDp4a(weights.conv1, static_cast<uint32_t>(C), uploader,
                              &blk.conv1_w_i8, &blk.conv1_sb,
                              &blk.conv1_inv_scale, &blk.conv1_zp,
                              &blk.conv1_s_pad);
@@ -3214,13 +3426,14 @@ ResidualBlock<DataType>::ResidualBlock(
     }
     blocks_.push_back(std::move(blk));
   }
+  MaybeInitWino(C, activation, ctx);
   MaybeInitDp4a(C, activation, ctx);
   MaybeInitSeTail(C, activation, ctx);
 }
 
 template <typename DataType>
 void ResidualBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
-  if (dp4a_int8_) return;
+  if (wino_int8_ || dp4a_int8_) return;
   if (compiled_.count(N)) return;
   const uint32_t C = static_cast<uint32_t>(this->C);
   const size_t elem = sizeof(DataType);
@@ -3252,6 +3465,41 @@ template <typename DataType>
 void ResidualBlock<DataType>::Eval(int N, DmlPtr output, DmlPtr input,
                                    DmlPtr input2, DmlPtr scratch,
                                    size_t scratch_size, DmlExecScope& scope) {
+  if (wino_int8_) {
+    const auto& blk = blocks_[0];
+    const uint32_t batch = static_cast<uint32_t>(N);
+    const uint32_t C = static_cast<uint32_t>(this->C);
+    // Scratch carve-out: V_q [N,16,16,C] int8 + row_scales [N,16,16] fp32 +
+    // M [16,N*16,C] int32. input2/output hold FP32 NCHW (same arenas
+    // contract as the static DP4A path); scratch is transient per eval.
+    const uint64_t vq_bytes = (uint64_t)batch * 256u * C;
+    const uint64_t sc_bytes = (uint64_t)batch * 256u * sizeof(float);
+    DmlPtr vq = scratch;
+    DmlPtr rsc = vq + AlignUp(vq_bytes, 4u);
+    DmlPtr mm = rsc + AlignUp(sc_bytes, 4u);
+    (void)scratch_size;
+    // Conv1: transform+quantize input, GEMM, inverse+bias+act -> output.
+    wino_->RecordTransformQuantize(scope.list(), batch, input, vq, rsc);
+    ProfileStage("wino_tq1", scope);
+    wino_->RecordGemm(scope.list(), batch, vq, blk.conv1_w_wino, mm);
+    ProfileStage("wino_gemm1", scope);
+    wino_->RecordInverseAct(scope.list(), batch, mm, rsc, blk.conv1_sb_wino,
+                            output);
+    ProfileStage("wino_inv1", scope);
+    // Conv2: transform+quantize conv1 output, GEMM, inverse+bias -> input2.
+    wino_->RecordTransformQuantize(scope.list(), batch, output, vq, rsc);
+    ProfileStage("wino_tq2", scope);
+    wino_->RecordGemm(scope.list(), batch, vq, blk.conv2_w_wino, mm);
+    ProfileStage("wino_gemm2", scope);
+    wino_->RecordInverseBias(scope.list(), batch, mm, rsc, blk.conv2_sb_wino,
+                             input2);
+    ProfileStage("wino_inv2", scope);
+    // Fused SE + skip(input) + act -> FP32 NCHW output (existing tail).
+    se_tail_->Record(scope.list(), batch, input2, input, blk.se_w1, blk.se_b1,
+                     blk.se_w2, blk.se_b2, output);
+    ProfileStage("wino_se", scope);
+    return;
+  }
   if (dp4a_int8_) {
     const auto& blk = blocks_[0];
     const uint32_t batch = static_cast<uint32_t>(N);

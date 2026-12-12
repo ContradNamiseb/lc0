@@ -351,6 +351,46 @@ class PolicyMapLayer : public BaseLayer<DataType> {
   std::unordered_map<int, DmlCompiledOp> compiled_;
 };
 
+// SM 6.4 DP4A INT8 Winograd F(2x2,3x3) dynamic trunk conv dispatcher
+// (shaders/dp4a_winograd_f2.hlsl). Fused three-pass flow per conv:
+//   Pass 1: input transform V = B^T d B + per-point-per-tile dynamic
+//           symmetric int8 quantize  (FP32 NCHW -> V_q + row_scales);
+//   Pass 2: batched 16-point INT8 GEMM, one dispatch with z = point
+//           (V_q x U_q -> int32 M);
+//   Pass 3a: dequant + inverse Y = A^T M A + bias + act -> FP32 NCHW
+//            (conv1); Pass 3b: dequant + inverse + bias -> FP32 NCHW h2
+//            (conv2; skip-add/act/SE handled by the existing SeTailLayer).
+// U_q is row-major [16, Cout, Cin] int8 straight from the qcal site;
+// w_scales [16, Cout] FP32 + bias[Cout] upload as float2 {scale, bias}.
+class Dp4aWinogradF2Layer {
+ public:
+  Dp4aWinogradF2Layer(ID3D12Device* device, uint32_t channels,
+                      ActivationFunction activation);
+
+  void RecordTransformQuantize(ID3D12GraphicsCommandList* command_list,
+                               uint32_t batch, DmlPtr src_nchw, DmlPtr dst_vq,
+                               DmlPtr dst_row_scales);
+  void RecordGemm(ID3D12GraphicsCommandList* command_list, uint32_t batch,
+                  DmlPtr vq, DmlPtr uq, DmlPtr dst_m);
+  void RecordInverseAct(ID3D12GraphicsCommandList* command_list,
+                        uint32_t batch, DmlPtr m, DmlPtr row_scales,
+                        DmlPtr scale_bias, DmlPtr dst_nchw);
+  void RecordInverseBias(ID3D12GraphicsCommandList* command_list,
+                         uint32_t batch, DmlPtr m, DmlPtr row_scales,
+                         DmlPtr scale_bias, DmlPtr dst_nchw);
+
+ private:
+  uint32_t channels_ = 0;  // == cout == cin (square residual convs).
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> tq_root_signature_;
+  ComPtr<ID3D12PipelineState> tq_pso_;
+  ComPtr<ID3D12RootSignature> gemm_root_signature_;
+  ComPtr<ID3D12PipelineState> gemm_pso_;
+  ComPtr<ID3D12RootSignature> inv_root_signature_;
+  ComPtr<ID3D12PipelineState> inv_act_pso_;
+  ComPtr<ID3D12PipelineState> inv_bias_pso_;
+};
+
 // NCHW 3x3 (pad 1) or 1x1 (pad 0) convolution with bias, the CUDA/SYCL
 // ConvLayer equivalent. Input is [N, Cin, 8, 8], output [N, Cout, 8, 8];
 // weights are OIHW with BN pre-folded by MultiHeadWeights.
@@ -432,6 +472,10 @@ class ResidualBlock : public BaseLayer<DataType> {
     float conv2_inv_scale = 0.0f;
     uint32_t conv2_zp = 0;
     uint32_t conv2_s_pad = 0;
+    // Stage 6B: per-point Winograd F(2x2,3x3) dynamic INT8 payload.
+    // U_q [16, C, C] int8 row-major + float2 {w_scale, bias} [16, C].
+    bool has_wino = false;
+    DmlPtr conv1_w_wino, conv1_sb_wino, conv2_w_wino, conv2_sb_wino;
   };
 
   ResidualBlock(BaseLayer<DataType>* ip, int C,
@@ -447,7 +491,7 @@ class ResidualBlock : public BaseLayer<DataType> {
   void EnsureCompiled(int N, DmlExecScope& scope) override;
   const char* DebugName() const override { return "res-block"; }
   bool CompiledForBatch(int N) const override {
-    return dp4a_int8_ || compiled_.count(N) != 0;
+    return wino_int8_ || dp4a_int8_ || compiled_.count(N) != 0;
   }
 
  private:
@@ -455,14 +499,18 @@ class ResidualBlock : public BaseLayer<DataType> {
                        DmlDeviceContext& ctx);
   void MaybeInitDp4a(int C, ActivationFunction activation,
                      DmlDeviceContext& ctx);
+  void MaybeInitWino(int C, ActivationFunction activation,
+                     DmlDeviceContext& ctx);
   const ActivationFunction act_;
   std::vector<BlockWeights> blocks_;
   std::unordered_map<int, DmlCompiledOp> compiled_;
   bool fused_se_ = false;
+  bool wino_int8_ = false;
   int fused_se_min_batch_ = 8;
   bool dp4a_int8_ = false;
   std::unique_ptr<SeTailLayer> se_tail_;
   std::unique_ptr<Dp4aConv3x3Layer> dp4a_;
+  std::unique_ptr<Dp4aWinogradF2Layer> wino_;
 };
 
 // The attention-body "embedding stage": NHWC conversion + positional-encoding

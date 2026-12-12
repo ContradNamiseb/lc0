@@ -809,6 +809,17 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
     }
     scratch_elems = std::max(scratch_elems, need);
   }
+  // Stage 6B: Winograd F(2x2,3x3) dynamic trunk scratch, per eval board:
+  // V_q [16,16,C] int8 + row_scales [16,16] fp32 + M [16,16,C] int32,
+  // carved from the scratch arena by ResidualBlock::Eval (fp32 elems).
+  for (const auto& res : weights_.residual) {
+    if (res.conv1.winograd_f2 && res.conv2.winograd_f2) {
+      const uint64_t wc = res.conv1.w_scales.size() / 16u;
+      if (wc > 0) {
+        scratch_elems = std::max(scratch_elems, 320u * wc + 256u + 64u);
+      }
+    }
+  }
   // Policy encoders need the same treatment the body loop gives MHA
   // encoders, and did not have it: the terms below size the wq/wk/scores
   // layout and the LayerNorm temporaries, but nothing covered the policy
