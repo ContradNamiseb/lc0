@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -4909,6 +4910,12 @@ struct Int8WinogradF2Tower<DataType>::Impl {
     auto* rsc = reinterpret_cast<float*>(base + 2 * tmp_bytes + vq_bytes);
     auto* mm = reinterpret_cast<int32_t*>(base + 2 * tmp_bytes + vq_bytes +
                                           sc_bytes);
+    // Stage 6C profiling: LC0_SYCL_WINO_PROFILE=1 prints per-pass ms.
+    const bool do_profile = (std::getenv("LC0_SYCL_WINO_PROFILE") != nullptr);
+    double t1_ms = 0.0, t2_ms = 0.0, t3_ms = 0.0;
+    auto now = []() {
+      return std::chrono::steady_clock::now();
+    };
     // In-place tower: cur starts at input (== output buffer on entry).
     // Each block reads cur (skip) and writes back into cur via tail.
     // tmp1/tmp2 hold conv intermediates; vq/rsc/mm are reused per conv.
@@ -4922,7 +4929,17 @@ struct Int8WinogradF2Tower<DataType>::Impl {
       const DataType* block_in =
           (bi == 0) ? cur_in : static_cast<const DataType*>(cur_out);
       // Conv1: block_in -> tmp1 (with act).
+      // Stage 6C: coalesced Pass 1 (single 4x4 load, 16 reductions).
+      // Pass 2 stays oneMKL gemm_batch (fused single-dispatch GEMM tested
+      // 2.9x slower at N=1, see report); Pass 3 unchanged.
+      if (do_profile) sycl_queue.wait();
+      auto s0 = now();
       WinogradF2TransformQuantize(vq, rsc, block_in, N, C, sycl_queue);
+      if (do_profile) {
+        sycl_queue.wait();
+        t1_ms += std::chrono::duration<double, std::milli>(now() - s0).count();
+        s0 = now();
+      }
       {
         const int64_t m = C, n = rows, k = C;
         oneapi::mkl::blas::column_major::gemm_batch(
@@ -4930,10 +4947,26 @@ struct Int8WinogradF2Tower<DataType>::Impl {
             oneapi::mkl::transpose::nontrans, m, n, k, 1.0f, blk.U1, k,
             k * m, vq, k, k * n, 0.0f, mm, m, m * n, 16);
       }
+      if (do_profile) {
+        sycl_queue.wait();
+        t2_ms += std::chrono::duration<double, std::milli>(now() - s0).count();
+        s0 = now();
+      }
       WinogradF2InverseDequant(N, C, tmp1, mm, rsc, blk.ws1, blk.b1, act_,
                                sycl_queue);
+      if (do_profile) {
+        sycl_queue.wait();
+        t3_ms += std::chrono::duration<double, std::milli>(now() - s0).count();
+      }
       // Conv2: tmp1 -> tmp2 (bias-only, tail handles act/skip/SE).
+      if (do_profile) sycl_queue.wait();
+      s0 = now();
       WinogradF2TransformQuantize(vq, rsc, tmp1, N, C, sycl_queue);
+      if (do_profile) {
+        sycl_queue.wait();
+        t1_ms += std::chrono::duration<double, std::milli>(now() - s0).count();
+        s0 = now();
+      }
       {
         const int64_t m = C, n = rows, k = C;
         oneapi::mkl::blas::column_major::gemm_batch(
@@ -4941,8 +4974,17 @@ struct Int8WinogradF2Tower<DataType>::Impl {
             oneapi::mkl::transpose::nontrans, m, n, k, 1.0f, blk.U2, k,
             k * m, vq, k, k * n, 0.0f, mm, m, m * n, 16);
       }
+      if (do_profile) {
+        sycl_queue.wait();
+        t2_ms += std::chrono::duration<double, std::milli>(now() - s0).count();
+        s0 = now();
+      }
       WinogradF2InverseDequant(N, C, tmp2, mm, rsc, blk.ws2, blk.b2,
                                ACTIVATION_NONE, sycl_queue);
+      if (do_profile) {
+        sycl_queue.wait();
+        t3_ms += std::chrono::duration<double, std::milli>(now() - s0).count();
+      }
       // Tail: tmp2 (conv2 bias-only) + skip (block_in) -> cur_out (+SE+act).
       if (blk.has_se) {
         // SE tail in NCHW via existing FP32 kernels + small GEMMs.
@@ -4996,6 +5038,16 @@ struct Int8WinogradF2Tower<DataType>::Impl {
       }
       // Next block reads cur_out.
       cur_in = cur_out;
+    }
+    if (do_profile) {
+      sycl_queue.wait();
+      const size_t nconv = blocks_.size() * 2u;
+      CERR << "WinoF2 profile N=" << N << " C=" << C << " blocks="
+           << blocks_.size() << " Pass1=" << t1_ms << "ms ("
+           << (nconv ? t1_ms / nconv : 0.0) << "ms/conv) Pass2=" << t2_ms
+           << "ms (" << (nconv ? t2_ms / nconv : 0.0)
+           << "ms/conv) Pass3=" << t3_ms << "ms ("
+           << (nconv ? t3_ms / nconv : 0.0) << "ms/conv).";
     }
   }
 };

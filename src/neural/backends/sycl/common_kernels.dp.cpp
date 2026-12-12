@@ -3094,10 +3094,12 @@ template void addSkipAct_NHWC<sycl::half>(sycl::half* output,
 
 // Stage 6B-2: fused F(2x2,3x3) dynamic INT8 Winograd Pass 1.
 // Input NCHW [N,C,8,8] -> Vq int8 [16,rows=N*16,C] + row_scales [rows,16].
-// One work-group per (n,tile,point) with C threads; per-thread V via pure
-// add/sub (B^T d B), group-wide absmax via reduce_over_group, then dynamic
-// symmetric quantize q=clamp(rint(v/scale),-127,127), scale=max(amax,1e-6)/127.
-// Zero FP32 V write. 100% GPU.
+// Stage 6C coalesced: one work-group per (n,tile) with C threads.
+// Each thread loads its 4x4 d patch ONCE, builds the shared 4x4 eb table,
+// evaluates all 16 V(a,b) values, participates in 16 group reductions
+// (one per point), then quantizes+writes all 16 points. Saves 16x d loads
+// vs the 6B-2 per-point groups. Same numerics (same Bt fractions, same
+// rint/clamp, same amax/127 scale). Zero FP32 V write. 100% GPU.
 template <typename SrcType>
 void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
                                  const SrcType* src, int N, int C,
@@ -3107,24 +3109,20 @@ void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
     return;
   }
   const int kTiles = 16;
-  const int kPoints = 16;
   const int rows = N * kTiles;
-  const size_t num_groups = static_cast<size_t>(N) * kTiles * kPoints;
+  const size_t num_groups = static_cast<size_t>(N) * kTiles;
   sycl_queue.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(num_groups * static_cast<size_t>(C)),
                         sycl::range<1>(static_cast<size_t>(C))),
       [=](sycl::nd_item<1> item) {
         const sycl::group<1> grp = item.get_group();
         const size_t gid = grp.get_group_linear_id();
-        const int p = static_cast<int>(gid % 16u);
-        const int tile = static_cast<int>((gid / 16u) % 16u);
-        const int n = static_cast<int>(gid / 256u);
+        const int tile = static_cast<int>(gid % 16u);
+        const int n = static_cast<int>(gid / 16u);
         const int c = static_cast<int>(item.get_local_linear_id());
         if (n >= N || c >= C) return;
         const int ti = tile / 4;
         const int tj = tile % 4;
-        const int a = p / 4;
-        const int b = p % 4;
         const SrcType* board =
             src + (static_cast<size_t>(n) * C + c) * 64u;
         float dd[4][4];
@@ -3139,31 +3137,47 @@ void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
             dd[y][x] = v;
           }
         }
-        float eb[4];
+        float eb[4][4];
         for (int y = 0; y < 4; ++y) {
-          const float e0 = dd[y][0] - dd[y][2];
-          const float e1 = dd[y][1] + dd[y][2];
-          const float e2 = dd[y][2] - dd[y][1];
-          const float e3 = dd[y][1] - dd[y][3];
-          eb[y] = (b == 0) ? e0 : (b == 1) ? e1 : (b == 2) ? e2 : e3;
+          eb[y][0] = dd[y][0] - dd[y][2];
+          eb[y][1] = dd[y][1] + dd[y][2];
+          eb[y][2] = dd[y][2] - dd[y][1];
+          eb[y][3] = dd[y][1] - dd[y][3];
         }
-        const float v = (a == 0)   ? (eb[0] - eb[2])
-                        : (a == 1) ? (eb[1] + eb[2])
-                        : (a == 2) ? (eb[2] - eb[1])
-                                   : (eb[1] - eb[3]);
-        const float am = sycl::fabs(v);
-        const float amax =
-            sycl::reduce_over_group(grp, am, sycl::maximum<float>());
-        float scale = amax / 127.0f;
-        if (!(scale >= 1e-6f)) scale = 1e-6f;
+        float vv[4][4];
+        for (int a = 0; a < 4; ++a) {
+          for (int b = 0; b < 4; ++b) {
+            const float e0 = eb[0][b], e1 = eb[1][b], e2 = eb[2][b],
+                        e3 = eb[3][b];
+            vv[a][b] = (a == 0)   ? (e0 - e2)
+                       : (a == 1) ? (e1 + e2)
+                       : (a == 2) ? (e2 - e1)
+                                  : (e1 - e3);
+          }
+        }
+        float scales[16];
+        for (int p = 0; p < 16; ++p) {
+          const float am = sycl::fabs(vv[p / 4][p % 4]);
+          const float amax =
+              sycl::reduce_over_group(grp, am, sycl::maximum<float>());
+          float scale = amax / 127.0f;
+          if (!(scale >= 1e-6f)) scale = 1e-6f;
+          scales[p] = scale;
+        }
         const int r = n * 16 + tile;
-        if (c == 0) row_scales[static_cast<size_t>(r) * 16u + p] = scale;
-        const float inv = 1.0f / scale;
-        float qf = sycl::rint(v * inv);
-        if (qf > 127.0f) qf = 127.0f;
-        if (qf < -127.0f) qf = -127.0f;
-        Vq[(static_cast<size_t>(p) * rows + r) * C + c] =
-            static_cast<int8_t>(static_cast<int>(qf));
+        if (c == 0) {
+          for (int p = 0; p < 16; ++p) {
+            row_scales[static_cast<size_t>(r) * 16u + p] = scales[p];
+          }
+        }
+        for (int p = 0; p < 16; ++p) {
+          const float inv = 1.0f / scales[p];
+          float qf = sycl::rint(vv[p / 4][p % 4] * inv);
+          if (qf > 127.0f) qf = 127.0f;
+          if (qf < -127.0f) qf = -127.0f;
+          Vq[(static_cast<size_t>(p) * rows + r) * C + c] =
+              static_cast<int8_t>(static_cast<int>(qf));
+        }
       });
 }
 

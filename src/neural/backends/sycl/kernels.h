@@ -258,6 +258,8 @@ void addSkipAct_NHWC(DataType* output, const DataType* skip,
 // symmetric quantize. Input NCHW [N,C,8,8] -> Vq int8 [16,rows=N*16,C]
 // row-major (stride rows*C per point) + row_scales [rows,16] float
 // (r*16+p). ONE kernel, zero FP32 V write. 100% GPU.
+// Stage 6C: coalesced version computes all 16 points per (n,tile) in one
+// work-group (single 4x4 d load, shared eb table, 16 reductions).
 template <typename SrcType>
 void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
                                  const SrcType* src, int N, int C,
