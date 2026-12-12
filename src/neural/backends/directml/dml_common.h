@@ -469,6 +469,12 @@ class DmlDeviceContext {
   // `dp4a_int8` (opt-in, default off) runs W8A8 residual conv3x3 blocks via
   // custom SM 6.4 HLSL dot4add_i8packed kernels (shaders/dp4a_conv3x3.hlsl).
   bool dp4a_int8() const { return dp4a_int8_; }
+  // `flash_attn` (opt-in, default off) replaces the MHA split + attention
+  // graph + merge with the exact single-shader FlashAttention
+  // (shaders/flash_attn.hlsl), reading the QKV projection directly. Only
+  // applies on the unfused path (fused_mha=false); fused_mha keeps its own
+  // MULTIHEAD_ATTENTION1 operator.
+  bool flash_attn() const { return flash_attn_; }
   bool supports_sm64() const { return supports_sm64_; }
   uint32_t total_lane_count() const { return total_lane_count_; }
   uint32_t wave_lane_count_min() const { return wave_lane_count_min_; }
@@ -595,6 +601,7 @@ class DmlDeviceContext {
   bool pipeline_ = true;
   bool fused_se_ = true;
   bool dp4a_int8_ = false;
+  bool flash_attn_ = false;
   bool supports_sm64_ = false;
   uint32_t total_lane_count_ = 0;
   uint32_t wave_lane_count_min_ = 0;

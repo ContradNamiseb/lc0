@@ -57,10 +57,12 @@
 #include "neural/backends/directml/dp4a_conv3x3_shader_source.h"
 #include "neural/backends/directml/dp4a_gemm_shader_source.h"
 #include "neural/backends/directml/dp4a_winograd_f2_shader_source.h"
+#include "neural/backends/directml/flash_attn_shader_source.h"
 #include "neural/backends/directml/kda_local_conv_shader_source.h"
 #include "neural/backends/directml/kda_recurrence_shader_source.h"
 #include "neural/backends/directml/kda_rms_gate_shader_source.h"
 #include "neural/backends/directml/layer_norm_shader_source.h"
+#include "neural/backends/directml/ln_quantize_shader_source.h"
 #include "neural/backends/directml/mha_transpose_shader_source.h"
 #include "neural/backends/directml/policy_finalize_shader_source.h"
 #include "neural/backends/directml/se_tail_shader_source.h"
@@ -1887,6 +1889,58 @@ void MhaTransposeLayer::RecordMerge(ID3D12GraphicsCommandList* command_list,
   command_list->ResourceBarrier(1, &barrier);
 }
 
+struct FlashAttnConstants {
+  uint32_t batch;
+  uint32_t heads;
+  uint32_t has_bias;
+  float scale;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+  uint32_t pad3;
+};
+
+FlashAttnLayer::FlashAttnLayer(ID3D12Device* device, bool fp16,
+                               uint32_t head_dim)
+    : device_(device), fp16_(fp16) {
+  if (head_dim < 1u || head_dim > 64u) {
+    throw Exception(
+        "directml FlashAttnLayer requires head_dim in [1, 64], got " +
+        std::to_string(head_dim));
+  }
+  ComPtr<ID3DBlob> shader = CompileHlsl(
+      kFlashAttnShaderSource, sizeof(kFlashAttnShaderSource) - 1,
+      "flash_attn.hlsl", "FlashAttn", fp16_,
+      {{"FA_D", std::to_string(head_dim)}});
+  root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(FlashAttnConstants) / 4, 0, 3);
+  pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
+}
+
+void FlashAttnLayer::Record(ID3D12GraphicsCommandList* command_list,
+                            const Params& params, DmlPtr qkv, DmlPtr bias,
+                            DmlPtr merged) {
+  FlashAttnConstants constants{};
+  constants.batch = params.batch_size;
+  constants.heads = params.heads;
+  constants.has_bias = params.has_bias ? 1u : 0u;
+  constants.scale = params.scale;
+
+  command_list->SetComputeRootSignature(root_signature_.Get());
+  command_list->SetPipelineState(pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0, sizeof(FlashAttnConstants) / 4,
+                                             &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, qkv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, merged.GpuVA());
+  // One thread group per (head, batch) pair; 64 threads cover the 64 rows.
+  command_list->Dispatch(params.heads, params.batch_size, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
 struct SmolgenBiasConstants {
   uint32_t batch;
   uint32_t heads;
@@ -2560,6 +2614,17 @@ struct LayerNormConstants {
   uint32_t pad1;
 };
 
+struct LayerNormQuantConstants {
+  uint32_t rows;
+  uint32_t channels;
+  uint32_t flags;
+  uint32_t activation;
+  float alpha;
+  float eps;
+  uint32_t out_fp32;
+  uint32_t subrows;
+};
+
 LayerNormLayer::LayerNormLayer(ID3D12Device* device, bool fp16)
     : device_(device), fp16_(fp16) {
   ComPtr<ID3DBlob> shader =
@@ -2572,6 +2637,16 @@ LayerNormLayer::LayerNormLayer(ID3D12Device* device, bool fp16)
   root_signature_ = CreateShaderRootSignature(
       device_.Get(), sizeof(LayerNormConstants) / 4, 0, 6);
   pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
+  // Fused LayerNorm + dynamic row quantize entry (see ln_quantize.hlsl),
+  // built alongside the plain LayerNorm so either Eval branch can record
+  // without recompilation.
+  ComPtr<ID3DBlob> quant_shader =
+      CompileHlsl(kLnQuantizeShaderSource, sizeof(kLnQuantizeShaderSource) - 1,
+                  "ln_quantize.hlsl", "LayerNormQuantizeDynRow", fp16_);
+  quant_root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(LayerNormQuantConstants) / 4, 0, 8);
+  quant_pso_ = CreateComputePso(device_.Get(), quant_root_signature_.Get(),
+                                quant_shader.Get());
 }
 
 void LayerNormLayer::Record(ID3D12GraphicsCommandList* command_list,
@@ -2611,6 +2686,63 @@ void LayerNormLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->SetComputeRootUnorderedAccessView(6, output.GpuVA());
   // One thread group per token row (LN_GROUP_SIZE threads cooperate on the
   // channel reduction), so the group count is the row count.
+  command_list->Dispatch(static_cast<UINT>(params.rows), 1, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+void LayerNormLayer::RecordQuantize(
+    ID3D12GraphicsCommandList* command_list, const Params& params,
+    DmlPtr input, DmlPtr bias, DmlPtr skip, DmlPtr gammas, DmlPtr betas,
+    DmlPtr output, DmlPtr dst_i8, DmlPtr row_scales, bool write_fp32,
+    uint32_t subrows) {
+  if ((params.channels & 3u) != 0u) {
+    throw Exception(
+        "directml LayerNormLayer::RecordQuantize requires channels % 4 == 0, "
+        "got " +
+        std::to_string(params.channels));
+  }
+  if (subrows < 1u || subrows > 64u ||
+      params.channels % subrows != 0u ||
+      (params.channels / subrows) % 4u != 0u) {
+    throw Exception(
+        "directml LayerNormLayer::RecordQuantize requires 1 <= subrows <= 64 "
+        "dividing channels into multiples of 4, got subrows=" +
+        std::to_string(subrows) +
+        " channels=" + std::to_string(params.channels));
+  }
+  LayerNormQuantConstants constants{};
+  constants.rows = params.rows;
+  constants.channels = params.channels;
+  constants.flags = (params.has_bias ? 1u : 0u) | (params.has_skip ? 2u : 0u);
+  constants.activation = static_cast<uint32_t>(params.act);
+  constants.alpha = params.alpha;
+  constants.eps = params.eps;
+  constants.out_fp32 = write_fp32 ? 1u : 0u;
+  constants.subrows = subrows;
+
+  const DmlPtr bias_srv = params.has_bias ? bias : input;
+  const DmlPtr skip_srv = params.has_skip ? skip : input;
+  // output is only written when write_fp32 is set; bind input as the valid
+  // address otherwise (a null root descriptor removes the device).
+  const DmlPtr out_srv = write_fp32 ? output : input;
+
+  command_list->SetComputeRootSignature(quant_root_signature_.Get());
+  command_list->SetPipelineState(quant_pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0,
+                                            sizeof(LayerNormQuantConstants) / 4,
+                                            &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, input.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, bias_srv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, skip_srv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(4, gammas.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(5, betas.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(6, out_srv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(7, dst_i8.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(8, row_scales.GpuVA());
+  // One thread group per token row, same cooperative reduction as Record.
   command_list->Dispatch(static_cast<UINT>(params.rows), 1, 1);
 
   D3D12_RESOURCE_BARRIER barrier = {};
@@ -4435,6 +4567,21 @@ EncoderBlock<DataType>::EncoderBlock(
     // it needs no transpose passes at all.
     if (!ctx.fused_mha()) {
       mha_transpose_ = std::make_unique<MhaTransposeLayer>(ctx.device(), false);
+      // Exact SLM-resident FlashAttention (see flash_attn.hlsl). Always fp32
+      // like the transpose above: its qkv/bias/merged buffers are genuine
+      // float32 in both fp32 and fp16 networks, and its HLSL is type-agnostic
+      // (raw byte-address buffers). Built whenever the unfused path is, so
+      // the flash_attn backend opt can select it without recompilation.
+      // Out-of-range head dims keep the DML path (flash_attn_ stays null).
+      if (encoder_heads_ > 0 && mha_q_size_ > 0 &&
+          mha_q_size_ % encoder_heads_ == 0) {
+        const uint32_t head_dim =
+            static_cast<uint32_t>(mha_q_size_ / encoder_heads_);
+        if (head_dim >= 1u && head_dim <= 64u) {
+          flash_attn_ =
+              std::make_unique<FlashAttnLayer>(ctx.device(), false, head_dim);
+        }
+      }
     }
 
     const bool ffn_act_supported =
@@ -5045,6 +5192,8 @@ uint64_t EncoderBlock<DataType>::SmolgenInt8ScratchBytes(int Bmax, int H,
                                                          int D2) {
   // Same carve order and shapes as EvalSmolgenInt8 (K1 = 64 * Cc,
   // gen = D2 / H). All counts are in floats except the packed int8 words.
+  // (The ln1/ln2 terms serve the LC0_DML_NO_LNQUANT debug fallback; the
+  // fused path leaves them unwritten.)
   const uint64_t B = static_cast<uint64_t>(Bmax);
   const uint64_t T = B * 64u;
   const uint64_t K1 = 64u * static_cast<uint64_t>(Cc);
@@ -5097,6 +5246,8 @@ void EncoderBlock<DataType>::EvalSmolgenInt8(int N, DmlPtr input,
   DmlPtr q_d1 = carve((uint64_t)B * (K1 / 4u) * 4u);
   DmlPtr sc_d1 = carve((uint64_t)B * 4u);
   DmlPtr d1 = carve((uint64_t)B * D1 * 4u);
+  // ln1/ln2 carves are only read by the LC0_DML_NO_LNQUANT debug fallback;
+  // the fused path quantizes straight from the GEMM outputs.
   DmlPtr ln1 = carve((uint64_t)B * D1 * 4u);
   DmlPtr q_d2 = carve((uint64_t)B * (D1 / 4u) * 4u);
   DmlPtr sc_d2 = carve((uint64_t)B * 4u);
@@ -5112,11 +5263,28 @@ void EncoderBlock<DataType>::EvalSmolgenInt8(int N, DmlPtr input,
                                    sc_c, comp, false);
   // 2. dense1 [B, 64*Cc] -> [B, D1] (+bias), act, LN1. comp re-read as
   // [B, 64*Cc]: row b holds the 64 consecutive token rows, same memory.
+  // LN1 and its dynamic row quantize are one fused dispatch
+  // (LayerNormQuantizeDynRow): ln1 feeds nothing but the quantizer, so no
+  // fp32 copy is kept. LC0_DML_NO_LNQUANT=1 restores the unfused pair (debug
+  // only; the fused form is the shipped path).
+  const bool fuse_lnq = std::getenv("LC0_DML_NO_LNQUANT") == nullptr;
   dp4a_gemm_->RecordDynRowQuantize(scope.list(), B, K1, comp, q_d1, sc_d1);
   dp4a_gemm_->RecordGemmDynRowFp32(scope.list(), B, D1, K1, q_d1,
                                    smol_dense1_w_i8_, smol_dense1_sb_, sc_d1,
                                    d1, false);
-  {
+  if (fuse_lnq) {
+    LayerNormLayer::Params ln{};
+    ln.rows = B;
+    ln.channels = D1;
+    ln.has_bias = false;
+    ln.has_skip = false;
+    ln.act = smolgen_activation_;
+    ln.alpha = 1.0f;
+    ln.eps = 1e-3f;
+    layer_norm_->RecordQuantize(scope.list(), ln, d1, DmlPtr(), DmlPtr(),
+                                smol_ln1_gammas_, smol_ln1_betas_, d1, q_d2,
+                                sc_d2, false, 1);
+  } else {
     LayerNormLayer::Params ln{};
     ln.rows = B;
     ln.channels = D1;
@@ -5127,13 +5295,28 @@ void EncoderBlock<DataType>::EvalSmolgenInt8(int N, DmlPtr input,
     ln.eps = 1e-3f;
     layer_norm_->Record(scope.list(), ln, d1, DmlPtr(), DmlPtr(),
                         smol_ln1_gammas_, smol_ln1_betas_, ln1);
+    dp4a_gemm_->RecordDynRowQuantize(scope.list(), B, D1, ln1, q_d2, sc_d2);
   }
   // 3. dense2 [B, D1] -> [B, D2] (+bias), act, LN2.
-  dp4a_gemm_->RecordDynRowQuantize(scope.list(), B, D1, ln1, q_d2, sc_d2);
   dp4a_gemm_->RecordGemmDynRowFp32(scope.list(), B, D2, D1, q_d2,
                                    smol_dense2_w_i8_, smol_dense2_sb_, sc_d2,
                                    d2, false);
-  {
+  if (fuse_lnq) {
+    LayerNormLayer::Params ln{};
+    ln.rows = B;
+    ln.channels = D2;
+    ln.has_bias = false;
+    ln.has_skip = false;
+    ln.act = smolgen_activation_;
+    ln.alpha = 1.0f;
+    ln.eps = 1e-3f;
+    // Fused with the global-table quantize below: ln2 is normalized over
+    // the full D2 = H*gen row, then quantized as [B*H, gen] sub-rows,
+    // exactly like the unfused LN + RecordDynRowQuantize pair it replaces.
+    layer_norm_->RecordQuantize(scope.list(), ln, d2, DmlPtr(), DmlPtr(),
+                                smol_ln2_gammas_, smol_ln2_betas_, d2, q_g,
+                                sc_g, false, H);
+  } else {
     LayerNormLayer::Params ln{};
     ln.rows = B;
     ln.channels = D2;
@@ -5144,10 +5327,11 @@ void EncoderBlock<DataType>::EvalSmolgenInt8(int N, DmlPtr input,
     ln.eps = 1e-3f;
     layer_norm_->Record(scope.list(), ln, d2, DmlPtr(), DmlPtr(),
                         smol_ln2_gammas_, smol_ln2_betas_, ln2);
+    dp4a_gemm_->RecordDynRowQuantize(scope.list(), B * H, gen, ln2, q_g, sc_g);
   }
   // 4. global [B*H, gen] -> [B*H, 4096] (biasless) into the bias slot the
-  // attention dispatch reads. ln2 re-read as [B*H, gen].
-  dp4a_gemm_->RecordDynRowQuantize(scope.list(), B * H, gen, ln2, q_g, sc_g);
+  // attention dispatch reads. ln2 re-read as [B*H, gen]; its quantize ran
+  // fused with LN2 above, so only the table GEMM remains.
   dp4a_gemm_->RecordGemmDynRowFp32(scope.list(), B * H, G, gen, q_g,
                                    smolgen_global_w_i8_, smolgen_global_sb_,
                                    sc_g, scope.SmolgenBase(), false);
@@ -5284,6 +5468,34 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     DispatchOp<DataType>(
         scope, RequireCompiled(mha_attn_compiled_, N, "MHA attention"), scratch,
         DmlPtr(), DmlPtr(), {merged}, bias);
+    ProfileStage("mha_attn", scope);
+  } else if (ctx_.flash_attn() && flash_attn_) {
+    // Exact single-shader FlashAttention (see flash_attn.hlsl): QK^T +
+    // SmolgenBias + Softmax + Attn*V in one dispatch, reading the fused QKV
+    // projection directly, so the split/merge transposes are skipped too.
+    // `merged` reuses buffer1 exactly like the fused_mha path above.
+    if (has_smolgen_) {
+      if (smolgen_dp4a_) {
+        EvalSmolgenInt8(N, in_out_tensor, scope);
+        bias = scope.SmolgenBase();
+      } else {
+        bias = scope.SmolgenBase();
+        DispatchOp<DataType>(
+            scope, RequireCompiled(mha_smolgen_compiled_, N, "MHA smolgen"),
+            in_out_tensor, DmlPtr(), DmlPtr(), {bias});
+        ProfileStage("mha_smolgen", scope);
+      }
+    } else {
+      // Valid address, never read (has_bias=false below).
+      bias = scope.SmolgenBase();
+    }
+    merged = buffer1;
+    FlashAttnLayer::Params params{};
+    params.batch_size = N;
+    params.heads = H;
+    params.has_bias = has_smolgen_;
+    params.scale = softmax_scale;
+    flash_attn_->Record(scope.list(), params, scratch, bias, merged);
     ProfileStage("mha_attn", scope);
   } else {
     DmlPtr qt = buffer1;

@@ -193,6 +193,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   dp4a_int8_ = dp4a_int8_int >= 0
                    ? (dp4a_int8_int != 0)
                    : options.GetOrDefault<bool>("dp4a_int8", false);
+  const int flash_attn_int = options.GetOrDefault<int>("flash_attn", -1);
+  flash_attn_ = flash_attn_int >= 0
+                    ? (flash_attn_int != 0)
+                    : options.GetOrDefault<bool>("flash_attn", false);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");

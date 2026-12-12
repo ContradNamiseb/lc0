@@ -727,6 +727,10 @@ class EncoderBlock {
   // The MHA head-split/merge transpose (compiled once at construction for
   // MHA blocks; see mha_transpose.hlsl for why a shader is needed).
   std::unique_ptr<class MhaTransposeLayer> mha_transpose_;
+  // Exact SLM-resident FlashAttention replacing split + attention + merge
+  // (see flash_attn.hlsl). Built alongside mha_transpose_; selected at Eval
+  // time by the flash_attn backend opt.
+  std::unique_ptr<class FlashAttnLayer> flash_attn_;
   std::unique_ptr<class KdaLocalConvLayer> kda_local_conv_layer_;
   // Fused LayerNorm, shared by this block's two LN sites.
   std::unique_ptr<class LayerNormLayer> layer_norm_;
@@ -952,6 +956,40 @@ class MhaTransposeLayer {
   bool fp16_;
 };
 
+// Exact SLM-resident FlashAttention (shaders/flash_attn.hlsl): QK^T +
+// SmolgenBias + Softmax + Attn*V in one shader, reading the fused QKV
+// projection directly, so the split/merge transposes are skipped too.
+// Same build-once/record-only contract as MhaTransposeLayer; one PSO serves
+// every geometry (H/D ride root constants, seq is always 64).
+class FlashAttnLayer {
+ public:
+  struct Params {
+    uint32_t batch_size;  // N
+    uint32_t heads;       // H
+    bool has_bias;        // false for bias-free blocks (policy encoders)
+    float scale;          // 1 / sqrt(D)
+  };
+
+  // head_dim becomes the FA_D macro (one PSO per geometry, like
+  // KdaRecurrenceLayer's key_dim/value_dim specialization) so every D-loop
+  // fully unrolls into scalar registers. Must be in [1, 64] (the SLM tiles
+  // are 64 wide); out-of-range geometries must fall back to the DML path
+  // (leave flash_attn_ null).
+  FlashAttnLayer(ID3D12Device* device, bool fp16, uint32_t head_dim);
+
+  // qkv is the [T, 3*H*D] fp32 token-major projection scratch; bias the
+  // [N, H, 64, 64] fp32 Smolgen table (any valid address when has_bias is
+  // false); merged the [T, H*D] fp32 token-major output.
+  void Record(ID3D12GraphicsCommandList* command_list, const Params& params,
+              DmlPtr qkv, DmlPtr bias, DmlPtr merged);
+
+ private:
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> root_signature_;
+  ComPtr<ID3D12PipelineState> pso_;
+  bool fp16_;
+};
+
 // KDA local 3x3 depthwise board conv + residual
 // (shaders/kda_local_conv.hlsl) -- see SmolgenBiasLayer for the
 // build-once/record-only contract.
@@ -1161,10 +1199,28 @@ class LayerNormLayer {
               DmlPtr input, DmlPtr bias, DmlPtr skip, DmlPtr gammas,
               DmlPtr betas, DmlPtr output);
 
+  // Fused LayerNorm + dynamic per-row symmetric int8 quantize
+  // (shaders/ln_quantize.hlsl, LayerNormQuantizeDynRow): bit-identical y to
+  // Record above followed by the QuantizeDynRowFp32ToI8 contract (same
+  // scale, clamp range and packed layout the Dp4aGemmLayer dynamic GEMMs
+  // consume), in one dispatch. subrows splits each normalized row into that
+  // many independently-scaled quantized rows (Smolgen ln2: LN over D2=H*gen
+  // quantized as [rows*H, gen]); 1 is the same-granularity case. write_fp32
+  // also stores y to output (the MHA tail case, where the next LayerNorm
+  // still needs ln1 as skip); otherwise output must still bind a valid
+  // address but is never written.
+  void RecordQuantize(ID3D12GraphicsCommandList* command_list,
+                      const Params& params, DmlPtr input, DmlPtr bias,
+                      DmlPtr skip, DmlPtr gammas, DmlPtr betas, DmlPtr output,
+                      DmlPtr dst_i8, DmlPtr row_scales, bool write_fp32,
+                      uint32_t subrows = 1);
+
  private:
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12RootSignature> root_signature_;
   ComPtr<ID3D12PipelineState> pso_;
+  ComPtr<ID3D12RootSignature> quant_root_signature_;
+  ComPtr<ID3D12PipelineState> quant_pso_;
   bool fp16_;
 };
 
