@@ -50,10 +50,12 @@ enum class QcalTag : uint16_t {
 constexpr uint16_t kFlagDynamicAct = 0x0001u;
 constexpr uint16_t kFlagSq109 = 0x0002u;
 constexpr uint16_t kFlagLnSmooth = 0x0004u;
+constexpr uint16_t kFlagWinogradF2 = 0x0008u;
 // QCALv2 tiers_mask bits.
 constexpr uint32_t kTierFullInt8 = 0x10u;
 constexpr uint32_t kTierHeadRefit = 0x20u;
 constexpr uint32_t kTierOptimalRounding = 0x40u;
+constexpr uint32_t kTierWinogradF2 = 0x80u;
 
 struct QcalTieFix {
   uint32_t flat_idx = 0;

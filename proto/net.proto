@@ -250,8 +250,15 @@ message Weights {
     optional Layer r = 4;     // [in] activation reciprocal
     optional Layer amax = 5;  // [in] calibration absmax
     optional Layer m = 6;     // [in] activation offset
-    // QCALv2 per-site flags: 0x0001=DYNAMIC_ACT, 0x0002=SQ109, 0x0004=LN_SMOOTH.
+    // QCALv2 per-site flags: 0x0001=DYNAMIC_ACT, 0x0002=SQ109, 0x0004=LN_SMOOTH,
+    // 0x0008=WINOGRAD_F2 (F(2x2,3x3) dynamic INT8 trunk conv).
     optional uint32 flags = 7;
+    // Stage 6B: per-point Winograd F(2x2,3x3) INT8 weights for dynamic trunk
+    // convs (kind 5/6 with FLAG_WINOGRAD_F2). encoding = INT8, params =
+    // 16*C_out*C_in int8_t in row-major [16, C_out, C_in] order
+    // (p = a*4 + b), scales = 16*C_out FP32. conv.weights stays valid FP32
+    // spatial so backends without Winograd F2 still run FP32 cleanly.
+    optional Layer winograd_f2_weights = 8;
   }
   // BT6: D1, a value head's WDL layer refit to the int8 trunk; it replaces
   // ip2_val_w / ip2_val_b in the int8 program only. w_start / b_start = the
