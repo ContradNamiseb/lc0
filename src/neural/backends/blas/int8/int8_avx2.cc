@@ -2628,5 +2628,289 @@ void AttentionPolicyPromoAvx2(size_t policy_d_model, const float* k_board,
   }
 }
 
+namespace {
+
+// One F(2x2,3x3) input-transform element per channel lane, in the exact
+// add/sub order of the scalar reference (V = B^T d B).
+inline void WinoTransformLanes8(const __m256 dd[4][4], __m256 v_out[16]) {
+  __m256 ee[4][4];
+  for (int y = 0; y < 4; ++y) {
+    ee[y][0] = _mm256_sub_ps(dd[y][0], dd[y][2]);
+    ee[y][1] = _mm256_add_ps(dd[y][1], dd[y][2]);
+    ee[y][2] = _mm256_sub_ps(dd[y][2], dd[y][1]);
+    ee[y][3] = _mm256_sub_ps(dd[y][1], dd[y][3]);
+  }
+  for (int b = 0; b < 4; ++b) {
+    const __m256 eb0 = ee[0][b], eb1 = ee[1][b];
+    const __m256 eb2 = ee[2][b], eb3 = ee[3][b];
+    v_out[0 * 4 + b] = _mm256_sub_ps(eb0, eb2);
+    v_out[1 * 4 + b] = _mm256_add_ps(eb1, eb2);
+    v_out[2 * 4 + b] = _mm256_sub_ps(eb2, eb1);
+    v_out[3 * 4 + b] = _mm256_sub_ps(eb1, eb3);
+  }
+}
+
+// Scalar tail of the input transform for channel counts that are not a
+// multiple of 8 (engine widths such as 128/192 have no tail).
+inline void WinoTransformScalar8(const float* board, int ti, int tj,
+                                 float v_out[16]) {
+  float dd[4][4];
+  for (int y = 0; y < 4; ++y) {
+    const int py = 2 * ti + y - 1;
+    for (int x = 0; x < 4; ++x) {
+      const int px = 2 * tj + x - 1;
+      dd[y][x] =
+          (py >= 0 && py < 8 && px >= 0 && px < 8) ? board[py * 8 + px] : 0.0f;
+    }
+  }
+  float ee[4][4];
+  for (int y = 0; y < 4; ++y) {
+    ee[y][0] = dd[y][0] - dd[y][2];
+    ee[y][1] = dd[y][1] + dd[y][2];
+    ee[y][2] = dd[y][2] - dd[y][1];
+    ee[y][3] = dd[y][1] - dd[y][3];
+  }
+  for (int b = 0; b < 4; ++b) {
+    const float eb0 = ee[0][b], eb1 = ee[1][b];
+    const float eb2 = ee[2][b], eb3 = ee[3][b];
+    v_out[0 * 4 + b] = eb0 - eb2;
+    v_out[1 * 4 + b] = eb1 + eb2;
+    v_out[2 * 4 + b] = eb2 - eb1;
+    v_out[3 * 4 + b] = eb1 - eb3;
+  }
+}
+
+// Round-half-even without libm for the scalar tail (mirrors the explicit
+// rounding mode of the vector path).
+inline int RoundHalfEven8(float v) {
+  const __m128 rounded =
+      _mm_round_ss(_mm_setzero_ps(), _mm_set_ss(v),
+                   _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  return _mm_cvtss_si32(rounded);
+}
+
+}  // namespace
+
+void WinoTransformQuantizeAvx2(size_t row_begin, size_t row_end, size_t rows,
+                               size_t channels, const float* input_nchw,
+                               int16_t* vq_out, float* row_scales,
+                               float* row_mins) {
+  constexpr size_t kTiles = 16;
+  constexpr size_t kPoints = 16;
+  // Lane l of a block holds channel (block * 8 + l); patch element
+  // (py, px) of channel c sits at c * 64 + py * 8 + px floats from the board.
+  const __m256i lane_base = _mm256_set_epi32(7 * 64, 6 * 64, 5 * 64, 4 * 64,
+                                             3 * 64, 2 * 64, 1 * 64, 0 * 64);
+  const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+  const __m256i q_min = _mm256_set1_epi32(-127);
+  const __m256i q_max = _mm256_set1_epi32(127);
+  const __m256i q_bias = _mm256_set1_epi32(128);
+  for (size_t r = row_begin; r < row_end; ++r) {
+    const size_t n = r / kTiles;
+    const int t = static_cast<int>(r % kTiles);
+    const int ti = t / 4, tj = t % 4;
+    int off[16];
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const int py = 2 * ti + y - 1;
+        const int px = 2 * tj + x - 1;
+        off[y * 4 + x] =
+            (py >= 0 && py < 8 && px >= 0 && px < 8) ? py * 8 + px : -1;
+      }
+    }
+    const float* board_base = input_nchw + n * channels * kSquares;
+    const size_t full_blocks = channels / 8;
+    // Pass A: per-point max |V| over channels. max() is exact, so the
+    // blocked horizontal reduction matches the scalar loop bitwise.
+    __m256 amax_v[kPoints];
+    for (size_t p = 0; p < kPoints; ++p) amax_v[p] = _mm256_setzero_ps();
+    for (size_t b = 0; b < full_blocks; ++b) {
+      const float* block_base = board_base + b * 8 * kSquares;
+      __m256 dd[4][4];
+      for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+          if (off[y * 4 + x] < 0) {
+            dd[y][x] = _mm256_setzero_ps();
+          } else {
+            dd[y][x] = _mm256_i32gather_ps(
+                block_base,
+                _mm256_add_epi32(lane_base, _mm256_set1_epi32(off[y * 4 + x])),
+                4);
+          }
+        }
+      }
+      __m256 vv[kPoints];
+      WinoTransformLanes8(dd, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        amax_v[p] = _mm256_max_ps(amax_v[p], _mm256_andnot_ps(sign_bit, vv[p]));
+      }
+    }
+    float amax[kPoints];
+    for (size_t p = 0; p < kPoints; ++p) {
+      alignas(32) float tmp[8];
+      _mm256_store_ps(tmp, amax_v[p]);
+      float mx = 0.0f;
+      for (int l = 0; l < 8; ++l) {
+        if (tmp[l] > mx) mx = tmp[l];
+      }
+      amax[p] = mx;
+    }
+    for (size_t c = full_blocks * 8; c < channels; ++c) {
+      float vv[kPoints];
+      WinoTransformScalar8(board_base + c * kSquares, ti, tj, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        const float a = vv[p] >= 0.0f ? vv[p] : -vv[p];
+        if (a > amax[p]) amax[p] = a;
+      }
+    }
+    float inv[kPoints];
+    for (size_t p = 0; p < kPoints; ++p) {
+      float scale = amax[p] / 127.0f;
+      if (!(scale >= 1e-6f)) scale = 1e-6f;
+      row_scales[p * rows + r] = scale;
+      row_mins[p * rows + r] = -128.0f * scale;
+      inv[p] = 1.0f / scale;
+    }
+    // Pass B: recompute the transform (L1/L2-hot reread, cheaper than
+    // spilling the float V tensor) and quantize straight into vq_out.
+    for (size_t b = 0; b < full_blocks; ++b) {
+      const float* block_base = board_base + b * 8 * kSquares;
+      __m256 dd[4][4];
+      for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+          if (off[y * 4 + x] < 0) {
+            dd[y][x] = _mm256_setzero_ps();
+          } else {
+            dd[y][x] = _mm256_i32gather_ps(
+                block_base,
+                _mm256_add_epi32(lane_base, _mm256_set1_epi32(off[y * 4 + x])),
+                4);
+          }
+        }
+      }
+      __m256 vv[kPoints];
+      WinoTransformLanes8(dd, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        const __m256 qf = _mm256_mul_ps(vv[p], _mm256_set1_ps(inv[p]));
+        __m256i qi = _mm256_cvtps_epi32(
+            _mm256_round_ps(qf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        qi = _mm256_max_epi32(_mm256_min_epi32(qi, q_max), q_min);
+        qi = _mm256_add_epi32(qi, q_bias);
+        const __m128i lo = _mm256_castsi256_si128(qi);
+        const __m128i hi = _mm256_extracti128_si256(qi, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(
+                             vq_out + (p * rows + r) * channels + b * 8),
+                         _mm_packus_epi32(lo, hi));
+      }
+    }
+    for (size_t c = full_blocks * 8; c < channels; ++c) {
+      float vv[kPoints];
+      WinoTransformScalar8(board_base + c * kSquares, ti, tj, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        int qi = RoundHalfEven8(vv[p] * inv[p]);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        vq_out[(p * rows + r) * channels + c] = static_cast<int16_t>(qi + 128);
+      }
+    }
+  }
+}
+
+void WinoInverseTransformAvx2(size_t row_begin, size_t row_end, size_t rows,
+                              size_t channels, const float* m_all,
+                              const float* biases,
+                              ActivationFunction activation,
+                              float* output_nchw) {
+  constexpr size_t kTiles = 16;
+  // Exact vector path for the trunk activations (NONE/RELU/RELU_2); other
+  // activations use the scalar Activate per element after the vector Y.
+  const bool vector_act = activation == ACTIVATION_NONE ||
+                          activation == ACTIVATION_RELU ||
+                          activation == ACTIVATION_RELU_2;
+  for (size_t r = row_begin; r < row_end; ++r) {
+    const size_t n = r / kTiles;
+    const int t = static_cast<int>(r % kTiles);
+    const int ti = t / 4, tj = t % 4;
+    const size_t full_blocks = channels / 8;
+    float* board_base = output_nchw + n * channels * kSquares;
+    for (size_t b = 0; b < full_blocks; ++b) {
+      __m256 m[16];
+      for (size_t p = 0; p < 16; ++p) {
+        m[p] = _mm256_loadu_ps(m_all + (p * rows + r) * channels + b * 8);
+      }
+      // Y = A^T M A with A^T rows [1,1,1,0] and [0,1,-1,-1].
+      __m256 s0[4], s1[4];
+      for (int a = 0; a < 4; ++a) {
+        s0[a] = _mm256_add_ps(_mm256_add_ps(m[a * 4 + 0], m[a * 4 + 1]),
+                              m[a * 4 + 2]);
+        s1[a] = _mm256_sub_ps(_mm256_sub_ps(m[a * 4 + 1], m[a * 4 + 2]),
+                              m[a * 4 + 3]);
+      }
+      __m256 ys[4];
+      ys[0] = _mm256_add_ps(_mm256_add_ps(s0[0], s0[1]), s0[2]);
+      ys[1] = _mm256_add_ps(_mm256_add_ps(s1[0], s1[1]), s1[2]);
+      ys[2] = _mm256_sub_ps(_mm256_sub_ps(s0[1], s0[2]), s0[3]);
+      ys[3] = _mm256_sub_ps(_mm256_sub_ps(s1[1], s1[2]), s1[3]);
+      if (biases != nullptr) {
+        const __m256 bv = _mm256_loadu_ps(biases + b * 8);
+        for (int k = 0; k < 4; ++k) ys[k] = _mm256_add_ps(ys[k], bv);
+      }
+      alignas(32) float tmp[4][8];
+      if (vector_act) {
+        const __m256 zero = _mm256_setzero_ps();
+        for (int k = 0; k < 4; ++k) {
+          if (activation == ACTIVATION_RELU ||
+              activation == ACTIVATION_RELU_2) {
+            ys[k] = _mm256_max_ps(ys[k], zero);
+            if (activation == ACTIVATION_RELU_2) {
+              ys[k] = _mm256_mul_ps(ys[k], ys[k]);
+            }
+          }
+          _mm256_store_ps(tmp[k], ys[k]);
+        }
+      } else {
+        for (int k = 0; k < 4; ++k) _mm256_store_ps(tmp[k], ys[k]);
+        for (int k = 0; k < 4; ++k) {
+          for (int l = 0; l < 8; ++l) {
+            tmp[k][l] = Activate(tmp[k][l], activation);
+          }
+        }
+      }
+      for (int l = 0; l < 8; ++l) {
+        float* ch = board_base + (b * 8 + static_cast<size_t>(l)) * kSquares;
+        ch[(2 * ti + 0) * 8 + (2 * tj + 0)] = tmp[0][l];
+        ch[(2 * ti + 0) * 8 + (2 * tj + 1)] = tmp[1][l];
+        ch[(2 * ti + 1) * 8 + (2 * tj + 0)] = tmp[2][l];
+        ch[(2 * ti + 1) * 8 + (2 * tj + 1)] = tmp[3][l];
+      }
+    }
+    static const float kAt[2][4] = {{1.0f, 1.0f, 1.0f, 0.0f},
+                                    {0.0f, 1.0f, -1.0f, -1.0f}};
+    for (size_t co = full_blocks * 8; co < channels; ++co) {
+      float m[4][4];
+      for (size_t p = 0; p < 16; ++p) {
+        m[p / 4][p % 4] = m_all[(p * rows + r) * channels + co];
+      }
+      const float b0v = biases != nullptr ? biases[co] : 0.0f;
+      for (int x = 0; x < 2; ++x) {
+        for (int y = 0; y < 2; ++y) {
+          float s = 0.0f;
+          for (int a = 0; a < 4; ++a) {
+            const float atx = kAt[x][a];
+            if (atx == 0.0f) continue;
+            for (int bb = 0; bb < 4; ++bb) {
+              const float aty = kAt[y][bb];
+              if (aty == 0.0f) continue;
+              s += atx * m[a][bb] * aty;
+            }
+          }
+          board_base[co * kSquares + (2 * ti + x) * 8 + (2 * tj + y)] =
+              Activate(s + b0v, activation);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace blas_backend
 }  // namespace lczero

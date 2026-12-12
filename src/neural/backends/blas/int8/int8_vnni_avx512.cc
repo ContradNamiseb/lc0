@@ -3357,5 +3357,274 @@ void MhaAttentionHead32Avx512(size_t d_model, float scaling,
   }
 }
 
+namespace {
+
+// One F(2x2,3x3) input-transform element per channel lane, in the exact
+// add/sub order of the scalar reference (V = B^T d B).
+inline void WinoTransformLanes16(const __m512 dd[4][4], __m512 v_out[16]) {
+  __m512 ee[4][4];
+  for (int y = 0; y < 4; ++y) {
+    ee[y][0] = _mm512_sub_ps(dd[y][0], dd[y][2]);
+    ee[y][1] = _mm512_add_ps(dd[y][1], dd[y][2]);
+    ee[y][2] = _mm512_sub_ps(dd[y][2], dd[y][1]);
+    ee[y][3] = _mm512_sub_ps(dd[y][1], dd[y][3]);
+  }
+  for (int b = 0; b < 4; ++b) {
+    const __m512 eb0 = ee[0][b], eb1 = ee[1][b];
+    const __m512 eb2 = ee[2][b], eb3 = ee[3][b];
+    v_out[0 * 4 + b] = _mm512_sub_ps(eb0, eb2);
+    v_out[1 * 4 + b] = _mm512_add_ps(eb1, eb2);
+    v_out[2 * 4 + b] = _mm512_sub_ps(eb2, eb1);
+    v_out[3 * 4 + b] = _mm512_sub_ps(eb1, eb3);
+  }
+}
+
+// Scalar tail of the input transform for channel counts that are not a
+// multiple of 16 (engine widths such as 128/192 have no tail).
+inline void WinoTransformScalar(const float* board, int ti, int tj,
+                                float v_out[16]) {
+  float dd[4][4];
+  for (int y = 0; y < 4; ++y) {
+    const int py = 2 * ti + y - 1;
+    for (int x = 0; x < 4; ++x) {
+      const int px = 2 * tj + x - 1;
+      dd[y][x] =
+          (py >= 0 && py < 8 && px >= 0 && px < 8) ? board[py * 8 + px] : 0.0f;
+    }
+  }
+  float ee[4][4];
+  for (int y = 0; y < 4; ++y) {
+    ee[y][0] = dd[y][0] - dd[y][2];
+    ee[y][1] = dd[y][1] + dd[y][2];
+    ee[y][2] = dd[y][2] - dd[y][1];
+    ee[y][3] = dd[y][1] - dd[y][3];
+  }
+  for (int b = 0; b < 4; ++b) {
+    const float eb0 = ee[0][b], eb1 = ee[1][b];
+    const float eb2 = ee[2][b], eb3 = ee[3][b];
+    v_out[0 * 4 + b] = eb0 - eb2;
+    v_out[1 * 4 + b] = eb1 + eb2;
+    v_out[2 * 4 + b] = eb2 - eb1;
+    v_out[3 * 4 + b] = eb1 - eb3;
+  }
+}
+
+}  // namespace
+
+void WinoTransformQuantizeAvx512(size_t row_begin, size_t row_end, size_t rows,
+                                 size_t channels, const float* input_nchw,
+                                 uint8_t* vq_out, float* row_scales,
+                                 float* row_mins) {
+  constexpr size_t kTiles = 16;
+  constexpr size_t kPoints = 16;
+  // Lane l of a block holds channel (block * 16 + l); patch element
+  // (py, px) of channel c sits at c * 64 + py * 8 + px floats from the board.
+  const __m512i lane_base = _mm512_set_epi32(
+      15 * 64, 14 * 64, 13 * 64, 12 * 64, 11 * 64, 10 * 64, 9 * 64, 8 * 64,
+      7 * 64, 6 * 64, 5 * 64, 4 * 64, 3 * 64, 2 * 64, 1 * 64, 0 * 64);
+  const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+  const __m512i q_min = _mm512_set1_epi32(-127);
+  const __m512i q_max = _mm512_set1_epi32(127);
+  const __m512i q_bias = _mm512_set1_epi32(128);
+  for (size_t r = row_begin; r < row_end; ++r) {
+    const size_t n = r / kTiles;
+    const int t = static_cast<int>(r % kTiles);
+    const int ti = t / 4, tj = t % 4;
+    int off[16];
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const int py = 2 * ti + y - 1;
+        const int px = 2 * tj + x - 1;
+        off[y * 4 + x] =
+            (py >= 0 && py < 8 && px >= 0 && px < 8) ? py * 8 + px : -1;
+      }
+    }
+    const float* board_base = input_nchw + n * channels * kSquares;
+    const size_t full_blocks = channels / 16;
+    // Pass A: per-point max |V| over channels. max() is exact, so the
+    // blocked horizontal reduction matches the scalar loop bitwise.
+    __m512 amax_v[kPoints];
+    for (size_t p = 0; p < kPoints; ++p) amax_v[p] = _mm512_setzero_ps();
+    for (size_t b = 0; b < full_blocks; ++b) {
+      const float* block_base = board_base + b * 16 * kSquares;
+      __m512 dd[4][4];
+      for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+          if (off[y * 4 + x] < 0) {
+            dd[y][x] = _mm512_setzero_ps();
+          } else {
+            dd[y][x] = _mm512_i32gather_ps(
+                _mm512_add_epi32(lane_base, _mm512_set1_epi32(off[y * 4 + x])),
+                block_base, 4);
+          }
+        }
+      }
+      __m512 vv[kPoints];
+      WinoTransformLanes16(dd, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        amax_v[p] = _mm512_max_ps(amax_v[p], _mm512_andnot_ps(sign_bit, vv[p]));
+      }
+    }
+    float amax[kPoints];
+    for (size_t p = 0; p < kPoints; ++p) {
+      amax[p] = _mm512_reduce_max_ps(amax_v[p]);
+    }
+    for (size_t c = full_blocks * 16; c < channels; ++c) {
+      float vv[kPoints];
+      WinoTransformScalar(board_base + c * kSquares, ti, tj, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        const float a = vv[p] >= 0.0f ? vv[p] : -vv[p];
+        if (a > amax[p]) amax[p] = a;
+      }
+    }
+    float inv[kPoints];
+    for (size_t p = 0; p < kPoints; ++p) {
+      float scale = amax[p] / 127.0f;
+      if (!(scale >= 1e-6f)) scale = 1e-6f;
+      row_scales[p * rows + r] = scale;
+      row_mins[p * rows + r] = -128.0f * scale;
+      inv[p] = 1.0f / scale;
+    }
+    // Pass B: recompute the transform (L1/L2-hot reread, cheaper than
+    // spilling the float V tensor) and quantize straight into vq_out.
+    for (size_t b = 0; b < full_blocks; ++b) {
+      const float* block_base = board_base + b * 16 * kSquares;
+      __m512 dd[4][4];
+      for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+          if (off[y * 4 + x] < 0) {
+            dd[y][x] = _mm512_setzero_ps();
+          } else {
+            dd[y][x] = _mm512_i32gather_ps(
+                _mm512_add_epi32(lane_base, _mm512_set1_epi32(off[y * 4 + x])),
+                block_base, 4);
+          }
+        }
+      }
+      __m512 vv[kPoints];
+      WinoTransformLanes16(dd, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        const __m512 qf = _mm512_mul_ps(vv[p], _mm512_set1_ps(inv[p]));
+        __m512i qi = _mm512_cvt_roundps_epi32(
+            qf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        qi = _mm512_max_epi32(_mm512_min_epi32(qi, q_max), q_min);
+        qi = _mm512_add_epi32(qi, q_bias);
+        // Masked memory-form store: avoids the MSVC 19.51 /O2 /arch:AVX512
+        // codegen bug noted in QuantizeStore16.
+        _mm512_mask_cvtusepi32_storeu_epi8(
+            vq_out + (p * rows + r) * channels + b * 16, 0xFFFF, qi);
+      }
+    }
+    for (size_t c = full_blocks * 16; c < channels; ++c) {
+      float vv[kPoints];
+      WinoTransformScalar(board_base + c * kSquares, ti, tj, vv);
+      for (size_t p = 0; p < kPoints; ++p) {
+        const float qf = vv[p] * inv[p];
+        int qi = _mm_cvt_roundss_si32(
+            _mm_set_ss(qf), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        vq_out[(p * rows + r) * channels + c] = static_cast<uint8_t>(qi + 128);
+      }
+    }
+  }
+}
+
+void WinoInverseTransformAvx512(size_t row_begin, size_t row_end, size_t rows,
+                                size_t channels, const float* m_all,
+                                const float* biases,
+                                ActivationFunction activation,
+                                float* output_nchw) {
+  constexpr size_t kTiles = 16;
+  // Exact vector path for the trunk activations (NONE/RELU/RELU_2); other
+  // activations use the scalar Activate per element after the vector Y.
+  const bool vector_act = activation == ACTIVATION_NONE ||
+                          activation == ACTIVATION_RELU ||
+                          activation == ACTIVATION_RELU_2;
+  for (size_t r = row_begin; r < row_end; ++r) {
+    const size_t n = r / kTiles;
+    const int t = static_cast<int>(r % kTiles);
+    const int ti = t / 4, tj = t % 4;
+    const size_t full_blocks = channels / 16;
+    float* board_base = output_nchw + n * channels * kSquares;
+    for (size_t b = 0; b < full_blocks; ++b) {
+      __m512 m[16];
+      for (size_t p = 0; p < 16; ++p) {
+        m[p] = _mm512_loadu_ps(m_all + (p * rows + r) * channels + b * 16);
+      }
+      // Y = A^T M A with A^T rows [1,1,1,0] and [0,1,-1,-1].
+      __m512 s0[4], s1[4];
+      for (int a = 0; a < 4; ++a) {
+        s0[a] = _mm512_add_ps(_mm512_add_ps(m[a * 4 + 0], m[a * 4 + 1]),
+                              m[a * 4 + 2]);
+        s1[a] = _mm512_sub_ps(_mm512_sub_ps(m[a * 4 + 1], m[a * 4 + 2]),
+                              m[a * 4 + 3]);
+      }
+      __m512 ys[4];
+      ys[0] = _mm512_add_ps(_mm512_add_ps(s0[0], s0[1]), s0[2]);
+      ys[1] = _mm512_add_ps(_mm512_add_ps(s1[0], s1[1]), s1[2]);
+      ys[2] = _mm512_sub_ps(_mm512_sub_ps(s0[1], s0[2]), s0[3]);
+      ys[3] = _mm512_sub_ps(_mm512_sub_ps(s1[1], s1[2]), s1[3]);
+      if (biases != nullptr) {
+        const __m512 bv = _mm512_loadu_ps(biases + b * 16);
+        for (int k = 0; k < 4; ++k) ys[k] = _mm512_add_ps(ys[k], bv);
+      }
+      alignas(64) float tmp[4][16];
+      if (vector_act) {
+        const __m512 zero = _mm512_setzero_ps();
+        for (int k = 0; k < 4; ++k) {
+          if (activation == ACTIVATION_RELU ||
+              activation == ACTIVATION_RELU_2) {
+            ys[k] = _mm512_max_ps(ys[k], zero);
+            if (activation == ACTIVATION_RELU_2) {
+              ys[k] = _mm512_mul_ps(ys[k], ys[k]);
+            }
+          }
+          _mm512_store_ps(tmp[k], ys[k]);
+        }
+      } else {
+        for (int k = 0; k < 4; ++k) _mm512_store_ps(tmp[k], ys[k]);
+        for (int k = 0; k < 4; ++k) {
+          for (int l = 0; l < 16; ++l) {
+            tmp[k][l] = Activate(tmp[k][l], activation);
+          }
+        }
+      }
+      for (int l = 0; l < 16; ++l) {
+        float* ch = board_base + (b * 16 + static_cast<size_t>(l)) * kSquares;
+        ch[(2 * ti + 0) * 8 + (2 * tj + 0)] = tmp[0][l];
+        ch[(2 * ti + 0) * 8 + (2 * tj + 1)] = tmp[1][l];
+        ch[(2 * ti + 1) * 8 + (2 * tj + 0)] = tmp[2][l];
+        ch[(2 * ti + 1) * 8 + (2 * tj + 1)] = tmp[3][l];
+      }
+    }
+    static const float kAt[2][4] = {{1.0f, 1.0f, 1.0f, 0.0f},
+                                    {0.0f, 1.0f, -1.0f, -1.0f}};
+    for (size_t co = full_blocks * 16; co < channels; ++co) {
+      float m[4][4];
+      for (size_t p = 0; p < 16; ++p) {
+        m[p / 4][p % 4] = m_all[(p * rows + r) * channels + co];
+      }
+      const float b0v = biases != nullptr ? biases[co] : 0.0f;
+      for (int x = 0; x < 2; ++x) {
+        for (int y = 0; y < 2; ++y) {
+          float s = 0.0f;
+          for (int a = 0; a < 4; ++a) {
+            const float atx = kAt[x][a];
+            if (atx == 0.0f) continue;
+            for (int bb = 0; bb < 4; ++bb) {
+              const float aty = kAt[y][bb];
+              if (aty == 0.0f) continue;
+              s += atx * m[a][bb] * aty;
+            }
+          }
+          board_base[co * kSquares + (2 * ti + x) * 8 + (2 * tj + y)] =
+              Activate(s + b0v, activation);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace blas_backend
 }  // namespace lczero

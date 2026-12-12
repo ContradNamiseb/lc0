@@ -2073,13 +2073,31 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
 
   // Pass 1: fused V = B^T d B + per-(point, tile) dynamic symmetric quantize
   // (u = clamp(rint(v / scale), -127, 127) + 128, scale = max(amax, 1e-6) /
-  // 127). Parallelized across boards; each board's 16 tiles stay L1-local.
-  auto run_pass1 = [&](size_t b0, size_t b1, size_t) {
-    for (size_t n = b0; n < b1; ++n) {
-      const float* board_base = input_nchw + n * in_c * kSquares;
-      for (int t = 0; t < 16; ++t) {
-        const int ti = t / 4, tj = t % 4;
-        const size_t r = n * kTiles + t;
+  // 127). Vectorized across channels (16-wide AVX-512 gathers, 8-wide AVX2)
+  // and parallelized across (board, tile) rows so batch_size == 1 still
+  // scales; each row stays L1-local. Scalar fallback preserved for CPUs
+  // without the vector kernels.
+  auto run_pass1 = [&](size_t r0, size_t r1, size_t) {
+#ifdef LC0_HAS_AVX512_VNNI
+    if (allow_vnni512) {
+      WinoTransformQuantizeAvx512(r0, r1, rows, in_c, input_nchw, vq_u8,
+                                  row_scales, row_mins);
+      return;
+    }
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+    if (allow_avx2) {
+      WinoTransformQuantizeAvx2(r0, r1, rows, in_c, input_nchw, vq_i16,
+                                row_scales, row_mins);
+      return;
+    }
+#endif
+    for (size_t r = r0; r < r1; ++r) {
+      const size_t n = r / kTiles;
+      const int t = static_cast<int>(r % kTiles);
+      const int ti = t / 4, tj = t % 4;
+      {
+        const float* board_base = input_nchw + n * in_c * kSquares;
         float amax[kPoints] = {};
         for (size_t c = 0; c < in_c; ++c) {
           float vv[kPoints];
@@ -2118,10 +2136,10 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
       }
     }
   };
-  if (pool && pool->num_threads() > 1 && batch_size > 1) {
-    pool->ParallelFor(batch_size, 1, run_pass1);
+  if (pool && pool->num_threads() > 1 && rows > 1) {
+    pool->ParallelFor(rows, 2, run_pass1);
   } else {
-    run_pass1(0, batch_size, 0);
+    run_pass1(0, rows, 0);
   }
 
   // Pass 2: 16 independent per-point GEMMs M_p = V_p * U_p^T with the fused
@@ -2165,14 +2183,30 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
 
   // Pass 3: fused inverse Y = A^T M A + bias + activation. The dequant
   // M*row_scale*w_scale already fused into Pass 2's epilogue (identical
-  // math); M here is float. Parallelized across boards.
-  static const float kAt[2][4] = {{1.0f, 1.0f, 1.0f, 0.0f},
-                                  {0.0f, 1.0f, -1.0f, -1.0f}};
-  auto run_pass3 = [&](size_t b0, size_t b1, size_t) {
-    for (size_t n = b0; n < b1; ++n) {
-      for (int t = 0; t < 16; ++t) {
-        const int ti = t / 4, tj = t % 4;
-        const size_t r = n * kTiles + t;
+  // math); M here is float. Vectorized across output channels and
+  // parallelized across (board, tile) rows. Scalar fallback preserved.
+  auto run_pass3 = [&](size_t r0, size_t r1, size_t) {
+#ifdef LC0_HAS_AVX512_VNNI
+    if (allow_vnni512) {
+      WinoInverseTransformAvx512(r0, r1, rows, out_c, m_all, biases, activation,
+                                 output_nchw);
+      return;
+    }
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+    if (allow_avx2) {
+      WinoInverseTransformAvx2(r0, r1, rows, out_c, m_all, biases, activation,
+                               output_nchw);
+      return;
+    }
+#endif
+    for (size_t r = r0; r < r1; ++r) {
+      const size_t n = r / kTiles;
+      const int t = static_cast<int>(r % kTiles);
+      const int ti = t / 4, tj = t % 4;
+      {
+        static const float kAt[2][4] = {{1.0f, 1.0f, 1.0f, 0.0f},
+                                        {0.0f, 1.0f, -1.0f, -1.0f}};
         for (size_t co = 0; co < out_c; ++co) {
           float m[4][4];
           for (size_t p = 0; p < kPoints; ++p) {
@@ -2199,10 +2233,10 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
       }
     }
   };
-  if (pool && pool->num_threads() > 1 && batch_size > 1) {
-    pool->ParallelFor(batch_size, 1, run_pass3);
+  if (pool && pool->num_threads() > 1 && rows > 1) {
+    pool->ParallelFor(rows, 2, run_pass3);
   } else {
-    run_pass3(0, batch_size, 0);
+    run_pass3(0, rows, 0);
   }
 #else
   (void)batch_size;

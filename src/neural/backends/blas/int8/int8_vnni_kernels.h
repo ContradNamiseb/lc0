@@ -164,6 +164,29 @@ void NchwToNhwcAvx512(size_t batch_size, size_t channels, const float* input,
 void NhwcToNchwAvx512(size_t batch_size, size_t channels, const float* input,
                       float* output);
 
+// Fused F(2x2,3x3) Winograd input transform (V = B^T d B) plus per-(point,
+// row) dynamic symmetric quantization over [row_begin, row_end), where a row
+// is one (board, tile) pair (16 tiles per board). input_nchw is
+// [batch][channels][64]; vq_out is [16][rows][channels] with
+// u = clamp(rint(v / scale), -127, 127) + 128; row_scales/row_mins are
+// [16][rows] with mins = -128 * scale. Bit-identical to the scalar reference
+// (same add/sub order per channel, round-half-even, integer clamp).
+void WinoTransformQuantizeAvx512(size_t row_begin, size_t row_end, size_t rows,
+                                 size_t channels, const float* input_nchw,
+                                 uint8_t* vq_out, float* row_scales,
+                                 float* row_mins);
+
+// Fused F(2x2,3x3) Winograd inverse transform (Y = A^T M A) with bias and
+// activation over [row_begin, row_end). m_all is the dequantized per-point
+// GEMM output [16][rows][channels]; output_nchw is [batch][channels][64].
+// A null `biases` skips the bias. NONE/RELU/RELU_2 are exact vectorized;
+// other activations fall back to the scalar Activate per element.
+void WinoInverseTransformAvx512(size_t row_begin, size_t row_end, size_t rows,
+                                size_t channels, const float* m_all,
+                                const float* biases,
+                                ActivationFunction activation,
+                                float* output_nchw);
+
 void PrepAttentionInputPeMapAvx512(size_t batch_size, size_t input_channels,
                                    size_t pe_channels, const float* input_nchw,
                                    const float* pos_encoding,
@@ -297,6 +320,29 @@ void NchwToNhwcAvx2(size_t batch_size, size_t channels, const float* input,
                     float* output);
 void NhwcToNchwAvx2(size_t batch_size, size_t channels, const float* input,
                     float* output);
+
+// Fused F(2x2,3x3) Winograd input transform (V = B^T d B) plus per-(point,
+// row) dynamic symmetric quantization over [row_begin, row_end), where a row
+// is one (board, tile) pair (16 tiles per board). input_nchw is
+// [batch][channels][64]; vq_out is [16][rows][channels] int16 with
+// u = clamp(rint(v / scale), -127, 127) + 128; row_scales/row_mins are
+// [16][rows] with mins = -128 * scale. Bit-identical to the scalar
+// reference (same add/sub order per channel, round-half-even, int clamp).
+void WinoTransformQuantizeAvx2(size_t row_begin, size_t row_end, size_t rows,
+                               size_t channels, const float* input_nchw,
+                               int16_t* vq_out, float* row_scales,
+                               float* row_mins);
+
+// Fused F(2x2,3x3) Winograd inverse transform (Y = A^T M A) with bias and
+// activation over [row_begin, row_end). m_all is the dequantized per-point
+// GEMM output [16][rows][channels]; output_nchw is [batch][channels][64].
+// A null `biases` skips the bias. NONE/RELU/RELU_2 are exact vectorized;
+// other activations fall back to the scalar Activate per element.
+void WinoInverseTransformAvx2(size_t row_begin, size_t row_end, size_t rows,
+                              size_t channels, const float* m_all,
+                              const float* biases,
+                              ActivationFunction activation,
+                              float* output_nchw);
 
 void PrepAttentionInputPeMapAvx2(size_t batch_size, size_t input_channels,
                                  size_t pe_channels, const float* input_nchw,
