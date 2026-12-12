@@ -80,6 +80,7 @@ struct IndexedInt8Sites {
 constexpr uint32_t kFlagDynamicAct = 0x0001u;
 constexpr uint32_t kFlagSq109 = 0x0002u;
 constexpr uint32_t kFlagLnSmooth = 0x0004u;
+constexpr uint32_t kFlagWinogradF2 = 0x0008u;
 
 bool SiteHasDynamicAct(const pblczero::Weights::Int8Site& site) {
   return site.has_flags() && ((site.flags() & kFlagDynamicAct) != 0u);
@@ -743,6 +744,45 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
   }
 
   if (site == nullptr) return;
+
+  // Stage 6B: Winograd F(2x2,3x3) dynamic INT8 trunk conv. U_q + scales come
+  // from the site record; FP32 spatial weights stay valid for fallback.
+  if (site->has_flags() && ((site->flags() & kFlagWinogradF2) != 0u)) {
+    if (!site->has_winograd_f2_weights()) {
+      CERR << "WARNING: Disabling Winograd INT8 for " << name
+           << " (site lacks winograd_f2_weights); running layer in FP32.";
+      return;
+    }
+    const auto& wl = site->winograd_f2_weights();
+    if (wl.encoding() != pblczero::Weights::Layer::INT8 ||
+        wl.scales_size() == 0 || (wl.scales_size() % 16) != 0) {
+      CERR << "WARNING: Disabling Winograd INT8 for " << name
+           << " (malformed winograd_f2_weights); running layer in FP32.";
+      return;
+    }
+    const size_t w_out = biases.empty() ? 0 : biases.size();
+    const size_t w_row = weights.empty() || w_out == 0
+                             ? 0
+                             : weights.size() / w_out;
+    if (w_out == 0 || w_row < 9 || w_row % 9 != 0 ||
+        static_cast<size_t>(wl.scales_size()) != 16 * w_out) {
+      CERR << "WARNING: Disabling Winograd INT8 for " << name
+           << " (winograd scales/channel mismatch); running layer in FP32.";
+      return;
+    }
+    const size_t w_in = w_row / 9;
+    if (LayerAdapter(wl).size() != 16 * w_out * w_in) {
+      CERR << "WARNING: Disabling Winograd INT8 for " << name
+           << " (winograd weight size mismatch); running layer in FP32.";
+      return;
+    }
+    has_int8 = true;
+    weights_i8 = LayerAdapter(wl, name).as_int8_vector();
+    w_scales.assign(wl.scales().begin(), wl.scales().end());
+    dynamic_act = true;
+    winograd_f2 = true;
+    return;
+  }
 
   std::string reason;
   if (!LayerHasInt8WithScales(block.weights())) {

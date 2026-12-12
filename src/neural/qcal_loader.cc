@@ -51,7 +51,8 @@ constexpr uint32_t kTier1Mask = 1u;
 constexpr uint32_t kTierFullInt8Mask = 0x10u;
 constexpr uint32_t kTierHeadRefitMask = 0x20u;
 constexpr uint32_t kTierOptimalRoundingMask = 0x40u;
-constexpr uint32_t kKnownTiersMask = 0x71u;
+constexpr uint32_t kTierWinogradF2Mask = 0x80u;
+constexpr uint32_t kKnownTiersMask = 0xF1u;
 constexpr uint16_t kSharedSmolgenBlock = 0xFFFFu;
 
 struct ScopedRoundNearestEven {
@@ -918,7 +919,9 @@ void ApplyLnSmooth11Shared(std::vector<float>* shared_w,
 }
 void AddInt8SiteV2(pblczero::Weights::Int8Calibration* cal, uint32_t block,
                    pblczero::Weights::Int8Site::Kind kind, uint32_t flags,
-                   size_t in_channels, const ActParams* act) {
+                   size_t in_channels, const ActParams* act,
+                   const std::vector<int8_t>* wino_i8 = nullptr,
+                   const std::vector<float>* wino_scales = nullptr) {
   auto* site = cal->add_site();
   site->set_block(block);
   site->set_kind(kind);
@@ -928,6 +931,12 @@ void AddInt8SiteV2(pblczero::Weights::Int8Calibration* cal, uint32_t block,
                      std::vector<float>(in_channels, act->r));
     SetLayerFloat32(site->mutable_m(),
                      std::vector<float>(in_channels, act->m));
+  }
+  if (wino_i8 != nullptr) {
+    if (wino_scales == nullptr) {
+      throw Exception("QCAL winograd site missing scales");
+    }
+    SetLayerInt8(site->mutable_winograd_f2_weights(), *wino_i8, *wino_scales);
   }
 }
 
@@ -1049,6 +1058,9 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
     ActParams act{};
     uint16_t flags = 0;
     bool has_act = false;
+    // Stage 6B: per-point Winograd F(2x2,3x3) dynamic trunk conv. w_i8 holds
+    // U_q row-major [16, C_out, C_in] and w_scales holds 16*C_out scales.
+    bool winograd_f2 = false;
   };
   std::map<SectionKey, V2Prep> preps;
   std::map<uint16_t, std::vector<float>> ln1_g_new, ln1_b_new, ln2_g_new,
@@ -1412,6 +1424,90 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
     if (fp_w.empty()) {
       throw Exception("QCAL empty source weights for " + label);
     }
+    // Stage 6B: per-point Winograd F(2x2,3x3) dynamic trunk convs.
+    // kind 5/6 + FLAG_WINOGRAD_F2 carry 16*C_out scales; U = G W G^T is
+    // computed here in double precision from the folded FP32 source weights
+    // and quantized per [16*C_out, C_in] row. Spatial weights stay FP32.
+    if ((wflags & kFlagWinogradF2) != 0u) {
+      if (!is_resnet || (kind != 5 && kind != 6) || sub != 0) {
+        throw Exception(
+            "QCAL WINOGRAD_F2 only supports resnet kind 5/6 sub 0 for " +
+            label);
+      }
+      if ((wflags & kFlagDynamicAct) == 0u) {
+        throw Exception("QCAL WINOGRAD_F2 requires FLAG_DYNAMIC_ACT for " +
+                        label);
+      }
+      if ((sidecar.tiers_mask & kTierWinogradF2) == 0u) {
+        throw Exception("QCAL WINOGRAD_F2 site without TIER_WINOGRAD_F2 for " +
+                        label);
+      }
+      if (wscales.empty() || wscales.size() % 16u != 0) {
+        throw Exception("QCAL WINOGRAD_F2 w_scales must be 16*C_out for " +
+                        label);
+      }
+      const size_t w_n_out = wscales.size() / 16u;
+      if (fp_b.size() != w_n_out) {
+        throw Exception("QCAL WINOGRAD_F2 bias/scale count mismatch for " +
+                        label);
+      }
+      if (fp_w.size() != w_n_out * (fp_w.size() / w_n_out) ||
+          (fp_w.size() / w_n_out) % 9u != 0) {
+        throw Exception("QCAL WINOGRAD_F2 conv size mismatch for " + label);
+      }
+      const size_t w_in_ch = fp_w.size() / w_n_out / 9u;
+      std::vector<float> w_biases = fp_b;
+      std::vector<float> w_delta =
+          decode_bias_delta_opt(kind, sub, blk, w_n_out);
+      for (size_t i = 0; i < w_n_out; ++i) w_biases[i] += w_delta[i];
+      // Exact F(2x2,3x3) G (binary-exact fractions, matches Python float64).
+      static const double kWinoG[4][3] = {{1.0, 0.0, 0.0},
+                                          {0.5, 0.5, 0.5},
+                                          {0.5, -0.5, 0.5},
+                                          {0.0, 0.0, 1.0}};
+      std::vector<double> w_d(fp_w.size());
+      for (size_t i = 0; i < fp_w.size(); ++i)
+        w_d[i] = static_cast<double>(fp_w[i]);
+      std::vector<float> w_u(16u * w_n_out * w_in_ch);
+      for (size_t a = 0; a < 4u; ++a) {
+        for (size_t b = 0; b < 4u; ++b) {
+          const size_t p = a * 4u + b;
+          for (size_t o = 0; o < w_n_out; ++o) {
+            for (size_t c = 0; c < w_in_ch; ++c) {
+              double acc = 0.0;
+              for (size_t e = 0; e < 3u; ++e) {
+                for (size_t f = 0; f < 3u; ++f) {
+                  acc += kWinoG[a][e] *
+                         w_d[(o * w_in_ch + c) * 9u + e * 3u + f] *
+                         kWinoG[b][f];
+                }
+              }
+              w_u[(p * w_n_out + o) * w_in_ch + c] =
+                  static_cast<float>(acc);
+            }
+          }
+        }
+      }
+      const QcalSection* w_tie_sec =
+          find_sec(QcalTag::kTieFix, kind, sub, blk);
+      std::vector<QcalTieFix> w_fixes;
+      const std::vector<QcalTieFix>* w_fixes_ptr = nullptr;
+      if (w_tie_sec != nullptr) {
+        w_fixes = DecodeTieFixes(*w_tie_sec);
+        w_fixes_ptr = &w_fixes;
+      }
+      std::vector<int8_t> w_q = QuantizePerRowInt8(
+          w_u, wscales, w_fixes_ptr, &stats.tie_fixes_applied, label.c_str());
+      V2Prep wprep;
+      wprep.w_i8 = std::move(w_q);
+      wprep.w_scales = wscales;
+      wprep.biases = std::move(w_biases);
+      wprep.in_channels = w_in_ch;
+      wprep.winograd_f2 = true;
+      get_act_for_site(kind, sub, blk, wflags, w_in_ch, &wprep);
+      preps[pkey] = std::move(wprep);
+      continue;
+    }
     if (wscales.size() == 0 || fp_w.size() % wscales.size() != 0) {
       throw Exception("QCAL weight/scale size mismatch for " + label);
     }
@@ -1545,7 +1641,9 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
     if (site_done.count(key)) return;
     site_done[key] = true;
     const ActParams* ap = pr.has_act ? &pr.act : nullptr;
-    AddInt8SiteV2(cal, blk, kind, pr.flags, pr.in_channels, ap);
+    const std::vector<int8_t>* wi = pr.winograd_f2 ? &pr.w_i8 : nullptr;
+    const std::vector<float>* ws = pr.winograd_f2 ? &pr.w_scales : nullptr;
+    AddInt8SiteV2(cal, blk, kind, pr.flags, pr.in_channels, ap, wi, ws);
   };
 
   if (is_transformer) {
@@ -1792,8 +1890,23 @@ QcalApplyStats ApplyV2Body(const QcalSidecar& sidecar, WeightsFile* weights,
         SetLayerInt8(dst->mutable_weights(), pr.w_i8, pr.w_scales);
         SetLayerFloat32(dst->mutable_biases(), pr.biases);
       };
-      apply_cb(res->mutable_conv1(), it1->second);
-      apply_cb(res->mutable_conv2(), it2->second);
+      // Stage 6B: Winograd sites keep FP32 spatial weights (graceful
+      // fallback for backends without Winograd F2); only biases (with FBC
+      // delta) are updated. U_q + scales ride on the Int8Site record.
+      auto apply_cb_wino = [](pblczero::Weights::ConvBlock* dst,
+                              const V2Prep& pr) {
+        SetLayerFloat32(dst->mutable_biases(), pr.biases);
+      };
+      if (it1->second.winograd_f2) {
+        apply_cb_wino(res->mutable_conv1(), it1->second);
+      } else {
+        apply_cb(res->mutable_conv1(), it1->second);
+      }
+      if (it2->second.winograd_f2) {
+        apply_cb_wino(res->mutable_conv2(), it2->second);
+      } else {
+        apply_cb(res->mutable_conv2(), it2->second);
+      }
       add_site_once(blk, pblczero::Weights::Int8Site::RESIDUAL_CONV1,
                     it1->second);
       add_site_once(blk, pblczero::Weights::Int8Site::RESIDUAL_CONV2,
@@ -1901,7 +2014,7 @@ QcalApplyStats ApplyQcalToWeights(const QcalSidecar& sidecar,
                     "... net=" + expected_lower.substr(0, 12) + "...)");
   }
   if (sidecar.format_version == 2u) {
-    if ((sidecar.tiers_mask & kTier1Mask) == 0u) {
+    if ((sidecar.tiers_mask & (kTier1Mask | kTierWinogradF2)) == 0u) {
       throw Exception("QCAL sidecar does not contain Tier 1 W8A8 data");
     }
     if ((sidecar.tiers_mask & ~kKnownTiersMask) != 0u) {

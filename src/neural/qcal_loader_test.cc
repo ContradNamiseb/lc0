@@ -539,6 +539,13 @@ const char* kT79Qcal = "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/q
 const char* kT1FullQcal =
     "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/qcalv2/results/"
     "t1_full_dyn_fix.qcal";
+// Stage 6B: per-point Winograd F(2x2,3x3) dynamic trunk sidecars.
+const char* kT74WinoQcal =
+    "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/winograd_int8/"
+    "results/t74_wino_f2_dyn.qcal";
+const char* kT79WinoQcal =
+    "C:/Users/Contrad/Documents/Code/repos/lc0/qcal-staging/winograd_int8/"
+    "results/t79_wino_f2_dyn.qcal";
 
 bool FilesExistForGate() {
   std::ifstream f1(kT1Src, std::ios::binary);
@@ -1549,6 +1556,176 @@ TEST(QcalLoaderV2, RejectsHashMismatchAndCorruptPayload) {
     std::string trunc = raw.substr(0, raw.size() - 8);
     EXPECT_THROW(ParseQcalBuffer(trunc), Exception);
   }
+}
+
+// Stage 6B: per-point Winograd F(2x2,3x3) dynamic trunk gate.
+namespace WinoGate {
+// Exact F(2x2,3x3) G, binary fractions (matches Python float64 emitter).
+constexpr double kWinoG[4][3] = {{1.0, 0.0, 0.0},
+                                 {0.5, 0.5, 0.5},
+                                 {0.5, -0.5, 0.5},
+                                 {0.0, 0.0, 1.0}};
+
+// U = G W G^T in double, row-major [16, C_out, C_in], from folded FP32 conv.
+std::vector<float> WinogradU(const std::vector<float>& fp_w, size_t n_out,
+                             size_t in_ch) {
+  std::vector<double> wd(fp_w.size());
+  for (size_t i = 0; i < fp_w.size(); ++i) wd[i] = fp_w[i];
+  std::vector<float> out(16u * n_out * in_ch);
+  for (size_t a = 0; a < 4u; ++a)
+    for (size_t b = 0; b < 4u; ++b) {
+      const size_t p = a * 4u + b;
+      for (size_t o = 0; o < n_out; ++o)
+        for (size_t c = 0; c < in_ch; ++c) {
+          double acc = 0.0;
+          for (size_t e = 0; e < 3u; ++e)
+            for (size_t f = 0; f < 3u; ++f)
+              acc += kWinoG[a][e] * wd[(o * in_ch + c) * 9u + e * 3u + f] *
+                     kWinoG[b][f];
+          out[(p * n_out + o) * in_ch + c] = static_cast<float>(acc);
+        }
+    }
+  return out;
+}
+
+const pblczero::Weights::Int8Site* FindSite(
+    const pblczero::Weights& w, int kind, uint32_t block) {
+  for (const auto& s : w.int8_calibration().site()) {
+    if (static_cast<int>(s.kind()) == kind && s.block() == block) return &s;
+  }
+  return nullptr;
+}
+
+void WinoF2DynGate(const char* src, const char* qcal, size_t nblocks,
+                   size_t nch) {
+  using namespace QcalV2Gate;
+  auto loaded = LoadWeightsFromFileWithMetadata(src);
+  const auto sidecar = LoadQcalFile(qcal);
+  EXPECT_EQ(sidecar.format_version, 2u);
+  EXPECT_EQ(sidecar.tiers_mask, 0x80u);
+  EXPECT_EQ(sidecar.arch, "resnet");
+  EXPECT_EQ(sidecar.site_count, nblocks * 2u);
+  WeightsFile ref = loaded.weights;
+  QcalApplyStats st =
+      ApplyQcalToWeights(sidecar, loaded.proto_sha256, &loaded.weights);
+  EXPECT_EQ(st.sites_applied, nblocks * 2u);
+  size_t w_count = 0, b_count = 0, t_count = 0;
+  for (const auto& s : sidecar.sections) {
+    if (s.tag == 0x0002) ++w_count;
+    if (s.tag == 0x0003) ++b_count;
+    if (s.tag == 0x0005) ++t_count;
+    // Every Winograd site section carries 0x0009 (DYNAMIC_ACT|WINOGRAD_F2).
+    EXPECT_EQ(s.flags & 0x0009u, 0x0009u);
+    EXPECT_EQ(s.flags & ~0x0009u, 0u);
+  }
+  EXPECT_EQ(w_count, nblocks * 2u);
+  EXPECT_EQ(b_count, nblocks * 2u);
+  BaseWeights bw(loaded.weights.weights());
+  ASSERT_EQ(bw.residual.size(), nblocks);
+  size_t total_diffs = 0;
+  float max_bias = 0.0f;
+  float max_wdiff = 0.0f;
+  for (size_t b = 0; b < nblocks; ++b) {
+    for (int k = 0; k < 2; ++k) {
+      const uint8_t kind = k == 0 ? 5 : 6;
+      const auto& cb = k == 0 ? bw.residual[b].conv1 : bw.residual[b].conv2;
+      EXPECT_TRUE(cb.has_int8) << b << "/" << k;
+      EXPECT_TRUE(cb.dynamic_act) << b << "/" << k;
+      EXPECT_TRUE(cb.winograd_f2) << b << "/" << k;
+      EXPECT_EQ(cb.weights_i8.size(), 16u * nch * nch);
+      EXPECT_EQ(cb.w_scales.size(), 16u * nch);
+      // FP32 spatial fallback intact (source encoding untouched by loader).
+      EXPECT_EQ(cb.weights.size(), nch * nch * 9u);
+      EXPECT_NE(LayerAdapter(k == 0 ? loaded.weights.weights()
+                                              .residual((int)b)
+                                              .conv1()
+                                              .weights()
+                                    : loaded.weights.weights()
+                                              .residual((int)b)
+                                              .conv2()
+                                              .weights())
+                    .encoding(),
+                Layer::INT8);
+      // Reference recompute from pristine source.
+      std::vector<float> fp_w, fp_b;
+      TestFoldConv(k == 0 ? ref.weights().residual((int)b).conv1()
+                          : ref.weights().residual((int)b).conv2(),
+                   &fp_w, &fp_b);
+      const QcalSection* ws = FindSec(sidecar, 0x0002, kind, 0, (uint16_t)b);
+      const QcalSection* bd = FindSec(sidecar, 0x0003, kind, 0, (uint16_t)b);
+      const QcalSection* tf = FindSec(sidecar, 0x0005, kind, 0, (uint16_t)b);
+      ASSERT_NE(ws, nullptr);
+      ASSERT_NE(bd, nullptr);
+      auto scales = DecodeF32Vec(*ws);
+      ASSERT_EQ(scales.size(), 16u * nch);
+      auto U = WinogradU(fp_w, nch, nch);
+      // BaseWeights FP32 spatial weights match the pristine folded source.
+      max_wdiff =
+          std::max(max_wdiff, MaxAbsDiff(cb.weights, fp_w));
+      auto ref_q = TestQuant(U, scales);
+      if (tf != nullptr) {
+        EXPECT_EQ(tf->data.size(),
+                  static_cast<size_t>(tf->elem_count) * 8u);
+        for (uint32_t i = 0; i < tf->elem_count; ++i) {
+          uint32_t idx = 0;
+          std::memcpy(&idx, tf->data.data() + i * 8u, 4);
+          int8_t d = static_cast<int8_t>(tf->data[i * 8u + 4]);
+          ASSERT_LT(idx, ref_q.size());
+          int v = static_cast<int>(ref_q[idx]) + static_cast<int>(d);
+          if (v > 127) v = 127;
+          if (v < -127) v = -127;
+          ref_q[idx] = static_cast<int8_t>(v);
+        }
+      }
+      const auto* site = FindSite(loaded.weights.weights(),
+                                  kind == 5 ? Int8Site::RESIDUAL_CONV1
+                                            : Int8Site::RESIDUAL_CONV2,
+                                  (uint32_t)b);
+      ASSERT_NE(site, nullptr);
+      EXPECT_EQ(site->flags() & 0x0009u, 0x0009u);
+      ASSERT_TRUE(site->has_winograd_f2_weights());
+      const auto& wl = site->winograd_f2_weights();
+      EXPECT_EQ(wl.encoding(), Layer::INT8);
+      EXPECT_EQ(wl.scales_size(), (int)(16u * nch));
+      auto site_q = LayerAdapter(wl).as_int8_vector();
+      size_t diffs = CountInt8Diffs(site_q, ref_q);
+      EXPECT_EQ(diffs, 0u) << "kind " << (int)kind << " blk " << b;
+      total_diffs += diffs;
+      auto d = DecodeF32Vec(*bd);
+      ASSERT_EQ(d.size(), fp_b.size());
+      for (size_t i = 0; i < fp_b.size(); ++i) fp_b[i] += d[i];
+      const auto& bl = k == 0 ? loaded.weights.weights()
+                                        .residual((int)b)
+                                        .conv1()
+                                        .biases()
+                                : loaded.weights.weights()
+                                        .residual((int)b)
+                                        .conv2()
+                                        .biases();
+      max_bias = std::max(max_bias, MaxAbsDiff(LayerAdapter(bl).as_vector(),
+                                               fp_b));
+    }
+  }
+  EXPECT_EQ(total_diffs, 0u);
+  EXPECT_LE(max_bias, 1e-6f);
+  EXPECT_LE(max_wdiff, 1e-6f);
+}
+}  // namespace WinoGate
+
+TEST(QcalLoaderV2, T74_WinoF2Dyn_BitExact) {
+  using namespace QcalV2Gate;
+  if (!FilesExistForGate()) GTEST_SKIP();
+  std::ifstream q(kT74WinoQcal, std::ios::binary);
+  if (!q.good()) GTEST_SKIP();
+  WinoGate::WinoF2DynGate(kT74Src, kT74WinoQcal, 10u, 128u);
+}
+
+TEST(QcalLoaderV2, T79_WinoF2Dyn_BitExact) {
+  using namespace QcalV2Gate;
+  if (!FilesExistForGate()) GTEST_SKIP();
+  std::ifstream q(kT79WinoQcal, std::ios::binary);
+  if (!q.good()) GTEST_SKIP();
+  WinoGate::WinoF2DynGate(kT79Src, kT79WinoQcal, 15u, 192u);
 }
 
 }  // namespace
