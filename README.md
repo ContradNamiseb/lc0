@@ -22,7 +22,7 @@ FP32 `.pb.gz` nets are not committed to this branch. Download the matching upstr
 | **T79** | `791556.pb.gz` | SE-ResNet, 15×192, Mish, attn policy | `b1c7047582a8ad37620849bf328935cb46f2ccbbecb7f2696c30c6b913ed690d` |
 | **T74** | `744021.pb.gz` | SE-ResNet, 10×128, ReLU, conv policy | `cbda6fe39c54bca948b7e10bd7d8ee7bbf9d3ade4e06830d7fa8b0f8991dcce1` |
 
-Sidecars in [`qcal-v2/`](qcal-v2/) (checksums in [`qcal-v2/SHA256SUMS`](qcal-v2/SHA256SUMS)):
+Sidecars in [`qcal-v2/`](qcal-v2/) (checksums in [`qcal-v2/SHA256SUMS`](qcal-v2/SHA256SUMS); binary format spec and Python viewer in [`qcal-v2/QCAL_SIDECAR_FORMAT.md`](qcal-v2/QCAL_SIDECAR_FORMAT.md) and [`qcal-v2/qcal_inspect.py`](qcal-v2/qcal_inspect.py)):
 
 | Sidecar | Size | FP32 net | Quantized sites |
 | --- | ---: | --- | --- |
