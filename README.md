@@ -101,6 +101,8 @@ Spatial INT8 is currently the fastest path on all three backends. Winograd `F(2�
 - **DirectML `t1_full_dyn_fix` + SageAttention vs `t1_full_dyn_fix` base** (`Threads=1`, `MinibatchSize=16`):
   - `30+0.5`: **`+111.37 ± 35.31` Elo** (`LOS 100.00%`, `37W-6L-57D`, `632` vs `410` median nps)
   - `400 nodes`: **`+13.90 ± 40.93` Elo** (`26W-22L-52D`, zero Elo cost at equal nodes)
+- **SYCL-INT8 `t1_full_dyn_fix` + ESIMD SageAttention vs `t1_full_dyn_fix` base** (`max_batch=128`, `Threads=1`, `MinibatchSize=16`):
+  - `30+0.5`: **`+17.39 ± 33.90` Elo** (`LOS 84.38%`, `22W-17L-61D`, `559` vs `519` median nps)
 - **`t1_full_dyn_fix` (`111/111`) vs `t1_p1_dyn_final` (`100/111`):**
   - DirectML `30+0.5`: `+10.43 ± 35.42` Elo (24W-21L-55D); `400 nodes`: `-13.90 ± 36.01` Elo (22W-26L-52D)
   - SYCL-INT8 `30+0.5` (`max_batch=128`): `-3.47 ± 35.50` Elo (19W-20L-61D)

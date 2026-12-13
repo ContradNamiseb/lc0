@@ -71,3 +71,4 @@ For `T1-256x10` (`seq = 64` board squares, `H = 8` heads, `D = 32` per head), on
   - `W3_111` base: `631` / `609` → `620.0 nps`
   - `W3_111` + ESIMD SageAttention: `789` / `766` → **`777.5 nps` (`+25.4%` vs `W3_111` base; `+115%` vs FP16/FP32 `362 nps`)**
 - **300-FEN accuracy vs FP32:** `90.7%` top-1, `mean |dV| 0.0172` (vs `0.0174` base), `KL 0.0042`, `rule50 >= 10` `27/30 (90.0%)`, `max |dV| 0.0222` (vs `0.0232` base).
+- **100-game FastChess (`30+0.5`, `max_batch=128`, `Threads=1`, `MinibatchSize=16`, `concurrency=1`, `0` timeouts):** **`+17.39 ± 33.90` Elo** (`LOS 84.38%`, `22W-17L-61D`, `Ptnml [0,9,28,12,1]`, PGN median `559 nps / 779 nodes` vs `519 nps / 700 nodes`, `+7.7%` in-game NPS at `MinibatchSize=16`).
