@@ -198,9 +198,10 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
                     ? (flash_attn_int != 0)
                     : options.GetOrDefault<bool>("flash_attn", false);
   const int sage_attn_int = options.GetOrDefault<int>("sage_attn", -1);
+  const bool sage_attn_default = dp4a_int8_ && !flash_attn_;
   sage_attn_ = sage_attn_int >= 0
                    ? (sage_attn_int != 0)
-                   : options.GetOrDefault<bool>("sage_attn", false);
+                   : options.GetOrDefault<bool>("sage_attn", sage_attn_default);
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");

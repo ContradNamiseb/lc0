@@ -475,8 +475,10 @@ class DmlDeviceContext {
   // applies on the unfused path (fused_mha=false); fused_mha keeps its own
   // MULTIHEAD_ATTENTION1 operator.
   bool flash_attn() const { return flash_attn_; }
-  // `sage_attn` (opt-in, default off) replaces MHA split + attention graph +
-  // merge on D=32 blocks with SM 6.4 DP4A SageAttention (shaders/sage_attn.hlsl).
+  // `sage_attn` (default on when `dp4a_int8` is enabled and `flash_attn` is
+  // off; override with `sage_attn=false` or opt in on FP32 with `sage_attn=true`)
+  // replaces MHA split + attention graph + merge on D=32 blocks with SM 6.4
+  // DP4A SageAttention (shaders/sage_attn.hlsl).
   bool sage_attn() const { return sage_attn_; }
   bool supports_sm64() const { return supports_sm64_; }
   uint32_t total_lane_count() const { return total_lane_count_; }
