@@ -623,12 +623,15 @@ class EncoderBlock {
       return kda_proj_compiled_.count(N) && kda_tail1_compiled_.count(N) &&
              kda_tail2_compiled_.count(N);
     }
+    const bool attn_ready = (ctx_.sage_attn() && sage_attn_) ||
+                            (ctx_.flash_attn() && flash_attn_) ||
+                            mha_attn_compiled_.count(N);
     if (dp4a_int8_) {
-      return mha_attn_compiled_.count(N) &&
+      return attn_ready &&
              (!has_smolgen_ || smolgen_dp4a_ ||
               mha_smolgen_compiled_.count(N));
     }
-    return mha_qkv_compiled_.count(N) && mha_attn_compiled_.count(N) &&
+    return mha_qkv_compiled_.count(N) && attn_ready &&
            mha_tail1_compiled_.count(N) && mha_tail2_compiled_.count(N) &&
            (!has_smolgen_ || mha_smolgen_compiled_.count(N));
   }
@@ -731,6 +734,9 @@ class EncoderBlock {
   // (see flash_attn.hlsl). Built alongside mha_transpose_; selected at Eval
   // time by the flash_attn backend opt.
   std::unique_ptr<class FlashAttnLayer> flash_attn_;
+  // SM 6.4 DP4A SageAttention replacing split + attention + merge on D=32
+  // blocks (see sage_attn.hlsl). Selected at Eval time by sage_attn.
+  std::unique_ptr<class SageAttnLayer> sage_attn_;
   std::unique_ptr<class KdaLocalConvLayer> kda_local_conv_layer_;
   // Fused LayerNorm, shared by this block's two LN sites.
   std::unique_ptr<class LayerNormLayer> layer_norm_;
@@ -988,6 +994,29 @@ class FlashAttnLayer {
   ComPtr<ID3D12RootSignature> root_signature_;
   ComPtr<ID3D12PipelineState> pso_;
   bool fp16_;
+};
+
+// SM 6.4 DP4A SageAttention (shaders/sage_attn.hlsl, D=32, seq=64):
+// dynamic INT8 Q and mean(K)-smoothed INT8 K -> DP4A QK^T + SmolgenBias +
+// single-pass in-wave FP32 Softmax -> INT8 P*V DP4A -> FP32 token-major out.
+class SageAttnLayer {
+ public:
+  struct Params {
+    uint32_t batch_size;  // N
+    uint32_t heads;       // H
+    bool has_bias;        // false for bias-free blocks
+    float scale;          // 1 / sqrt(32)
+  };
+
+  explicit SageAttnLayer(ID3D12Device* device);
+
+  void Record(ID3D12GraphicsCommandList* command_list, const Params& params,
+              DmlPtr qkv, DmlPtr bias, DmlPtr merged);
+
+ private:
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12RootSignature> root_signature_;
+  ComPtr<ID3D12PipelineState> pso_;
 };
 
 // KDA local 3x3 depthwise board conv + residual

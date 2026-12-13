@@ -1919,6 +1919,74 @@ TEST(DirectMlKdaParity, MatchesBlasWithFusedMha) {
   CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &packed);
 }
 
+TEST(DirectMlKdaParity, MatchesReferenceWithSageAttnD32) {
+  if (!HasBackend("directml") || !DirectMlAvailability().available) {
+    GTEST_SKIP() << "no usable directml device";
+  }
+  auto make_d32_net = [](bool with_smolgen) {
+    NetDims d;
+    d.embedding = 64;
+    d.heads = 2;  // head_dim = 32 -> exercises SageAttnD32
+    d.dff = 128;
+    d.pol_emb = 32;
+    const SmolgenDims sd;
+    const int input_size = kInputPlanes + 64;
+    const int mlh = 4;
+    std::mt19937 rng(with_smolgen ? 7331 : 7332);
+    pblczero::Net file;
+    auto* weights = file.mutable_weights();
+    auto* nf = file.mutable_format()->mutable_network_format();
+    using NF = pblczero::NetworkFormat;
+    nf->set_input(NF::INPUT_CLASSICAL_112_PLANE);
+    nf->set_network(NF::NETWORK_KDA_HYBRID_WITH_MULTIHEADFORMAT);
+    nf->set_policy(NF::POLICY_ATTENTION);
+    nf->set_value(NF::VALUE_WDL);
+    nf->set_moves_left(NF::MOVES_LEFT_V1);
+    nf->set_input_embedding(NF::INPUT_EMBEDDING_NONE);
+    nf->set_default_activation(NF::DEFAULT_ACTIVATION_RELU);
+    nf->set_ffn_activation(NF::ACTIVATION_RELU_2);
+    nf->set_smolgen_activation(NF::ACTIVATION_SWISH);
+    nf->add_kda_directions(static_cast<NF::KdaDirection>(1));
+    FillLayer(weights->mutable_ip_emb_w(),
+              RandomVec(rng, d.embedding * input_size, 0.05f));
+    FillLayer(weights->mutable_ip_emb_b(), RandomVec(rng, d.embedding, 0.05f));
+    weights->set_headcount(d.heads);
+    FillMhaEncoder(&file, rng, d);
+    if (with_smolgen) FillSmolgen(&file, rng, d, sd);
+    FillPolicyAndValueHeads(&file, rng, d, true, mlh);
+    return file;
+  };
+
+  OptionsDict ref_opts;
+  ref_opts.Set<bool>("capture", true);
+  OptionsDict sage_opts;
+  sage_opts.Set<bool>("sage_attn", true);
+  sage_opts.Set<bool>("capture", true);
+
+  for (bool with_smolgen : {false, true}) {
+    const pblczero::Net net = make_d32_net(with_smolgen);
+    for (int batch : {1, 4}) {
+      const std::vector<InputPlanes> planes = EncodeDistinctPositions(batch);
+      const std::vector<Outputs> ref =
+          RunNetworkBatch("directml", net, planes, &ref_opts);
+      const std::vector<Outputs> sage =
+          RunNetworkBatch("directml", net, planes, &sage_opts);
+      for (int n = 0; n < batch; ++n) {
+        EXPECT_NEAR(sage[n].q, ref[n].q, 0.015f)
+            << "smolgen=" << with_smolgen << " batch=" << batch << " n=" << n;
+        EXPECT_NEAR(sage[n].d, ref[n].d, 0.015f)
+            << "smolgen=" << with_smolgen << " batch=" << batch << " n=" << n;
+        float worst = 0.0f;
+        for (int i = 0; i < 1858; ++i) {
+          worst = std::max(worst, std::fabs(sage[n].policy[i] - ref[n].policy[i]));
+        }
+        EXPECT_LT(worst, 0.025f)
+            << "smolgen=" << with_smolgen << " batch=" << batch << " n=" << n;
+      }
+    }
+  }
+}
+
 TEST(DirectMlKdaParity, MatchesBlasWithFusedActivations) {
   OptionsDict options;
   options.Set<bool>("fuse_act", true);
@@ -3138,6 +3206,7 @@ TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
       {"ln_quantize", "ln_quantize_shader_source.h"},
       {"mha_transpose", "mha_transpose_shader_source.h"},
       {"policy_finalize", "policy_finalize_shader_source.h"},
+      {"sage_attn", "sage_attn_shader_source.h"},
       {"se_tail", "se_tail_shader_source.h"},
       {"smolgen_bias", "smolgen_bias_shader_source.h"},
   };

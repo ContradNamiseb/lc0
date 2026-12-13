@@ -21,6 +21,7 @@ JOBS = [
     ("dp4a_gemm", "kDp4aGemmShaderSource"),
     ("dp4a_conv3x3", "kDp4aConv3x3ShaderSource"),
     ("dp4a_winograd_f2", "kDp4aWinogradF2ShaderSource"),
+    ("sage_attn", "kSageAttnShaderSource"),
 ]
 
 import os

@@ -58,6 +58,7 @@
 #include "neural/backends/directml/dp4a_gemm_shader_source.h"
 #include "neural/backends/directml/dp4a_winograd_f2_shader_source.h"
 #include "neural/backends/directml/flash_attn_shader_source.h"
+#include "neural/backends/directml/sage_attn_shader_source.h"
 #include "neural/backends/directml/kda_local_conv_shader_source.h"
 #include "neural/backends/directml/kda_recurrence_shader_source.h"
 #include "neural/backends/directml/kda_rms_gate_shader_source.h"
@@ -1934,6 +1935,45 @@ void FlashAttnLayer::Record(ID3D12GraphicsCommandList* command_list,
   command_list->SetComputeRootUnorderedAccessView(2, bias.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(3, merged.GpuVA());
   // One thread group per (head, batch) pair; 64 threads cover the 64 rows.
+  command_list->Dispatch(params.heads, params.batch_size, 1);
+
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  command_list->ResourceBarrier(1, &barrier);
+}
+
+struct SageAttnConstants {
+  uint32_t batch;
+  uint32_t heads;
+  uint32_t has_bias;
+  float scale;
+};
+
+SageAttnLayer::SageAttnLayer(ID3D12Device* device) : device_(device) {
+  ComPtr<ID3DBlob> shader = CompileHlslSm64(
+      kSageAttnShaderSource, sizeof(kSageAttnShaderSource) - 1,
+      "sage_attn.hlsl", "SageAttnD32", {});
+  root_signature_ = CreateShaderRootSignature(
+      device_.Get(), sizeof(SageAttnConstants) / 4, 0, 3);
+  pso_ = CreateComputePso(device_.Get(), root_signature_.Get(), shader.Get());
+}
+
+void SageAttnLayer::Record(ID3D12GraphicsCommandList* command_list,
+                           const Params& params, DmlPtr qkv, DmlPtr bias,
+                           DmlPtr merged) {
+  SageAttnConstants constants{};
+  constants.batch = params.batch_size;
+  constants.heads = params.heads;
+  constants.has_bias = params.has_bias ? 1u : 0u;
+  constants.scale = params.scale;
+
+  command_list->SetComputeRootSignature(root_signature_.Get());
+  command_list->SetPipelineState(pso_.Get());
+  command_list->SetComputeRoot32BitConstants(0, sizeof(SageAttnConstants) / 4,
+                                             &constants, 0);
+  command_list->SetComputeRootUnorderedAccessView(1, qkv.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(2, bias.GpuVA());
+  command_list->SetComputeRootUnorderedAccessView(3, merged.GpuVA());
   command_list->Dispatch(params.heads, params.batch_size, 1);
 
   D3D12_RESOURCE_BARRIER barrier = {};
@@ -4577,9 +4617,13 @@ EncoderBlock<DataType>::EncoderBlock(
           mha_q_size_ % encoder_heads_ == 0) {
         const uint32_t head_dim =
             static_cast<uint32_t>(mha_q_size_ / encoder_heads_);
-        if (head_dim >= 1u && head_dim <= 64u) {
+        if (ctx.flash_attn() && head_dim >= 1u && head_dim <= 64u) {
           flash_attn_ =
               std::make_unique<FlashAttnLayer>(ctx.device(), false, head_dim);
+        }
+        if (!fp16_ && ctx.sage_attn() && ctx.supports_sm64() &&
+            ctx.wave_lane_count_min() >= 16u && head_dim == 32u) {
+          sage_attn_ = std::make_unique<SageAttnLayer>(ctx.device());
         }
       }
     }
@@ -4808,7 +4852,9 @@ void EncoderBlock<DataType>::EnsureCompiled(int N, DmlExecScope& scope) {
   if (has_smolgen_ && !smolgen_dp4a_) {
     BuildSmolgen(N, scope);
   }
-  BuildMhaAttn(N, scope);
+  if (!(ctx_.sage_attn() && sage_attn_) && !(ctx_.flash_attn() && flash_attn_)) {
+    BuildMhaAttn(N, scope);
+  }
   if (!dp4a_int8_) {
     BuildMhaTails(N, scope);
   }
@@ -5267,7 +5313,7 @@ void EncoderBlock<DataType>::EvalSmolgenInt8(int N, DmlPtr input,
   // (LayerNormQuantizeDynRow): ln1 feeds nothing but the quantizer, so no
   // fp32 copy is kept. LC0_DML_NO_LNQUANT=1 restores the unfused pair (debug
   // only; the fused form is the shipped path).
-  const bool fuse_lnq = std::getenv("LC0_DML_NO_LNQUANT") == nullptr;
+  static const bool fuse_lnq = std::getenv("LC0_DML_NO_LNQUANT") == nullptr;
   dp4a_gemm_->RecordDynRowQuantize(scope.list(), B, K1, comp, q_d1, sc_d1);
   dp4a_gemm_->RecordGemmDynRowFp32(scope.list(), B, D1, K1, q_d1,
                                    smol_dense1_w_i8_, smol_dense1_sb_, sc_d1,
@@ -5468,6 +5514,29 @@ void EncoderBlock<DataType>::EvalMha(int N, DmlPtr in_out_tensor,
     DispatchOp<DataType>(
         scope, RequireCompiled(mha_attn_compiled_, N, "MHA attention"), scratch,
         DmlPtr(), DmlPtr(), {merged}, bias);
+    ProfileStage("mha_attn", scope);
+  } else if (ctx_.sage_attn() && sage_attn_) {
+    if (has_smolgen_) {
+      if (smolgen_dp4a_) {
+        EvalSmolgenInt8(N, in_out_tensor, scope);
+        bias = scope.SmolgenBase();
+      } else {
+        bias = scope.SmolgenBase();
+        DispatchOp<DataType>(
+            scope, RequireCompiled(mha_smolgen_compiled_, N, "MHA smolgen"),
+            in_out_tensor, DmlPtr(), DmlPtr(), {bias});
+        ProfileStage("mha_smolgen", scope);
+      }
+    } else {
+      bias = scope.SmolgenBase();
+    }
+    merged = buffer1;
+    SageAttnLayer::Params params{};
+    params.batch_size = N;
+    params.heads = H;
+    params.has_bias = has_smolgen_;
+    params.scale = softmax_scale;
+    sage_attn_->Record(scope.list(), params, scratch, bias, merged);
     ProfileStage("mha_attn", scope);
   } else if (ctx_.flash_attn() && flash_attn_) {
     // Exact single-shader FlashAttention (see flash_attn.hlsl): QK^T +
