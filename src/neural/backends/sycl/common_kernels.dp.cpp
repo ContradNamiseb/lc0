@@ -29,6 +29,7 @@
 #include "neural/backends/shared/activation.h"
 #include "neural/tables/attention_policy_map.h"
 #include "winograd_helper.h"
+#include "esimd_sage_attn.h"
 #include <cmath>
 
 namespace lczero {
@@ -3580,5 +3581,27 @@ template void WinogradF2InverseDequant<sycl::half>(
     int N, int Cout, sycl::half* output, const int32_t* M,
     const float* row_scales, const float* w_scales, const float* bias,
     ActivationFunction act, sycl::queue& sycl_queue);
+
+template <typename T>
+void SageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr, const T* v_ptr,
+                 const T* bias_ptr, T* out_fp, uint8_t* out_u8,
+                 float out_inv_scale, float out_zp, float scale,
+                 sycl::queue& sycl_queue) {
+  esimd_sage::launchSageAttnD32<T>(N, H, q_ptr, k_ptr, v_ptr, bias_ptr, out_fp,
+                                   out_u8, out_inv_scale, out_zp, scale,
+                                   sycl_queue);
+}
+
+template void SageAttnD32<float>(int N, int H, const float* q, const float* k,
+                                 const float* v, const float* bias,
+                                 float* out_fp, uint8_t* out_u8,
+                                 float out_inv_scale, float out_zp, float scale,
+                                 sycl::queue& sycl_queue);
+template void SageAttnD32<sycl::half>(int N, int H, const sycl::half* q,
+                                      const sycl::half* k, const sycl::half* v,
+                                      const sycl::half* bias,
+                                      sycl::half* out_fp, uint8_t* out_u8,
+                                      float out_inv_scale, float out_zp,
+                                      float scale, sycl::queue& sycl_queue);
 }  // namespace sycldnn_backend
 }  // namespace lczero

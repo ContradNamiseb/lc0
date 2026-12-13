@@ -304,6 +304,8 @@ class SyclNetwork : public Network {
         multi_stream_ = false;
       }
     }
+    const bool sage_attn_opt =
+        options.GetOrDefault<bool>("sage_attn", use_int8_);
 
     // layout used by cuda backend is nchw.
     has_tensor_cores_ = false;
@@ -557,9 +559,12 @@ class SyclNetwork : public Network {
           static_cast<InputEmbedding>(
               file.format().network_format().input_embedding()) ==
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
-          *sycl_queue_, use_int8_, int8_ln_fusion_opt);
+          *sycl_queue_, use_int8_, int8_ln_fusion_opt, sage_attn_opt);
       if (use_int8_) {
-        CERR << "Using SYCL W8A8 INT8 Transformer trunk (FP16 attention matmuls; smolgen/heads INT8 where calibrated).";
+        CERR << "Using SYCL W8A8 INT8 Transformer trunk ("
+             << (sage_attn_opt ? "DP4A SageAttention on D=32"
+                               : "FP16 attention matmuls")
+             << "; smolgen/heads INT8 where calibrated).";
       }
       network_.emplace_back(std::move(attention_body));
 

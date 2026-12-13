@@ -2474,7 +2474,8 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
                                   bool qkv_already_quantized,
                                   uint8_t* ln2_quantized_out,
                                   float next_qkv_inv_scale, int next_qkv_zp,
-                                  bool use_int8_ln_fusion) {
+                                  bool use_int8_ln_fusion,
+                                  bool use_sage_attn) {
 
   //CERR << "EncoderBlock<DataType>::Eval. ";
 
@@ -2839,7 +2840,34 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
+  const bool use_sage = use_sage_attn && depth == 32;
+  bool dense_already_quantized = false;
 
+  if (use_sage) {
+#if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
+    if (run_int8) {
+      SageAttnD32<DataType>(N, encoder_heads_, mha_q, mha_k, mha_v,
+                            has_smolgen_ ? buffer2 : nullptr, nullptr,
+                            int8_act_buf, dense_inv_act_scale_,
+                            static_cast<float>(dense_act_zp_), factor,
+                            sycl_queue);
+      dense_already_quantized = true;
+    } else
+#endif
+    {
+      SageAttnD32<DataType>(N, encoder_heads_, mha_q, mha_k, mha_v,
+                            has_smolgen_ ? buffer2 : nullptr, buffer1, nullptr,
+                            0.0f, 0.0f, factor, sycl_queue);
+      sycl_queue.memcpy(buffer2, buffer1,
+                        static_cast<size_t>(N) * 64u * d_model *
+                            sizeof(DataType));
+    }
+    if (do_t1_profile) {
+      sycl_queue.wait();
+      t1_qk = T1Ms(t1_tp, T1Now());
+      t1_tp = T1Now();
+    }
+  } else {
   // matmul_qk = tf.matmul(q, k, transpose_b=True)
   {
     if (*offset_pointers == nullptr) {
@@ -2920,6 +2948,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     t1_av = T1Ms(t1_tp, T1Now());
     t1_tp = T1Now();
   }
+  }
 
   // #final dense layer (mha_dense), buffer2 -> buffer1
   {
@@ -2928,8 +2957,10 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     const int batch = N * 64;
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
     if (run_int8) {
-      quantizeToU8<DataType>(int8_act_buf, buffer2, batch * num_inputs,
-                             dense_inv_act_scale_, dense_act_zp_, sycl_queue);
+      if (!dense_already_quantized) {
+        quantizeToU8<DataType>(int8_act_buf, buffer2, batch * num_inputs,
+                               dense_inv_act_scale_, dense_act_zp_, sycl_queue);
+      }
       oneapi::mkl::blas::column_major::gemm_bias(
           sycl_queue, transpose_type_transpose, transpose_type_notranspose,
           oneapi::mkl::offset::fix, num_outputs, batch, num_inputs, 1.0f,
@@ -3518,7 +3549,8 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
                                        bool is_pe_dense_embedding,
                                        sycl::queue &sycl_queue,
                                        bool use_int8,
-                                       bool use_int8_ln_fusion)
+                                       bool use_int8_ln_fusion,
+                                       bool use_sage_attn)
     : BaseLayer<DataType>(weights.ip_emb_b.size(), 8, 8, nullptr, sycl_queue),
       embedding_op_size_(weights.ip_emb_b.size()),
       encoder_head_count_(weights.encoder_head_count),
@@ -3529,7 +3561,8 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
                   weights.ip_add_gate.size() > 0),
       has_smolgen_(weights.has_smolgen),
       is_pe_dense_embedding_(is_pe_dense_embedding),
-      use_int8_ln_fusion_(use_int8_ln_fusion) {
+      use_int8_ln_fusion_(use_int8_ln_fusion),
+      use_sage_attn_(use_sage_attn) {
   allocAndUpload<DataType>(&ip_emb_w_, weights.ip_emb_w, scratch, sycl_queue_);
   allocAndUpload<DataType>(&ip_emb_b_, weights.ip_emb_b, scratch, sycl_queue_);
 
@@ -3945,7 +3978,8 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
                int32_zero_co_, prev_qkv_quantized,
                fuse_next ? int8_act_buf_ : nullptr,
                fuse_next ? next->qkv_inv_scale() : 0.0f,
-               fuse_next ? next->qkv_zp() : 0, use_int8_ln_fusion_);
+               fuse_next ? next->qkv_zp() : 0, use_int8_ln_fusion_,
+               use_sage_attn_);
     prev_qkv_quantized = fuse_next;
   }  // End of encoder blocks
   if (do_t1_profile) {
