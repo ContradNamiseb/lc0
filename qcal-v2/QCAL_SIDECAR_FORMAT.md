@@ -120,7 +120,7 @@ Uniqueness key: `(tag, site_kind, sub_op, block_idx)` must be unique within a fi
 
 ## 6. Inspecting `.qcal` files with `qcal_inspect.py`
 
-[`qcal_inspect.py`](qcal_inspect.py) uses only the Python 3 standard library (no `numpy` or `onnx` required).
+[`qcal_inspect.py`](qcal_inspect.py) uses only the Python 3 standard library (no `numpy` or `onnx` required). Full example output for all six sidecars is included in [`EXAMPLE_INSPECT_OUTPUT.txt`](EXAMPLE_INSPECT_OUTPUT.txt).
 
 ```powershell
 # Header metadata, tier flags, CRC-32 check, and byte breakdown by tag

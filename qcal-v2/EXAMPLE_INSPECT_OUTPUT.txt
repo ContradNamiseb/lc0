@@ -1,0 +1,647 @@
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t1_full_dyn_fix.qcal --sites
+================================================================================
+File               : qcal-v2\t1_full_dyn_fix.qcal (629,200 bytes)
+File SHA-256       : 89dcb0349de60bb93b1973a3a8e53f96935df2547586edd240ab555863f8f68c
+Format             : QCALv2 (format_version=2)
+Architecture       : transformer
+Recipe ID          : qcalv2-fullt1-dyn
+Calibration summary: sites=111 dynamic=46
+Tiers mask         : 0x11 (TIER1_W8A8, FULL_INT8_SITES)
+Source proto SHA256: 6ad1b1ceae674911a7fe5a0b3369d0bc5b1f68e655fbc8b302ebb4e9feb34bc0
+Source file SHA256 : bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406
+Counts             : 111 sites, 288 sections, header=368 B (payload@368), payload=628,832 B
+Integrity          : OK (CRC32=6c906bdf)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_ACT_PARAMS         45            540
+  TAG_BIAS_DELTA        111        354,752
+  TAG_SMOOTH_S           30         61,440
+  TAG_W_SCALES          102        207,296
+
+Sites (142 groups)
+  Site                               Flags                  Tags & Summary
+  ---------------------------------- ---------------------- --------------------------------------------------
+  ATTN_IN[b0]/shared_act             STATIC                 ACT_PARAMS(r=212.475 m=0.136487 zp=99 (a_scale=0.00470645))
+  ATTN_IN[b0]/q_w                    STATIC                 W_SCALES(n=256 min=0.002697 max=0.011376 mean_abs=0.0046344); BIAS_DELTA(n=256 min=-0.0019525 max=0.0023266 mean_abs=0.00068638)
+  ATTN_IN[b0]/k_w                    STATIC                 W_SCALES(n=256 min=0.0023552 max=0.012131 mean_abs=0.0052465); BIAS_DELTA(n=256 min=-0.0025273 max=0.0028603 mean_abs=0.00071512)
+  ATTN_IN[b0]/v_w                    STATIC                 W_SCALES(n=256 min=0.0024261 max=0.011157 mean_abs=0.0051521); BIAS_DELTA(n=256 min=-0.0030441 max=0.002385 mean_abs=0.0008166)
+  ATTN_OUT[b0]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.00087869 max=0.0068815 mean_abs=0.0039133); BIAS_DELTA(n=256 min=-0.0033045 max=0.0020109 mean_abs=0.00051748); ACT_PARAMS(r=397.405 m=0.0201306 zp=120 (a_scale=0.00251633))
+  FFN_IN[b0]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016757 max=0.013455 mean_abs=0.0036763); BIAS_DELTA(n=1024 min=-0.077785 max=0.082033 mean_abs=0.013577); ACT_PARAMS(r=10.4239 m=9.20959 zp=32 (a_scale=0.0959333))
+  FFN_MID[b0]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.23888 max=2.2631 mean_abs=1.0365); W_SCALES(n=256 min=0.0028113 max=0.012332 mean_abs=0.0049148); BIAS_DELTA(n=256 min=-0.24319 max=0.24593 mean_abs=0.025684); ACT_PARAMS(r=6.3728 m=20.0853 zp=0 (a_scale=0.156917))
+  SMOLGEN_COMPRESS[b0]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0025383 max=0.0089785 mean_abs=0.0045284); BIAS_DELTA(n=32 min=-0.0012286 max=0.0018898 mean_abs=0.00067711)
+  SMOLGEN_DENSE1[b0]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0034555 max=0.01549 mean_abs=0.0048144); BIAS_DELTA(n=256 min=-0.096704 max=0.074777 mean_abs=0.020323)
+  SMOLGEN_DENSE2[b0]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0026182 max=0.04582 mean_abs=0.0043765); BIAS_DELTA(n=2048 min=-0.11647 max=0.026453 mean_abs=0.0066836)
+  SMOLGEN_DENSE2[b0]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.52545 max=1.8806 mean_abs=1.0248)
+  SMOLGEN_GLOBAL[b0]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.006316 max=0.0067465 mean_abs=0.0013682)
+  SMOLGEN_GLOBAL[b0]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_POL_EMB[b0]/ip_pol_w          DYNAMIC_ACT            W_SCALES(n=256 min=0.00013965 max=0.0010646 mean_abs=0.00027836); BIAS_DELTA(n=256 min=-0.0058659 max=0.0099234 mean_abs=0.0014678)
+  ATTN_POL_QK[b0]/ip2_pol_w(Q)       DYNAMIC_ACT            W_SCALES(n=256 min=0.0021095 max=0.0074694 mean_abs=0.0036341); BIAS_DELTA(n=256 min=-0.0085641 max=0.011947 mean_abs=0.0028542)
+  ATTN_POL_QK[b0]/ip3_pol_w(K)       DYNAMIC_ACT            W_SCALES(n=256 min=0.0025895 max=0.011534 mean_abs=0.0044075); BIAS_DELTA(n=256 min=-0.01177 max=0.015159 mean_abs=0.0031518)
+  ATTN_POL_QK[b0]/ip4_pol_w(promo)   DYNAMIC_ACT            W_SCALES(n=4 min=0.0016709 max=0.0037059 mean_abs=0.0026767); BIAS_DELTA(n=4 min=-0.010133 max=0.0031268 mean_abs=0.004353)
+  IP_EMB[b0]/ip_emb_w                SQ109                  W_SCALES(n=256 min=5.6906e-07 max=0.0029021 mean_abs=0.0003264); BIAS_DELTA(n=256 min=-0.0045848 max=0.0041373 mean_abs=0.00028653); ACT_PARAMS(r=127.5 m=0.00784314 zp=127 (a_scale=0.00784314))
+  VALUE_HEAD[b0]/ip_val_w            STATIC                 W_SCALES(n=32 min=6.8976e-05 max=0.0017169 mean_abs=0.00044644); BIAS_DELTA(n=32 min=-0.0068433 max=0.013023 mean_abs=0.003027); ACT_PARAMS(r=3.54012 m=-14.4063 zp=179 (a_scale=0.282477))
+  VALUE_HEAD[b0]/ip1_val_w           STATIC                 W_SCALES(n=128 min=1e-08 max=0.00036529 mean_abs=1.5902e-05); BIAS_DELTA(n=128 min=-0.046567 max=0.02333 mean_abs=0.0015417); ACT_PARAMS(r=10.2301 m=12.2189 zp=3 (a_scale=0.0977512))
+  VALUE_HEAD[b0]/ip2_val_w           DYNAMIC_ACT            W_SCALES(n=3 min=0.0021968 max=0.0027382 mean_abs=0.0025211); BIAS_DELTA(n=3 min=0.0062134 max=0.034156 mean_abs=0.016373)
+  MLH_HEAD[b0]/ip_mov_w              STATIC                 W_SCALES(n=8 min=0.0014067 max=0.0060789 mean_abs=0.0027881); BIAS_DELTA(n=8 min=-0.071303 max=-0.00011496 mean_abs=0.020806); ACT_PARAMS(r=3.54012 m=-14.4063 zp=179 (a_scale=0.282477))
+  MLH_HEAD[b0]/ip1_mov_w             STATIC                 W_SCALES(n=128 min=1e-08 max=0.00078815 mean_abs=0.00010571); BIAS_DELTA(n=128 min=-0.039107 max=0.056819 mean_abs=0.007954); ACT_PARAMS(r=2.86712 m=44.2953 zp=1 (a_scale=0.348782))
+  MLH_HEAD[b0]/ip2_mov_w             DYNAMIC_ACT            W_SCALES(n=1 min=0.0042449 max=0.0042449 mean_abs=0.0042449); BIAS_DELTA(n=1 min=-0.035781 max=-0.035781 mean_abs=0.035781)
+  ATTN_IN[b1]/shared_act             STATIC                 ACT_PARAMS(r=21.7104 m=1.88849 zp=87 (a_scale=0.0460608))
+  ATTN_IN[b1]/q_w                    STATIC                 W_SCALES(n=256 min=0.0013273 max=0.0050983 mean_abs=0.0027668); BIAS_DELTA(n=256 min=-0.011102 max=0.01093 mean_abs=0.0037049)
+  ATTN_IN[b1]/k_w                    STATIC                 W_SCALES(n=256 min=0.0018102 max=0.0045991 mean_abs=0.0029117); BIAS_DELTA(n=256 min=-0.010223 max=0.0086308 mean_abs=0.0036194)
+  ATTN_IN[b1]/v_w                    STATIC                 W_SCALES(n=256 min=0.0023258 max=0.0070598 mean_abs=0.0039813); BIAS_DELTA(n=256 min=-0.015679 max=0.0154 mean_abs=0.005564)
+  ATTN_OUT[b1]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0019499 max=0.012025 mean_abs=0.003638); BIAS_DELTA(n=256 min=-0.015764 max=0.029734 mean_abs=0.0049511); ACT_PARAMS(r=56.3286 m=-0.248542 zp=142 (a_scale=0.017753))
+  FFN_IN[b1]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0015181 max=0.0063186 mean_abs=0.0027723); BIAS_DELTA(n=1024 min=-0.030597 max=0.023947 mean_abs=0.0066087); ACT_PARAMS(r=14.8397 m=5.25619 zp=50 (a_scale=0.067387))
+  FFN_MID[b1]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.42474 max=1.9773 mean_abs=1.0212); W_SCALES(n=256 min=0.002775 max=0.011953 mean_abs=0.0040433); BIAS_DELTA(n=256 min=-0.048691 max=0.06388 mean_abs=0.0044422); ACT_PARAMS(r=21.2957 m=6.0106 zp=0 (a_scale=0.0469578))
+  SMOLGEN_COMPRESS[b1]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0030973 max=0.0051744 mean_abs=0.0040162); BIAS_DELTA(n=32 min=-0.01308 max=0.008906 mean_abs=0.0050533)
+  SMOLGEN_DENSE1[b1]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0036037 max=0.016917 mean_abs=0.0060778); BIAS_DELTA(n=256 min=-0.23125 max=0.24123 mean_abs=0.061494)
+  SMOLGEN_DENSE2[b1]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0019241 max=0.03799 mean_abs=0.0051671); BIAS_DELTA(n=2048 min=-0.1655 max=0.073363 mean_abs=0.012121)
+  SMOLGEN_DENSE2[b1]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.32536 max=1.8506 mean_abs=1.0544)
+  SMOLGEN_GLOBAL[b1]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0084663 max=0.0099678 mean_abs=0.0017169)
+  SMOLGEN_GLOBAL[b1]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b2]/shared_act             STATIC                 ACT_PARAMS(r=13.6704 m=0.146302 zp=126 (a_scale=0.0731509))
+  ATTN_IN[b2]/q_w                    STATIC                 W_SCALES(n=256 min=0.0017979 max=0.0042611 mean_abs=0.0028416); BIAS_DELTA(n=256 min=-0.015555 max=0.012205 mean_abs=0.0057191)
+  ATTN_IN[b2]/k_w                    STATIC                 W_SCALES(n=256 min=0.0018802 max=0.0044933 mean_abs=0.0027994); BIAS_DELTA(n=256 min=-0.015809 max=0.013638 mean_abs=0.004789)
+  ATTN_IN[b2]/v_w                    STATIC                 W_SCALES(n=256 min=0.0021956 max=0.0050822 mean_abs=0.0033133); BIAS_DELTA(n=256 min=-0.017233 max=0.016491 mean_abs=0.0064042)
+  ATTN_OUT[b2]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.00211 max=0.0070685 mean_abs=0.0030256); BIAS_DELTA(n=256 min=-0.012108 max=0.0091671 mean_abs=0.0024953); ACT_PARAMS(r=42.4069 m=1.06115 zp=83 (a_scale=0.0235811))
+  FFN_IN[b2]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016558 max=0.0059612 mean_abs=0.0027307); BIAS_DELTA(n=1024 min=-0.018337 max=0.024024 mean_abs=0.0058732); ACT_PARAMS(r=13.7229 m=3.42494 zp=81 (a_scale=0.0728711))
+  FFN_MID[b2]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.43054 max=2.2356 mean_abs=1.0195); W_SCALES(n=256 min=0.0023185 max=0.010518 mean_abs=0.0040044); BIAS_DELTA(n=256 min=-0.044398 max=0.04389 mean_abs=0.0046282); ACT_PARAMS(r=22.5072 m=5.68706 zp=0 (a_scale=0.0444301))
+  SMOLGEN_COMPRESS[b2]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0033339 max=0.0052159 mean_abs=0.0039338); BIAS_DELTA(n=32 min=-0.012275 max=0.014898 mean_abs=0.0074659)
+  SMOLGEN_DENSE1[b2]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0034825 max=0.016213 mean_abs=0.005458); BIAS_DELTA(n=256 min=-0.24497 max=0.16254 mean_abs=0.055044)
+  SMOLGEN_DENSE2[b2]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0025229 max=0.024061 mean_abs=0.0057458); BIAS_DELTA(n=2048 min=-0.14722 max=0.057684 mean_abs=0.009507)
+  SMOLGEN_DENSE2[b2]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.50616 max=2.7991 mean_abs=1.0324)
+  SMOLGEN_GLOBAL[b2]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0075441 max=0.0089807 mean_abs=0.0017484)
+  SMOLGEN_GLOBAL[b2]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b3]/shared_act             STATIC                 ACT_PARAMS(r=19.5358 m=-0.665446 zp=141 (a_scale=0.0511881))
+  ATTN_IN[b3]/q_w                    STATIC                 W_SCALES(n=256 min=0.0015193 max=0.0065234 mean_abs=0.0029247); BIAS_DELTA(n=256 min=-0.008612 max=0.011088 mean_abs=0.0029878)
+  ATTN_IN[b3]/k_w                    STATIC                 W_SCALES(n=256 min=0.0018997 max=0.0057252 mean_abs=0.0029794); BIAS_DELTA(n=256 min=-0.010368 max=0.0086775 mean_abs=0.0027254)
+  ATTN_IN[b3]/v_w                    STATIC                 W_SCALES(n=256 min=0.0013442 max=0.005195 mean_abs=0.0031165); BIAS_DELTA(n=256 min=-0.013424 max=0.0096203 mean_abs=0.0031264)
+  ATTN_OUT[b3]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018238 max=0.016598 mean_abs=0.0030105); BIAS_DELTA(n=256 min=-0.0097649 max=0.0091777 mean_abs=0.0026266); ACT_PARAMS(r=45.6602 m=0.219009 zp=118 (a_scale=0.0219009))
+  FFN_IN[b3]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0017766 max=0.0068068 mean_abs=0.0028597); BIAS_DELTA(n=1024 min=-0.013025 max=0.018009 mean_abs=0.0039751); ACT_PARAMS(r=23.624 m=2.62445 zp=66 (a_scale=0.0423299))
+  FFN_MID[b3]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.49867 max=2.0077 mean_abs=1.0196); W_SCALES(n=256 min=0.0028545 max=0.0092485 mean_abs=0.0041138); BIAS_DELTA(n=256 min=-0.014952 max=0.070078 mean_abs=0.0031566); ACT_PARAMS(r=62.1497 m=2.05954 zp=0 (a_scale=0.0160902))
+  SMOLGEN_COMPRESS[b3]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0022347 max=0.0043318 mean_abs=0.003044); BIAS_DELTA(n=32 min=-0.0060876 max=0.0075334 mean_abs=0.0029702)
+  SMOLGEN_DENSE1[b3]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0023041 max=0.0095209 mean_abs=0.0048176); BIAS_DELTA(n=256 min=-0.13818 max=0.1281 mean_abs=0.03267)
+  SMOLGEN_DENSE2[b3]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0025389 max=0.021544 mean_abs=0.0053787); BIAS_DELTA(n=2048 min=-0.11189 max=0.093212 mean_abs=0.013139)
+  SMOLGEN_DENSE2[b3]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.46334 max=2.2518 mean_abs=1.0416)
+  SMOLGEN_GLOBAL[b3]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0071019 max=0.0076978 mean_abs=0.0014694)
+  SMOLGEN_GLOBAL[b3]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b4]/shared_act             STATIC                 ACT_PARAMS(r=13.3143 m=-0.901287 zp=140 (a_scale=0.0751072))
+  ATTN_IN[b4]/q_w                    STATIC                 W_SCALES(n=256 min=0.0015076 max=0.0046546 mean_abs=0.0029589); BIAS_DELTA(n=256 min=-0.016827 max=0.015476 mean_abs=0.0054052)
+  ATTN_IN[b4]/k_w                    STATIC                 W_SCALES(n=256 min=0.002006 max=0.004341 mean_abs=0.0028444); BIAS_DELTA(n=256 min=-0.018651 max=0.016677 mean_abs=0.0051164)
+  ATTN_IN[b4]/v_w                    STATIC                 W_SCALES(n=256 min=0.0019281 max=0.0063537 mean_abs=0.0030712); BIAS_DELTA(n=256 min=-0.020912 max=0.019421 mean_abs=0.006566)
+  ATTN_OUT[b4]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018657 max=0.016831 mean_abs=0.0026612); BIAS_DELTA(n=256 min=-0.015292 max=0.0075047 mean_abs=0.0025392); ACT_PARAMS(r=52.6039 m=0.13307 zp=121 (a_scale=0.01901))
+  FFN_IN[b4]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016356 max=0.0054239 mean_abs=0.0028002); BIAS_DELTA(n=1024 min=-0.01264 max=0.013296 mean_abs=0.0041951); ACT_PARAMS(r=21.1127 m=3.12608 zp=62 (a_scale=0.0473648))
+  FFN_MID[b4]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.56822 max=2.0709 mean_abs=1.0216); W_SCALES(n=256 min=0.0024386 max=0.010921 mean_abs=0.004025); BIAS_DELTA(n=256 min=-0.051075 max=0.043873 mean_abs=0.0032795); ACT_PARAMS(r=52.4414 m=2.44082 zp=0 (a_scale=0.0190689))
+  SMOLGEN_COMPRESS[b4]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0027698 max=0.0053373 mean_abs=0.0039673); BIAS_DELTA(n=32 min=-0.014723 max=0.023264 mean_abs=0.0068673)
+  SMOLGEN_DENSE1[b4]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0035879 max=0.013305 mean_abs=0.0050814); BIAS_DELTA(n=256 min=-0.18037 max=0.14142 mean_abs=0.046182)
+  SMOLGEN_DENSE2[b4]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0025827 max=0.027153 mean_abs=0.004752); BIAS_DELTA(n=2048 min=-0.41238 max=0.0412 mean_abs=0.011307)
+  SMOLGEN_DENSE2[b4]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.40987 max=2.2024 mean_abs=1.021)
+  SMOLGEN_GLOBAL[b4]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.011781 max=0.011575 mean_abs=0.0020366)
+  SMOLGEN_GLOBAL[b4]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b5]/shared_act             STATIC                 ACT_PARAMS(r=15.3813 m=-1.95043 zp=158 (a_scale=0.0650142))
+  ATTN_IN[b5]/q_w                    STATIC                 W_SCALES(n=256 min=0.0019579 max=0.0047354 mean_abs=0.0031059); BIAS_DELTA(n=256 min=-0.01526 max=0.019522 mean_abs=0.005063)
+  ATTN_IN[b5]/k_w                    STATIC                 W_SCALES(n=256 min=0.0016981 max=0.0050917 mean_abs=0.0029413); BIAS_DELTA(n=256 min=-0.015452 max=0.016341 mean_abs=0.0046408)
+  ATTN_IN[b5]/v_w                    STATIC                 W_SCALES(n=256 min=0.0021778 max=0.0062319 mean_abs=0.003225); BIAS_DELTA(n=256 min=-0.017347 max=0.019159 mean_abs=0.0053285)
+  ATTN_OUT[b5]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.001508 max=0.019952 mean_abs=0.0028353); BIAS_DELTA(n=256 min=-0.026955 max=0.0085127 mean_abs=0.0027277); ACT_PARAMS(r=47.2388 m=0.740917 zp=93 (a_scale=0.0211691))
+  FFN_IN[b5]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016756 max=0.0058044 mean_abs=0.0028415); BIAS_DELTA(n=1024 min=-0.012157 max=0.011097 mean_abs=0.0034256); ACT_PARAMS(r=28.3001 m=2.54417 zp=56 (a_scale=0.0353356))
+  FFN_MID[b5]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.45463 max=1.8516 mean_abs=1.0186); W_SCALES(n=256 min=0.0023279 max=0.0084719 mean_abs=0.0040657); BIAS_DELTA(n=256 min=-0.029859 max=0.044284 mean_abs=0.0021007); ACT_PARAMS(r=71.4187 m=1.79225 zp=0 (a_scale=0.0140019))
+  SMOLGEN_COMPRESS[b5]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0024339 max=0.0046381 mean_abs=0.0032689); BIAS_DELTA(n=32 min=-0.010695 max=0.012289 mean_abs=0.0051477)
+  SMOLGEN_DENSE1[b5]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0035132 max=0.0148 mean_abs=0.0052646); BIAS_DELTA(n=256 min=-0.14129 max=0.11946 mean_abs=0.037015)
+  SMOLGEN_DENSE2[b5]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0020925 max=0.028206 mean_abs=0.0051053); BIAS_DELTA(n=2048 min=-0.44452 max=0.066388 mean_abs=0.012088)
+  SMOLGEN_DENSE2[b5]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.44806 max=1.9735 mean_abs=1.0286)
+  SMOLGEN_GLOBAL[b5]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0061284 max=0.0085016 mean_abs=0.0014527)
+  SMOLGEN_GLOBAL[b5]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b6]/shared_act             STATIC                 ACT_PARAMS(r=11.4503 m=-1.13534 zp=141 (a_scale=0.0873338))
+  ATTN_IN[b6]/q_w                    STATIC                 W_SCALES(n=256 min=0.0020527 max=0.0056286 mean_abs=0.0031294); BIAS_DELTA(n=256 min=-0.025534 max=0.020085 mean_abs=0.0077928)
+  ATTN_IN[b6]/k_w                    STATIC                 W_SCALES(n=256 min=0.002079 max=0.0054231 mean_abs=0.003062); BIAS_DELTA(n=256 min=-0.022909 max=0.021282 mean_abs=0.0059684)
+  ATTN_IN[b6]/v_w                    STATIC                 W_SCALES(n=256 min=0.0012391 max=0.0041405 mean_abs=0.002775); BIAS_DELTA(n=256 min=-0.02517 max=0.026049 mean_abs=0.0069999)
+  ATTN_OUT[b6]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0016007 max=0.011417 mean_abs=0.0027064); BIAS_DELTA(n=256 min=-0.024369 max=0.0075696 mean_abs=0.0021807); ACT_PARAMS(r=49.989 m=0.280061 zp=114 (a_scale=0.0200044))
+  FFN_IN[b6]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0015805 max=0.005664 mean_abs=0.0026499); BIAS_DELTA(n=1024 min=-0.011854 max=0.014079 mean_abs=0.0039515); ACT_PARAMS(r=23.6924 m=3.3344 zp=49 (a_scale=0.0422076))
+  FFN_MID[b6]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.53794 max=2.0351 mean_abs=1.0182); W_SCALES(n=256 min=0.002319 max=0.0089677 mean_abs=0.0037183); BIAS_DELTA(n=256 min=-0.010944 max=0.085861 mean_abs=0.0035918); ACT_PARAMS(r=53.0418 m=2.41319 zp=0 (a_scale=0.0188531))
+  SMOLGEN_COMPRESS[b6]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0031021 max=0.0056047 mean_abs=0.0041741); BIAS_DELTA(n=32 min=-0.018062 max=0.026732 mean_abs=0.0084402)
+  SMOLGEN_DENSE1[b6]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0032498 max=0.0080672 mean_abs=0.0048578); BIAS_DELTA(n=256 min=-0.24129 max=0.17434 mean_abs=0.060045)
+  SMOLGEN_DENSE2[b6]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0028826 max=0.028721 mean_abs=0.0050135); BIAS_DELTA(n=2048 min=-0.31774 max=0.062638 mean_abs=0.012526)
+  SMOLGEN_DENSE2[b6]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.45421 max=1.8188 mean_abs=1.0382)
+  SMOLGEN_GLOBAL[b6]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0080913 max=0.0083603 mean_abs=0.0016708)
+  SMOLGEN_GLOBAL[b6]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b7]/shared_act             STATIC                 ACT_PARAMS(r=17.9117 m=3.07061 zp=73 (a_scale=0.0558293))
+  ATTN_IN[b7]/q_w                    STATIC                 W_SCALES(n=256 min=0.0012574 max=0.0050289 mean_abs=0.003037); BIAS_DELTA(n=256 min=-0.022246 max=0.016831 mean_abs=0.0066581)
+  ATTN_IN[b7]/k_w                    STATIC                 W_SCALES(n=256 min=0.0016175 max=0.0045301 mean_abs=0.0029509); BIAS_DELTA(n=256 min=-0.016182 max=0.015711 mean_abs=0.005292)
+  ATTN_IN[b7]/v_w                    STATIC                 W_SCALES(n=256 min=0.0018682 max=0.0050559 mean_abs=0.0030312); BIAS_DELTA(n=256 min=-0.022416 max=0.022289 mean_abs=0.0072936)
+  ATTN_OUT[b7]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018662 max=0.010221 mean_abs=0.0029049); BIAS_DELTA(n=256 min=-0.008377 max=0.020252 mean_abs=0.0026743); ACT_PARAMS(r=52.5518 m=0.171259 zp=119 (a_scale=0.0190288))
+  FFN_IN[b7]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0014996 max=0.0061089 mean_abs=0.0026477); BIAS_DELTA(n=1024 min=-0.012801 max=0.01371 mean_abs=0.0044065); ACT_PARAMS(r=24.434 m=2.45559 zp=68 (a_scale=0.0409265))
+  FFN_MID[b7]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.56623 max=2.0821 mean_abs=1.0183); W_SCALES(n=256 min=0.0025843 max=0.0071082 mean_abs=0.0037879); BIAS_DELTA(n=256 min=-0.011981 max=0.10424 mean_abs=0.0034846); ACT_PARAMS(r=42.5625 m=3.00734 zp=0 (a_scale=0.0234949))
+  SMOLGEN_COMPRESS[b7]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.003058 max=0.0058278 mean_abs=0.0038121); BIAS_DELTA(n=32 min=-0.01827 max=0.016757 mean_abs=0.0093664)
+  SMOLGEN_DENSE1[b7]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0031248 max=0.0097022 mean_abs=0.005248); BIAS_DELTA(n=256 min=-0.21603 max=0.18558 mean_abs=0.057737)
+  SMOLGEN_DENSE2[b7]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.002693 max=0.033909 mean_abs=0.005268); BIAS_DELTA(n=2048 min=-0.20487 max=0.052873 mean_abs=0.012994)
+  SMOLGEN_DENSE2[b7]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.41695 max=2.0077 mean_abs=1.0517)
+  SMOLGEN_GLOBAL[b7]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.012338 max=0.014645 mean_abs=0.0021017)
+  SMOLGEN_GLOBAL[b7]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b8]/shared_act             STATIC                 ACT_PARAMS(r=16.7395 m=4.71939 zp=49 (a_scale=0.059739))
+  ATTN_IN[b8]/q_w                    STATIC                 W_SCALES(n=256 min=0.0017814 max=0.0046354 mean_abs=0.0032654); BIAS_DELTA(n=256 min=-0.025214 max=0.024055 mean_abs=0.0091966)
+  ATTN_IN[b8]/k_w                    STATIC                 W_SCALES(n=256 min=0.0017696 max=0.0052299 mean_abs=0.0030568); BIAS_DELTA(n=256 min=-0.023254 max=0.018887 mean_abs=0.0067369)
+  ATTN_IN[b8]/v_w                    STATIC                 W_SCALES(n=256 min=0.0018794 max=0.0052102 mean_abs=0.0030515); BIAS_DELTA(n=256 min=-0.026821 max=0.023309 mean_abs=0.0088074)
+  ATTN_OUT[b8]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018694 max=0.0064936 mean_abs=0.0029185); BIAS_DELTA(n=256 min=-0.0096672 max=0.03856 mean_abs=0.0031371); ACT_PARAMS(r=41.8588 m=-0.907815 zp=166 (a_scale=0.0238899))
+  FFN_IN[b8]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0013973 max=0.0059763 mean_abs=0.0027149); BIAS_DELTA(n=1024 min=-0.012297 max=0.019873 mean_abs=0.0050241); ACT_PARAMS(r=20.8422 m=2.68686 zp=72 (a_scale=0.0479796))
+  FFN_MID[b8]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.5488 max=1.9826 mean_abs=1.0196); W_SCALES(n=256 min=0.0025498 max=0.0081003 mean_abs=0.0041177); BIAS_DELTA(n=256 min=-0.052129 max=0.17449 mean_abs=0.006268); ACT_PARAMS(r=25.9176 m=4.93873 zp=0 (a_scale=0.0385838))
+  SMOLGEN_COMPRESS[b8]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0028327 max=0.0046524 mean_abs=0.0036284); BIAS_DELTA(n=32 min=-0.020012 max=0.017901 mean_abs=0.011154)
+  SMOLGEN_DENSE1[b8]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0030511 max=0.0084789 mean_abs=0.004991); BIAS_DELTA(n=256 min=-0.2417 max=0.17261 mean_abs=0.061319)
+  SMOLGEN_DENSE2[b8]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0024453 max=0.037619 mean_abs=0.0047277); BIAS_DELTA(n=2048 min=-0.53701 max=0.067164 mean_abs=0.011394)
+  SMOLGEN_DENSE2[b8]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.49619 max=2.1796 mean_abs=1.028)
+  SMOLGEN_GLOBAL[b8]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0075684 max=0.0087544 mean_abs=0.0015921)
+  SMOLGEN_GLOBAL[b8]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b9]/shared_act             STATIC                 ACT_PARAMS(r=24.0967 m=1.36948 zp=95 (a_scale=0.0414995))
+  ATTN_IN[b9]/q_w                    STATIC                 W_SCALES(n=256 min=0.0016521 max=0.0050159 mean_abs=0.0030883); BIAS_DELTA(n=256 min=-0.015279 max=0.01742 mean_abs=0.0044713)
+  ATTN_IN[b9]/k_w                    STATIC                 W_SCALES(n=256 min=0.0017046 max=0.0048828 mean_abs=0.0030504); BIAS_DELTA(n=256 min=-0.015474 max=0.012889 mean_abs=0.0047731)
+  ATTN_IN[b9]/v_w                    STATIC                 W_SCALES(n=256 min=0.0023759 max=0.0054741 mean_abs=0.0035983); BIAS_DELTA(n=256 min=-0.016206 max=0.014637 mean_abs=0.0055722)
+  ATTN_OUT[b9]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0022929 max=0.0065288 mean_abs=0.0033897); BIAS_DELTA(n=256 min=-0.017109 max=0.016873 mean_abs=0.005066); ACT_PARAMS(r=24.7327 m=1.33427 zp=95 (a_scale=0.0404324))
+  FFN_IN[b9]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0013315 max=0.0076534 mean_abs=0.0031238); BIAS_DELTA(n=1024 min=-0.028125 max=0.049353 mean_abs=0.0081598); ACT_PARAMS(r=12.3867 m=1.5339 zp=109 (a_scale=0.0807314))
+  FFN_MID[b9]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.2936 max=2.5242 mean_abs=1.043); W_SCALES(n=256 min=0.0019832 max=0.0094222 mean_abs=0.0047688); BIAS_DELTA(n=256 min=-0.22783 max=0.18739 mean_abs=0.037611); ACT_PARAMS(r=4.68697 m=27.3097 zp=0 (a_scale=0.213357))
+  SMOLGEN_COMPRESS[b9]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0026355 max=0.0046195 mean_abs=0.0034962); BIAS_DELTA(n=32 min=-0.012338 max=0.0063894 mean_abs=0.0038884)
+  SMOLGEN_DENSE1[b9]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0031655 max=0.014442 mean_abs=0.0053436); BIAS_DELTA(n=256 min=-0.22366 max=0.18088 mean_abs=0.05333)
+  SMOLGEN_DENSE2[b9]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0019096 max=0.035247 mean_abs=0.0043626); BIAS_DELTA(n=2048 min=-0.56036 max=0.040226 mean_abs=0.011654)
+  SMOLGEN_DENSE2[b9]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.50919 max=1.879 mean_abs=1.0191)
+  SMOLGEN_GLOBAL[b9]/smolgen_w       DYNAMIC_ACT            BIAS_DELTA(n=4096 min=-0.0074531 max=0.007184 mean_abs=0.0014364)
+  SMOLGEN_GLOBAL[b9]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  SMOLGEN_GLOBAL[shared]/smolgen_w   DYNAMIC_ACT            W_SCALES(n=4096 min=0.0021538 max=0.0090495 mean_abs=0.0052476)
+
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t1_p1_dyn_final.qcal --sites
+================================================================================
+File               : qcal-v2\t1_p1_dyn_final.qcal (452,608 bytes)
+File SHA-256       : c2f79284b53ec33512278db2fa2117b74f78daed1ddeffef9525c3f9cbcbf529
+Format             : QCALv2 (format_version=2)
+Architecture       : transformer
+Recipe ID          : t1-p1-dyn-final
+Calibration summary: sites=100 dynamic=40
+Tiers mask         : 0x11 (TIER1_W8A8, FULL_INT8_SITES)
+Source proto SHA256: 6ad1b1ceae674911a7fe5a0b3369d0bc5b1f68e655fbc8b302ebb4e9feb34bc0
+Source file SHA256 : bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406
+Counts             : 100 sites, 241 sections, header=366 B (payload@368), payload=452,240 B
+Integrity          : OK (CRC32=e5e5efc9)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_ACT_PARAMS         40            480
+  TAG_BIAS_DELTA         80        184,320
+  TAG_SMOOTH_S           30         61,440
+  TAG_W_SCALES           91        201,984
+
+Sites (121 groups)
+  Site                               Flags                  Tags & Summary
+  ---------------------------------- ---------------------- --------------------------------------------------
+  ATTN_IN[b0]/shared_act             STATIC                 ACT_PARAMS(r=212.475 m=0.136487 zp=99 (a_scale=0.00470645))
+  ATTN_IN[b0]/q_w                    STATIC                 W_SCALES(n=256 min=0.002697 max=0.011376 mean_abs=0.0046344); BIAS_DELTA(n=256 min=-0.0020521 max=0.0024184 mean_abs=0.00068708)
+  ATTN_IN[b0]/k_w                    STATIC                 W_SCALES(n=256 min=0.0023552 max=0.012131 mean_abs=0.0052465); BIAS_DELTA(n=256 min=-0.0026047 max=0.0026626 mean_abs=0.00070888)
+  ATTN_IN[b0]/v_w                    STATIC                 W_SCALES(n=256 min=0.0024261 max=0.011157 mean_abs=0.0051521); BIAS_DELTA(n=256 min=-0.003049 max=0.0026461 mean_abs=0.00080666)
+  ATTN_OUT[b0]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.00087869 max=0.0068815 mean_abs=0.0039133); BIAS_DELTA(n=256 min=-0.00095672 max=0.00085659 mean_abs=0.00026253); ACT_PARAMS(r=397.405 m=0.0201306 zp=120 (a_scale=0.00251633))
+  FFN_IN[b0]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016757 max=0.013455 mean_abs=0.0036763); BIAS_DELTA(n=1024 min=-0.084058 max=0.082275 mean_abs=0.013382); ACT_PARAMS(r=10.4239 m=9.20959 zp=32 (a_scale=0.0959333))
+  FFN_MID[b0]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.23888 max=2.2631 mean_abs=1.0365); W_SCALES(n=256 min=0.0028113 max=0.012332 mean_abs=0.0049148); BIAS_DELTA(n=256 min=-0.18762 max=0.086671 mean_abs=0.022432); ACT_PARAMS(r=6.3728 m=20.0853 zp=0 (a_scale=0.156917))
+  SMOLGEN_COMPRESS[b0]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0025383 max=0.0089785 mean_abs=0.0045284)
+  SMOLGEN_DENSE1[b0]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0034555 max=0.01549 mean_abs=0.0048144); BIAS_DELTA(n=256 min=-0.071552 max=0.04077 mean_abs=0.014178)
+  SMOLGEN_DENSE2[b0]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0026182 max=0.04582 mean_abs=0.0043765); BIAS_DELTA(n=2048 min=-0.028505 max=0.029183 mean_abs=0.0064502)
+  SMOLGEN_DENSE2[b0]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.52545 max=1.8806 mean_abs=1.0248)
+  SMOLGEN_GLOBAL[b0]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b1]/shared_act             STATIC                 ACT_PARAMS(r=21.7104 m=1.88849 zp=87 (a_scale=0.0460608))
+  ATTN_IN[b1]/q_w                    STATIC                 W_SCALES(n=256 min=0.0013273 max=0.0050983 mean_abs=0.0027668); BIAS_DELTA(n=256 min=-0.010491 max=0.0095511 mean_abs=0.0036057)
+  ATTN_IN[b1]/k_w                    STATIC                 W_SCALES(n=256 min=0.0018102 max=0.0045991 mean_abs=0.0029117); BIAS_DELTA(n=256 min=-0.0097554 max=0.008226 mean_abs=0.0033726)
+  ATTN_IN[b1]/v_w                    STATIC                 W_SCALES(n=256 min=0.0023258 max=0.0070598 mean_abs=0.0039813); BIAS_DELTA(n=256 min=-0.015769 max=0.01643 mean_abs=0.0056389)
+  ATTN_OUT[b1]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0019499 max=0.012025 mean_abs=0.003638); BIAS_DELTA(n=256 min=-0.015658 max=0.029138 mean_abs=0.0048956); ACT_PARAMS(r=56.3286 m=-0.248542 zp=142 (a_scale=0.017753))
+  FFN_IN[b1]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0015181 max=0.0063186 mean_abs=0.0027723); BIAS_DELTA(n=1024 min=-0.032729 max=0.022342 mean_abs=0.0065267); ACT_PARAMS(r=14.8397 m=5.25619 zp=50 (a_scale=0.067387))
+  FFN_MID[b1]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.42474 max=1.9773 mean_abs=1.0212); W_SCALES(n=256 min=0.002775 max=0.011953 mean_abs=0.0040433); BIAS_DELTA(n=256 min=-0.01503 max=0.022791 mean_abs=0.0037884); ACT_PARAMS(r=21.2957 m=6.01059 zp=0 (a_scale=0.0469578))
+  SMOLGEN_COMPRESS[b1]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0030973 max=0.0051744 mean_abs=0.0040162)
+  SMOLGEN_DENSE1[b1]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0036037 max=0.016917 mean_abs=0.0060778); BIAS_DELTA(n=256 min=-0.2565 max=0.27546 mean_abs=0.066702)
+  SMOLGEN_DENSE2[b1]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0019241 max=0.03799 mean_abs=0.0051671); BIAS_DELTA(n=2048 min=-0.05407 max=0.21362 mean_abs=0.011683)
+  SMOLGEN_DENSE2[b1]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.32536 max=1.8506 mean_abs=1.0544)
+  SMOLGEN_GLOBAL[b1]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b2]/shared_act             STATIC                 ACT_PARAMS(r=13.6704 m=0.146302 zp=126 (a_scale=0.0731509))
+  ATTN_IN[b2]/q_w                    STATIC                 W_SCALES(n=256 min=0.0017979 max=0.0042611 mean_abs=0.0028416); BIAS_DELTA(n=256 min=-0.015385 max=0.013512 mean_abs=0.0056765)
+  ATTN_IN[b2]/k_w                    STATIC                 W_SCALES(n=256 min=0.0018802 max=0.0044933 mean_abs=0.0027994); BIAS_DELTA(n=256 min=-0.013843 max=0.01288 mean_abs=0.0047114)
+  ATTN_IN[b2]/v_w                    STATIC                 W_SCALES(n=256 min=0.0021956 max=0.0050822 mean_abs=0.0033133); BIAS_DELTA(n=256 min=-0.016338 max=0.016226 mean_abs=0.0063558)
+  ATTN_OUT[b2]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.00211 max=0.0070685 mean_abs=0.0030256); BIAS_DELTA(n=256 min=-0.010261 max=0.0086003 mean_abs=0.0024317); ACT_PARAMS(r=42.4069 m=1.06115 zp=83 (a_scale=0.0235811))
+  FFN_IN[b2]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016558 max=0.0059612 mean_abs=0.0027307); BIAS_DELTA(n=1024 min=-0.020228 max=0.024017 mean_abs=0.0058302); ACT_PARAMS(r=13.7229 m=3.42494 zp=81 (a_scale=0.0728711))
+  FFN_MID[b2]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.43054 max=2.2356 mean_abs=1.0195); W_SCALES(n=256 min=0.0023185 max=0.010518 mean_abs=0.0040044); BIAS_DELTA(n=256 min=-0.03661 max=0.019169 mean_abs=0.0044382); ACT_PARAMS(r=22.5072 m=5.68706 zp=0 (a_scale=0.0444301))
+  SMOLGEN_COMPRESS[b2]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0033339 max=0.0052159 mean_abs=0.0039338)
+  SMOLGEN_DENSE1[b2]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0034825 max=0.016213 mean_abs=0.005458); BIAS_DELTA(n=256 min=-0.53404 max=0.76414 mean_abs=0.10012)
+  SMOLGEN_DENSE2[b2]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0025229 max=0.024061 mean_abs=0.0057458); BIAS_DELTA(n=2048 min=-0.11192 max=0.062013 mean_abs=0.0093584)
+  SMOLGEN_DENSE2[b2]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.50616 max=2.7991 mean_abs=1.0324)
+  SMOLGEN_GLOBAL[b2]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b3]/shared_act             STATIC                 ACT_PARAMS(r=19.5358 m=-0.665446 zp=141 (a_scale=0.0511881))
+  ATTN_IN[b3]/q_w                    STATIC                 W_SCALES(n=256 min=0.0015193 max=0.0065234 mean_abs=0.0029247); BIAS_DELTA(n=256 min=-0.0091092 max=0.010759 mean_abs=0.0029672)
+  ATTN_IN[b3]/k_w                    STATIC                 W_SCALES(n=256 min=0.0018997 max=0.0057252 mean_abs=0.0029794); BIAS_DELTA(n=256 min=-0.010831 max=0.0089824 mean_abs=0.0027139)
+  ATTN_IN[b3]/v_w                    STATIC                 W_SCALES(n=256 min=0.0013442 max=0.005195 mean_abs=0.0031165); BIAS_DELTA(n=256 min=-0.012785 max=0.010099 mean_abs=0.0031282)
+  ATTN_OUT[b3]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018238 max=0.016598 mean_abs=0.0030105); BIAS_DELTA(n=256 min=-0.0086173 max=0.010838 mean_abs=0.0027599); ACT_PARAMS(r=45.6602 m=0.219009 zp=118 (a_scale=0.0219009))
+  FFN_IN[b3]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0017766 max=0.0068068 mean_abs=0.0028597); BIAS_DELTA(n=1024 min=-0.0132 max=0.017049 mean_abs=0.0039638); ACT_PARAMS(r=23.624 m=2.62445 zp=66 (a_scale=0.0423299))
+  FFN_MID[b3]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.49867 max=2.0077 mean_abs=1.0196); W_SCALES(n=256 min=0.0028545 max=0.0092485 mean_abs=0.0041138); BIAS_DELTA(n=256 min=-0.009811 max=0.057174 mean_abs=0.0028539); ACT_PARAMS(r=62.1497 m=2.05954 zp=0 (a_scale=0.0160902))
+  SMOLGEN_COMPRESS[b3]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0022347 max=0.0043318 mean_abs=0.003044)
+  SMOLGEN_DENSE1[b3]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0023041 max=0.0095209 mean_abs=0.0048176); BIAS_DELTA(n=256 min=-0.24613 max=0.19428 mean_abs=0.053484)
+  SMOLGEN_DENSE2[b3]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0025389 max=0.021544 mean_abs=0.0053787); BIAS_DELTA(n=2048 min=-0.10746 max=0.087738 mean_abs=0.013068)
+  SMOLGEN_DENSE2[b3]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.46334 max=2.2518 mean_abs=1.0416)
+  SMOLGEN_GLOBAL[b3]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b4]/shared_act             STATIC                 ACT_PARAMS(r=13.3143 m=-0.901287 zp=140 (a_scale=0.0751072))
+  ATTN_IN[b4]/q_w                    STATIC                 W_SCALES(n=256 min=0.0015076 max=0.0046546 mean_abs=0.0029589); BIAS_DELTA(n=256 min=-0.016652 max=0.015333 mean_abs=0.005369)
+  ATTN_IN[b4]/k_w                    STATIC                 W_SCALES(n=256 min=0.002006 max=0.004341 mean_abs=0.0028444); BIAS_DELTA(n=256 min=-0.018762 max=0.01635 mean_abs=0.0050957)
+  ATTN_IN[b4]/v_w                    STATIC                 W_SCALES(n=256 min=0.0019281 max=0.0063537 mean_abs=0.0030712); BIAS_DELTA(n=256 min=-0.02053 max=0.019232 mean_abs=0.0065156)
+  ATTN_OUT[b4]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018657 max=0.016831 mean_abs=0.0026612); BIAS_DELTA(n=256 min=-0.016382 max=0.007357 mean_abs=0.0025306); ACT_PARAMS(r=52.6039 m=0.13307 zp=121 (a_scale=0.01901))
+  FFN_IN[b4]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016356 max=0.0054239 mean_abs=0.0028002); BIAS_DELTA(n=1024 min=-0.012948 max=0.013655 mean_abs=0.0041917); ACT_PARAMS(r=21.1127 m=3.12608 zp=62 (a_scale=0.0473648))
+  FFN_MID[b4]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.56822 max=2.0709 mean_abs=1.0216); W_SCALES(n=256 min=0.0024386 max=0.010921 mean_abs=0.004025); BIAS_DELTA(n=256 min=-0.03726 max=0.027018 mean_abs=0.0030432); ACT_PARAMS(r=52.4413 m=2.44082 zp=0 (a_scale=0.0190689))
+  SMOLGEN_COMPRESS[b4]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0027698 max=0.0053373 mean_abs=0.0039673)
+  SMOLGEN_DENSE1[b4]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0035879 max=0.013305 mean_abs=0.0050814); BIAS_DELTA(n=256 min=-0.74391 max=0.4968 mean_abs=0.095926)
+  SMOLGEN_DENSE2[b4]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0025827 max=0.027153 mean_abs=0.004752); BIAS_DELTA(n=2048 min=-0.30129 max=0.043284 mean_abs=0.010275)
+  SMOLGEN_DENSE2[b4]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.40987 max=2.2024 mean_abs=1.021)
+  SMOLGEN_GLOBAL[b4]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b5]/shared_act             STATIC                 ACT_PARAMS(r=15.3813 m=-1.95043 zp=158 (a_scale=0.0650142))
+  ATTN_IN[b5]/q_w                    STATIC                 W_SCALES(n=256 min=0.0019579 max=0.0047354 mean_abs=0.0031059); BIAS_DELTA(n=256 min=-0.015863 max=0.019278 mean_abs=0.0050344)
+  ATTN_IN[b5]/k_w                    STATIC                 W_SCALES(n=256 min=0.0016981 max=0.0050917 mean_abs=0.0029413); BIAS_DELTA(n=256 min=-0.015744 max=0.016127 mean_abs=0.0046086)
+  ATTN_IN[b5]/v_w                    STATIC                 W_SCALES(n=256 min=0.0021778 max=0.0062319 mean_abs=0.003225); BIAS_DELTA(n=256 min=-0.016267 max=0.020106 mean_abs=0.0053417)
+  ATTN_OUT[b5]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.001508 max=0.019952 mean_abs=0.0028353); BIAS_DELTA(n=256 min=-0.022292 max=0.0075193 mean_abs=0.0026344); ACT_PARAMS(r=47.2388 m=0.740916 zp=93 (a_scale=0.021169))
+  FFN_IN[b5]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0016756 max=0.0058044 mean_abs=0.0028415); BIAS_DELTA(n=1024 min=-0.012252 max=0.010802 mean_abs=0.003422); ACT_PARAMS(r=28.3001 m=2.54417 zp=56 (a_scale=0.0353356))
+  FFN_MID[b5]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.45463 max=1.8516 mean_abs=1.0186); W_SCALES(n=256 min=0.0023279 max=0.0084719 mean_abs=0.0040657); BIAS_DELTA(n=256 min=-0.022676 max=0.035334 mean_abs=0.0019471); ACT_PARAMS(r=71.4187 m=1.79225 zp=0 (a_scale=0.0140019))
+  SMOLGEN_COMPRESS[b5]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0024339 max=0.0046381 mean_abs=0.0032689)
+  SMOLGEN_DENSE1[b5]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0035132 max=0.0148 mean_abs=0.0052646); BIAS_DELTA(n=256 min=-0.25379 max=0.7566 mean_abs=0.075698)
+  SMOLGEN_DENSE2[b5]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0020925 max=0.028206 mean_abs=0.0051053); BIAS_DELTA(n=2048 min=-0.42013 max=0.063554 mean_abs=0.011813)
+  SMOLGEN_DENSE2[b5]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.44806 max=1.9735 mean_abs=1.0286)
+  SMOLGEN_GLOBAL[b5]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b6]/shared_act             STATIC                 ACT_PARAMS(r=11.4503 m=-1.13534 zp=141 (a_scale=0.0873338))
+  ATTN_IN[b6]/q_w                    STATIC                 W_SCALES(n=256 min=0.0020527 max=0.0056286 mean_abs=0.0031294); BIAS_DELTA(n=256 min=-0.025307 max=0.019807 mean_abs=0.0077676)
+  ATTN_IN[b6]/k_w                    STATIC                 W_SCALES(n=256 min=0.002079 max=0.0054231 mean_abs=0.003062); BIAS_DELTA(n=256 min=-0.022751 max=0.020851 mean_abs=0.0059836)
+  ATTN_IN[b6]/v_w                    STATIC                 W_SCALES(n=256 min=0.0012391 max=0.0041405 mean_abs=0.002775); BIAS_DELTA(n=256 min=-0.025449 max=0.026549 mean_abs=0.0070041)
+  ATTN_OUT[b6]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0016007 max=0.011417 mean_abs=0.0027064); BIAS_DELTA(n=256 min=-0.015015 max=0.0067873 mean_abs=0.0021225); ACT_PARAMS(r=49.989 m=0.280061 zp=114 (a_scale=0.0200044))
+  FFN_IN[b6]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0015805 max=0.005664 mean_abs=0.0026499); BIAS_DELTA(n=1024 min=-0.012208 max=0.013699 mean_abs=0.0039342); ACT_PARAMS(r=23.6924 m=3.3344 zp=49 (a_scale=0.0422076))
+  FFN_MID[b6]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.53794 max=2.0351 mean_abs=1.0182); W_SCALES(n=256 min=0.002319 max=0.0089677 mean_abs=0.0037183); BIAS_DELTA(n=256 min=-0.011298 max=0.065675 mean_abs=0.0034221); ACT_PARAMS(r=53.0418 m=2.41319 zp=0 (a_scale=0.0188531))
+  SMOLGEN_COMPRESS[b6]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0031021 max=0.0056047 mean_abs=0.0041741)
+  SMOLGEN_DENSE1[b6]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0032498 max=0.0080672 mean_abs=0.0048578); BIAS_DELTA(n=256 min=-0.65396 max=0.4053 mean_abs=0.11538)
+  SMOLGEN_DENSE2[b6]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0028826 max=0.028721 mean_abs=0.0050135); BIAS_DELTA(n=2048 min=-0.2551 max=0.058528 mean_abs=0.012522)
+  SMOLGEN_DENSE2[b6]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.45421 max=1.8188 mean_abs=1.0382)
+  SMOLGEN_GLOBAL[b6]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b7]/shared_act             STATIC                 ACT_PARAMS(r=17.9117 m=3.07061 zp=73 (a_scale=0.0558293))
+  ATTN_IN[b7]/q_w                    STATIC                 W_SCALES(n=256 min=0.0012574 max=0.0050289 mean_abs=0.003037); BIAS_DELTA(n=256 min=-0.02261 max=0.016904 mean_abs=0.0066829)
+  ATTN_IN[b7]/k_w                    STATIC                 W_SCALES(n=256 min=0.0016175 max=0.0045301 mean_abs=0.0029509); BIAS_DELTA(n=256 min=-0.016506 max=0.016661 mean_abs=0.0052195)
+  ATTN_IN[b7]/v_w                    STATIC                 W_SCALES(n=256 min=0.0018682 max=0.0050559 mean_abs=0.0030312); BIAS_DELTA(n=256 min=-0.022521 max=0.022629 mean_abs=0.0072686)
+  ATTN_OUT[b7]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018662 max=0.010221 mean_abs=0.0029049); BIAS_DELTA(n=256 min=-0.0074582 max=0.016348 mean_abs=0.0025615); ACT_PARAMS(r=52.5518 m=0.171259 zp=119 (a_scale=0.0190288))
+  FFN_IN[b7]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0014996 max=0.0061089 mean_abs=0.0026477); BIAS_DELTA(n=1024 min=-0.012916 max=0.014002 mean_abs=0.004417); ACT_PARAMS(r=24.434 m=2.45559 zp=68 (a_scale=0.0409265))
+  FFN_MID[b7]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.56623 max=2.0821 mean_abs=1.0183); W_SCALES(n=256 min=0.0025843 max=0.0071082 mean_abs=0.0037879); BIAS_DELTA(n=256 min=-0.010745 max=0.087668 mean_abs=0.0032342); ACT_PARAMS(r=42.5624 m=3.00735 zp=0 (a_scale=0.0234949))
+  SMOLGEN_COMPRESS[b7]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.003058 max=0.0058278 mean_abs=0.0038121)
+  SMOLGEN_DENSE1[b7]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0031248 max=0.0097022 mean_abs=0.005248); BIAS_DELTA(n=256 min=-0.33383 max=0.85272 mean_abs=0.1042)
+  SMOLGEN_DENSE2[b7]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.002693 max=0.033909 mean_abs=0.005268); BIAS_DELTA(n=2048 min=-0.26636 max=0.055127 mean_abs=0.013488)
+  SMOLGEN_DENSE2[b7]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.41695 max=2.0077 mean_abs=1.0517)
+  SMOLGEN_GLOBAL[b7]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b8]/shared_act             STATIC                 ACT_PARAMS(r=16.7395 m=4.71939 zp=49 (a_scale=0.0597391))
+  ATTN_IN[b8]/q_w                    STATIC                 W_SCALES(n=256 min=0.0017814 max=0.0046354 mean_abs=0.0032654); BIAS_DELTA(n=256 min=-0.024657 max=0.023642 mean_abs=0.0091956)
+  ATTN_IN[b8]/k_w                    STATIC                 W_SCALES(n=256 min=0.0017696 max=0.0052299 mean_abs=0.0030568); BIAS_DELTA(n=256 min=-0.022782 max=0.018598 mean_abs=0.0066282)
+  ATTN_IN[b8]/v_w                    STATIC                 W_SCALES(n=256 min=0.0018794 max=0.0052102 mean_abs=0.0030515); BIAS_DELTA(n=256 min=-0.02707 max=0.02234 mean_abs=0.0088232)
+  ATTN_OUT[b8]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0018694 max=0.0064936 mean_abs=0.0029185); BIAS_DELTA(n=256 min=-0.0090025 max=0.028073 mean_abs=0.0029391); ACT_PARAMS(r=41.8588 m=-0.907815 zp=166 (a_scale=0.0238899))
+  FFN_IN[b8]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0013973 max=0.0059763 mean_abs=0.0027149); BIAS_DELTA(n=1024 min=-0.012847 max=0.019797 mean_abs=0.0050176); ACT_PARAMS(r=20.8422 m=2.68686 zp=72 (a_scale=0.0479796))
+  FFN_MID[b8]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.5488 max=1.9826 mean_abs=1.0196); W_SCALES(n=256 min=0.0025498 max=0.0081003 mean_abs=0.0041177); BIAS_DELTA(n=256 min=-0.041493 max=0.14436 mean_abs=0.0054496); ACT_PARAMS(r=25.9176 m=4.93873 zp=0 (a_scale=0.0385838))
+  SMOLGEN_COMPRESS[b8]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0028327 max=0.0046524 mean_abs=0.0036284)
+  SMOLGEN_DENSE1[b8]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0030511 max=0.0084789 mean_abs=0.004991); BIAS_DELTA(n=256 min=-0.43777 max=0.56272 mean_abs=0.13017)
+  SMOLGEN_DENSE2[b8]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0024453 max=0.037619 mean_abs=0.0047277); BIAS_DELTA(n=2048 min=-0.4302 max=0.065877 mean_abs=0.01073)
+  SMOLGEN_DENSE2[b8]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.49619 max=2.1796 mean_abs=1.028)
+  SMOLGEN_GLOBAL[b8]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  ATTN_IN[b9]/shared_act             STATIC                 ACT_PARAMS(r=24.0967 m=1.36948 zp=95 (a_scale=0.0414995))
+  ATTN_IN[b9]/q_w                    STATIC                 W_SCALES(n=256 min=0.0016521 max=0.0050159 mean_abs=0.0030883); BIAS_DELTA(n=256 min=-0.015046 max=0.016644 mean_abs=0.0044258)
+  ATTN_IN[b9]/k_w                    STATIC                 W_SCALES(n=256 min=0.0017046 max=0.0048828 mean_abs=0.0030504); BIAS_DELTA(n=256 min=-0.014121 max=0.012836 mean_abs=0.0044104)
+  ATTN_IN[b9]/v_w                    STATIC                 W_SCALES(n=256 min=0.0023759 max=0.0054741 mean_abs=0.0035983); BIAS_DELTA(n=256 min=-0.015104 max=0.014657 mean_abs=0.0055514)
+  ATTN_OUT[b9]/mha.dense_w           STATIC                 W_SCALES(n=256 min=0.0022929 max=0.0065288 mean_abs=0.0033897); BIAS_DELTA(n=256 min=-0.014471 max=0.017604 mean_abs=0.0044351); ACT_PARAMS(r=24.7327 m=1.33427 zp=95 (a_scale=0.0404324))
+  FFN_IN[b9]/ffn.dense1_w            STATIC                 W_SCALES(n=1024 min=0.0013315 max=0.0076534 mean_abs=0.0031238); BIAS_DELTA(n=1024 min=-0.03095 max=0.040807 mean_abs=0.007721); ACT_PARAMS(r=12.3867 m=1.5339 zp=109 (a_scale=0.0807315))
+  FFN_MID[b9]/ffn.dense2_w           STATIC                 SMOOTH_S(n=1024 min=0.2936 max=2.5242 mean_abs=1.043); W_SCALES(n=256 min=0.0019832 max=0.0094222 mean_abs=0.0047688); BIAS_DELTA(n=256 min=-0.26131 max=0.21881 mean_abs=0.037633); ACT_PARAMS(r=4.68697 m=27.3098 zp=0 (a_scale=0.213357))
+  SMOLGEN_COMPRESS[b9]/smolgen.compress DYNAMIC_ACT            W_SCALES(n=32 min=0.0026355 max=0.0046195 mean_abs=0.0034962)
+  SMOLGEN_DENSE1[b9]/smolgen.dense1_w DYNAMIC_ACT            W_SCALES(n=256 min=0.0031655 max=0.014442 mean_abs=0.0053436); BIAS_DELTA(n=256 min=-0.30403 max=0.34655 mean_abs=0.069281)
+  SMOLGEN_DENSE2[b9]/smolgen.dense2_w DYNAMIC_ACT            W_SCALES(n=2048 min=0.0019096 max=0.035247 mean_abs=0.0043626); BIAS_DELTA(n=2048 min=-0.47279 max=0.041403 mean_abs=0.010175)
+  SMOLGEN_DENSE2[b9]/ln1_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.50919 max=1.879 mean_abs=1.0191)
+  SMOLGEN_GLOBAL[b9]/ln2_smooth      LN_SMOOTH              SMOOTH_S(n=256 min=0.72205 max=2.1405 mean_abs=1.0116)
+  SMOLGEN_GLOBAL[shared]/smolgen_w   DYNAMIC_ACT            W_SCALES(n=4096 min=0.0021538 max=0.0090495 mean_abs=0.0052476)
+
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t79_p2_dyn_fix.qcal --sites
+================================================================================
+File               : qcal-v2\t79_p2_dyn_fix.qcal (53,064 bytes)
+File SHA-256       : 6f019db02be1395595e40b4580734f071b4a6029c3273acb6ec64aecb2549680
+Format             : QCALv2 (format_version=2)
+Architecture       : resnet
+Recipe ID          : qcalv2-wave1
+Calibration summary: sites=33 dynamic=3
+Tiers mask         : 0x11 (TIER1_W8A8, FULL_INT8_SITES)
+Source proto SHA256: f404e156ceb2882470fd8c032b8754af0fa0b71168328912eaef14671a256e34
+Source file SHA256 : b1c7047582a8ad37620849bf328935cb46f2ccbbecb7f2696c30c6b913ed690d
+Counts             : 33 sites, 96 sections, header=353 B (payload@360), payload=52,704 B
+Integrity          : OK (CRC32=fb1a84a4)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_ACT_PARAMS         30            360
+  TAG_BIAS_DELTA         33         25,344
+  TAG_W_SCALES           33         25,344
+
+Sites (33 groups)
+  Site                               Flags                  Tags & Summary
+  ---------------------------------- ---------------------- --------------------------------------------------
+  RESIDUAL_CONV1[b0]/res.conv1       STATIC                 W_SCALES(n=192 min=0.0010954 max=0.010744 mean_abs=0.0038732); BIAS_DELTA(n=192 min=-0.078694 max=0.030262 mean_abs=0.0077214); ACT_PARAMS(r=30.9443 m=3.81331 zp=10 (a_scale=0.0323161))
+  RESIDUAL_CONV2[b0]/res.conv2       STATIC                 W_SCALES(n=192 min=0.0015933 max=0.05734 mean_abs=0.0094103); BIAS_DELTA(n=192 min=-0.12033 max=0.13492 mean_abs=0.015807); ACT_PARAMS(r=48.8015 m=2.3155 zp=15 (a_scale=0.0204912))
+  ATTN_POL_EMB[b0]/ip_pol_w          DYNAMIC_ACT            W_SCALES(n=192 min=0.0004493 max=0.0049575 mean_abs=0.0014517); BIAS_DELTA(n=192 min=-0.016453 max=0.012564 mean_abs=0.0022551)
+  ATTN_POL_QK[b0]/ip2_pol_w(Q)       DYNAMIC_ACT            W_SCALES(n=192 min=0.0012066 max=0.0041597 mean_abs=0.0024123); BIAS_DELTA(n=192 min=-0.014487 max=0.012278 mean_abs=0.0036171)
+  ATTN_POL_QK[b0]/ip3_pol_w(K)       DYNAMIC_ACT            W_SCALES(n=192 min=0.0012226 max=0.0062032 mean_abs=0.0027321); BIAS_DELTA(n=192 min=-0.015538 max=0.020027 mean_abs=0.0042893)
+  RESIDUAL_CONV1[b1]/res.conv1       STATIC                 W_SCALES(n=192 min=0.0012262 max=0.011842 mean_abs=0.0042145); BIAS_DELTA(n=192 min=-0.02904 max=0.031773 mean_abs=0.008181); ACT_PARAMS(r=25.917 m=4.63016 zp=8 (a_scale=0.0385847))
+  RESIDUAL_CONV2[b1]/res.conv2       STATIC                 W_SCALES(n=192 min=0.00041793 max=0.014753 mean_abs=0.0045351); BIAS_DELTA(n=192 min=-0.036686 max=0.036993 mean_abs=0.0080565); ACT_PARAMS(r=32.7471 m=3.60338 zp=10 (a_scale=0.0305371))
+  RESIDUAL_CONV1[b2]/res.conv1       STATIC                 W_SCALES(n=192 min=0.0008668 max=0.0060195 mean_abs=0.0029154); BIAS_DELTA(n=192 min=-0.030957 max=0.041899 mean_abs=0.0073279); ACT_PARAMS(r=20.1397 m=6.05769 zp=6 (a_scale=0.0496532))
+  RESIDUAL_CONV2[b2]/res.conv2       STATIC                 W_SCALES(n=192 min=0.0007573 max=0.025526 mean_abs=0.0081641); BIAS_DELTA(n=192 min=-0.057131 max=0.057147 mean_abs=0.010078); ACT_PARAMS(r=53.7847 m=2.06378 zp=17 (a_scale=0.0185926))
+  RESIDUAL_CONV1[b3]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00095093 max=0.0073767 mean_abs=0.0035091); BIAS_DELTA(n=192 min=-0.031918 max=0.046546 mean_abs=0.0086743); ACT_PARAMS(r=18.0113 m=6.77353 zp=6 (a_scale=0.0555208))
+  RESIDUAL_CONV2[b3]/res.conv2       STATIC                 W_SCALES(n=192 min=0.00052379 max=0.019327 mean_abs=0.0064681); BIAS_DELTA(n=192 min=-0.059116 max=0.049479 mean_abs=0.010781); ACT_PARAMS(r=38.1232 m=3.04277 zp=12 (a_scale=0.0262308))
+  RESIDUAL_CONV1[b4]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00098724 max=0.0077275 mean_abs=0.0029808); BIAS_DELTA(n=192 min=-0.03801 max=0.03752 mean_abs=0.0084014); ACT_PARAMS(r=21.1036 m=5.73362 zp=7 (a_scale=0.0473853))
+  RESIDUAL_CONV2[b4]/res.conv2       STATIC                 W_SCALES(n=192 min=0.00073773 max=0.036389 mean_abs=0.010016); BIAS_DELTA(n=192 min=-0.10039 max=0.081154 mean_abs=0.012506); ACT_PARAMS(r=46.6247 m=2.44506 zp=14 (a_scale=0.0214479))
+  RESIDUAL_CONV1[b5]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00082381 max=0.0080707 mean_abs=0.0029434); BIAS_DELTA(n=192 min=-0.041748 max=0.041312 mean_abs=0.010406); ACT_PARAMS(r=17.3969 m=7.07024 zp=5 (a_scale=0.0574816))
+  RESIDUAL_CONV2[b5]/res.conv2       STATIC                 W_SCALES(n=192 min=0.00095832 max=0.056391 mean_abs=0.014384); BIAS_DELTA(n=192 min=-0.095739 max=0.15933 mean_abs=0.020919); ACT_PARAMS(r=46.1741 m=2.46891 zp=14 (a_scale=0.0216571))
+  RESIDUAL_CONV1[b6]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00076854 max=0.0068976 mean_abs=0.0026005); BIAS_DELTA(n=192 min=-0.059054 max=0.049422 mean_abs=0.010828); ACT_PARAMS(r=15.0908 m=8.15068 zp=5 (a_scale=0.0662657))
+  RESIDUAL_CONV2[b6]/res.conv2       STATIC                 W_SCALES(n=192 min=0.00073192 max=0.030074 mean_abs=0.0092689); BIAS_DELTA(n=192 min=-0.10532 max=0.075509 mean_abs=0.015074); ACT_PARAMS(r=32.3098 m=3.65214 zp=10 (a_scale=0.0309503))
+  RESIDUAL_CONV1[b7]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00056596 max=0.0062933 mean_abs=0.0022681); BIAS_DELTA(n=192 min=-0.03404 max=0.044554 mean_abs=0.010046); ACT_PARAMS(r=11.9317 m=10.3925 zp=4 (a_scale=0.0838107))
+  RESIDUAL_CONV2[b7]/res.conv2       STATIC                 W_SCALES(n=192 min=0.00084996 max=0.039267 mean_abs=0.0098179); BIAS_DELTA(n=192 min=-0.093925 max=0.0977 mean_abs=0.014762); ACT_PARAMS(r=37.4014 m=3.10149 zp=12 (a_scale=0.026737))
+  RESIDUAL_CONV1[b8]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00071567 max=0.0062266 mean_abs=0.0025797); BIAS_DELTA(n=192 min=-0.059943 max=0.090494 mean_abs=0.011375); ACT_PARAMS(r=16.03 m=7.67309 zp=5 (a_scale=0.0623829))
+  RESIDUAL_CONV2[b8]/res.conv2       STATIC                 W_SCALES(n=192 min=0.0011843 max=0.041372 mean_abs=0.012159); BIAS_DELTA(n=192 min=-0.076509 max=0.1043 mean_abs=0.017313); ACT_PARAMS(r=40.425 m=2.86951 zp=12 (a_scale=0.0247372))
+  RESIDUAL_CONV1[b9]/res.conv1       STATIC                 W_SCALES(n=192 min=0.00069501 max=0.0058285 mean_abs=0.0026269); BIAS_DELTA(n=192 min=-0.053229 max=0.042308 mean_abs=0.010599); ACT_PARAMS(r=18.4576 m=6.60974 zp=6 (a_scale=0.0541782))
+  RESIDUAL_CONV2[b9]/res.conv2       STATIC                 W_SCALES(n=192 min=0.0011644 max=0.054523 mean_abs=0.013026); BIAS_DELTA(n=192 min=-0.12108 max=0.11313 mean_abs=0.020771); ACT_PARAMS(r=48.0717 m=2.35065 zp=15 (a_scale=0.0208022))
+  RESIDUAL_CONV1[b10]/res.conv1      STATIC                 W_SCALES(n=192 min=0.00098729 max=0.0081034 mean_abs=0.0028468); BIAS_DELTA(n=192 min=-0.058741 max=0.04485 mean_abs=0.012644); ACT_PARAMS(r=16.8376 m=7.30509 zp=5 (a_scale=0.0593909))
+  RESIDUAL_CONV2[b10]/res.conv2      STATIC                 W_SCALES(n=192 min=0.00086761 max=0.047421 mean_abs=0.01306); BIAS_DELTA(n=192 min=-0.12881 max=0.063674 mean_abs=0.018492); ACT_PARAMS(r=40.0175 m=2.89873 zp=12 (a_scale=0.0249891))
+  RESIDUAL_CONV1[b11]/res.conv1      STATIC                 W_SCALES(n=192 min=0.00060205 max=0.0066289 mean_abs=0.0026663); BIAS_DELTA(n=192 min=-0.064106 max=0.065881 mean_abs=0.012821); ACT_PARAMS(r=13.5425 m=9.15636 zp=4 (a_scale=0.0738416))
+  RESIDUAL_CONV2[b11]/res.conv2      STATIC                 W_SCALES(n=192 min=0.0012595 max=0.081739 mean_abs=0.01414); BIAS_DELTA(n=192 min=-0.14328 max=0.28547 mean_abs=0.025266); ACT_PARAMS(r=35.3456 m=3.31017 zp=11 (a_scale=0.0282921))
+  RESIDUAL_CONV1[b12]/res.conv1      STATIC                 W_SCALES(n=192 min=0.00058647 max=0.0065763 mean_abs=0.0028371); BIAS_DELTA(n=192 min=-0.065334 max=0.046316 mean_abs=0.01433); ACT_PARAMS(r=18.7697 m=6.49982 zp=6 (a_scale=0.0532773))
+  RESIDUAL_CONV2[b12]/res.conv2      STATIC                 W_SCALES(n=192 min=0.00080717 max=0.090953 mean_abs=0.012435); BIAS_DELTA(n=192 min=-0.1083 max=0.16361 mean_abs=0.016459); ACT_PARAMS(r=40.0959 m=2.89307 zp=12 (a_scale=0.0249402))
+  RESIDUAL_CONV1[b13]/res.conv1      STATIC                 W_SCALES(n=192 min=0.00074453 max=0.007736 mean_abs=0.0032526); BIAS_DELTA(n=192 min=-0.054248 max=0.079279 mean_abs=0.014522); ACT_PARAMS(r=16.6908 m=7.36932 zp=5 (a_scale=0.0599132))
+  RESIDUAL_CONV2[b13]/res.conv2      STATIC                 W_SCALES(n=192 min=7.0395e-05 max=0.045854 mean_abs=0.015446); BIAS_DELTA(n=192 min=-0.17677 max=0.11453 mean_abs=0.026842); ACT_PARAMS(r=35.1164 m=3.33177 zp=11 (a_scale=0.0284767))
+  RESIDUAL_CONV1[b14]/res.conv1      STATIC                 W_SCALES(n=192 min=0.00070634 max=0.0093033 mean_abs=0.002942); BIAS_DELTA(n=192 min=-0.040541 max=0.072442 mean_abs=0.012927); ACT_PARAMS(r=12.2622 m=10.1123 zp=4 (a_scale=0.0815512))
+  RESIDUAL_CONV2[b14]/res.conv2      STATIC                 W_SCALES(n=192 min=6.742e-05 max=0.039502 mean_abs=0.013985); BIAS_DELTA(n=192 min=-0.1214 max=0.098721 mean_abs=0.023435); ACT_PARAMS(r=27.9953 m=4.25072 zp=9 (a_scale=0.0357203))
+
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t74_p2_dyn_fix.qcal --sites
+================================================================================
+File               : qcal-v2\t74_p2_dyn_fix.qcal (23,848 bytes)
+File SHA-256       : 67bd175eed5ab58138dd5a6ed349ada4a09442323a6ac0581a540a6ff334074f
+Format             : QCALv2 (format_version=2)
+Architecture       : resnet
+Recipe ID          : qcalv2-wave1
+Calibration summary: sites=22 dynamic=2
+Tiers mask         : 0x11 (TIER1_W8A8, FULL_INT8_SITES)
+Source proto SHA256: b17ac8e7560d8ed08fbe0f733530eaa24f51577c5dc2b5b5053a56417a052dd9
+Source file SHA256 : cbda6fe39c54bca948b7e10bd7d8ee7bbf9d3ade4e06830d7fa8b0f8991dcce1
+Counts             : 22 sites, 64 sections, header=353 B (payload@360), payload=23,488 B
+Integrity          : OK (CRC32=c4b27272)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_ACT_PARAMS         20            240
+  TAG_BIAS_DELTA         22         11,072
+  TAG_W_SCALES           22         11,072
+
+Sites (22 groups)
+  Site                               Flags                  Tags & Summary
+  ---------------------------------- ---------------------- --------------------------------------------------
+  RESIDUAL_CONV1[b0]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0022008 max=0.019772 mean_abs=0.008401); BIAS_DELTA(n=128 min=-0.032667 max=0.033058 mean_abs=0.0074087); ACT_PARAMS(r=60.4368 m=2.11791 zp=0 (a_scale=0.0165462))
+  RESIDUAL_CONV2[b0]/res.conv2       STATIC                 W_SCALES(n=128 min=0.0009696 max=0.025493 mean_abs=0.006635); BIAS_DELTA(n=128 min=-0.025914 max=0.01721 mean_abs=0.0054289); ACT_PARAMS(r=33.644 m=3.80454 zp=0 (a_scale=0.029723))
+  POLICY_CONV1[b0]/policy1.conv      DYNAMIC_ACT            W_SCALES(n=128 min=0.0022165 max=0.01438 mean_abs=0.0063631); BIAS_DELTA(n=128 min=-0.043312 max=0.054972 mean_abs=0.015434)
+  POLICY_CONV2[b0]/policy.conv       DYNAMIC_ACT            W_SCALES(n=80 min=4.2709e-08 max=0.0034614 mean_abs=0.0018339); BIAS_DELTA(n=80 min=-0.014394 max=0.016395 mean_abs=0.0045556)
+  RESIDUAL_CONV1[b1]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0018189 max=0.022342 mean_abs=0.0063957); BIAS_DELTA(n=128 min=-0.02588 max=0.034267 mean_abs=0.0058857); ACT_PARAMS(r=30.2784 m=4.22744 zp=0 (a_scale=0.0330269))
+  RESIDUAL_CONV2[b1]/res.conv2       STATIC                 W_SCALES(n=128 min=0.0011103 max=0.04766 mean_abs=0.0091712); BIAS_DELTA(n=128 min=-0.047521 max=0.075221 mean_abs=0.0081814); ACT_PARAMS(r=44.5604 m=2.87251 zp=0 (a_scale=0.0224415))
+  RESIDUAL_CONV1[b2]/res.conv1       STATIC                 W_SCALES(n=128 min=0.002195 max=0.016768 mean_abs=0.0068384); BIAS_DELTA(n=128 min=-0.053266 max=0.036835 mean_abs=0.0094377); ACT_PARAMS(r=32.865 m=3.89472 zp=0 (a_scale=0.0304275))
+  RESIDUAL_CONV2[b2]/res.conv2       STATIC                 W_SCALES(n=128 min=0.00084697 max=0.028223 mean_abs=0.0083728); BIAS_DELTA(n=128 min=-0.025708 max=0.028806 mean_abs=0.0060819); ACT_PARAMS(r=36.5139 m=3.50552 zp=0 (a_scale=0.0273868))
+  RESIDUAL_CONV1[b3]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0014432 max=0.011592 mean_abs=0.0052305); BIAS_DELTA(n=128 min=-0.028935 max=0.046256 mean_abs=0.0086184); ACT_PARAMS(r=17.1437 m=7.46631 zp=0 (a_scale=0.0583305))
+  RESIDUAL_CONV2[b3]/res.conv2       STATIC                 W_SCALES(n=128 min=0.000693 max=0.025318 mean_abs=0.0085305); BIAS_DELTA(n=128 min=-0.056024 max=0.049292 mean_abs=0.0088108); ACT_PARAMS(r=39.3375 m=3.25389 zp=0 (a_scale=0.025421))
+  RESIDUAL_CONV1[b4]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0014827 max=0.01189 mean_abs=0.0049885); BIAS_DELTA(n=128 min=-0.045723 max=0.039767 mean_abs=0.0091036); ACT_PARAMS(r=34.8488 m=3.67301 zp=0 (a_scale=0.0286954))
+  RESIDUAL_CONV2[b4]/res.conv2       STATIC                 W_SCALES(n=128 min=0.00090914 max=0.035981 mean_abs=0.0092036); BIAS_DELTA(n=128 min=-0.076514 max=0.0089209 mean_abs=0.011313); ACT_PARAMS(r=38.567 m=3.3189 zp=0 (a_scale=0.0259289))
+  RESIDUAL_CONV1[b5]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0014871 max=0.021857 mean_abs=0.0061963); BIAS_DELTA(n=128 min=-0.08121 max=0.076037 mean_abs=0.013285); ACT_PARAMS(r=37.9169 m=3.3758 zp=0 (a_scale=0.0263734))
+  RESIDUAL_CONV2[b5]/res.conv2       STATIC                 W_SCALES(n=128 min=0.00088083 max=0.053338 mean_abs=0.014977); BIAS_DELTA(n=128 min=-0.067352 max=0.13712 mean_abs=0.01212); ACT_PARAMS(r=21.4559 m=5.96573 zp=0 (a_scale=0.0466073))
+  RESIDUAL_CONV1[b6]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0012497 max=0.030371 mean_abs=0.0052142); BIAS_DELTA(n=128 min=-0.048137 max=0.062581 mean_abs=0.01271); ACT_PARAMS(r=29.2539 m=4.37548 zp=0 (a_scale=0.0341834))
+  RESIDUAL_CONV2[b6]/res.conv2       STATIC                 W_SCALES(n=128 min=0.0010514 max=0.049151 mean_abs=0.0092489); BIAS_DELTA(n=128 min=-0.11777 max=0.068705 mean_abs=0.015564); ACT_PARAMS(r=34.1386 m=3.74942 zp=0 (a_scale=0.0292924))
+  RESIDUAL_CONV1[b7]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0014077 max=0.014241 mean_abs=0.0054593); BIAS_DELTA(n=128 min=-0.05447 max=0.047172 mean_abs=0.015657); ACT_PARAMS(r=26.301 m=4.86673 zp=0 (a_scale=0.0380213))
+  RESIDUAL_CONV2[b7]/res.conv2       STATIC                 W_SCALES(n=128 min=0.00099985 max=0.060664 mean_abs=0.010296); BIAS_DELTA(n=128 min=-0.20855 max=0.046972 mean_abs=0.013328); ACT_PARAMS(r=31.8876 m=4.01409 zp=0 (a_scale=0.0313601))
+  RESIDUAL_CONV1[b8]/res.conv1       STATIC                 W_SCALES(n=128 min=0.0020294 max=0.012641 mean_abs=0.0057245); BIAS_DELTA(n=128 min=-0.061171 max=0.041513 mean_abs=0.01383); ACT_PARAMS(r=32.1956 m=3.9757 zp=0 (a_scale=0.0310601))
+  RESIDUAL_CONV2[b8]/res.conv2       STATIC                 W_SCALES(n=128 min=0.00056873 max=0.053537 mean_abs=0.013062); BIAS_DELTA(n=128 min=-0.050259 max=0.02865 mean_abs=0.0096144); ACT_PARAMS(r=37.1925 m=3.44156 zp=0 (a_scale=0.0268871))
+  RESIDUAL_CONV1[b9]/res.conv1       STATIC                 W_SCALES(n=128 min=0.001468 max=0.012821 mean_abs=0.0051513); BIAS_DELTA(n=128 min=-0.062122 max=0.057595 mean_abs=0.0099059); ACT_PARAMS(r=20.755 m=6.1672 zp=0 (a_scale=0.0481812))
+  RESIDUAL_CONV2[b9]/res.conv2       STATIC                 W_SCALES(n=128 min=0.0018203 max=0.080434 mean_abs=0.013523); BIAS_DELTA(n=128 min=-0.085394 max=0.0593 mean_abs=0.012285); ACT_PARAMS(r=20.2033 m=6.33559 zp=0 (a_scale=0.0494968))
+
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t79_wino_f2_dyn.qcal --sites
+================================================================================
+File               : qcal-v2\t79_wino_f2_dyn.qcal (393,344 bytes)
+File SHA-256       : d7e7ca08fa486e174f118cec14b690bbfe558fd019095528f46283da7d7a83a4
+Format             : QCALv2 (format_version=2)
+Architecture       : resnet
+Recipe ID          : qcalv2-winograd-f2-dyn
+Calibration summary: wino-f2-dyn sites=30
+Tiers mask         : 0x80 (WINOGRAD_F2)
+Source proto SHA256: f404e156ceb2882470fd8c032b8754af0fa0b71168328912eaef14671a256e34
+Source file SHA256 : b1c7047582a8ad37620849bf328935cb46f2ccbbecb7f2696c30c6b913ed690d
+Counts             : 30 sites, 73 sections, header=367 B (payload@368), payload=392,976 B
+Integrity          : OK (CRC32=ea28025e)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_BIAS_DELTA         30         23,040
+  TAG_TIE_FIX            13            128
+  TAG_W_SCALES           30        368,640
+
+Sites (30 groups)
+  Site                               Flags                  Tags & Summary
+  ---------------------------------- ---------------------- --------------------------------------------------
+  RESIDUAL_CONV1[b0]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00019661 max=0.0072328 mean_abs=0.0011593 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.024433 max=0.020966 mean_abs=0.0041464); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b0]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00032286 max=0.063495 mean_abs=0.0037964 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.1192 max=0.10505 mean_abs=0.012424); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV1[b1]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00018067 max=0.0098805 mean_abs=0.0014922 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.022689 max=0.032259 mean_abs=0.0053792)
+  RESIDUAL_CONV2[b1]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00014543 max=0.018174 mean_abs=0.0020742 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.10053 max=0.065276 mean_abs=0.0081793)
+  RESIDUAL_CONV1[b2]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00023086 max=0.0062056 mean_abs=0.0010457 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.02933 max=0.022122 mean_abs=0.0045319)
+  RESIDUAL_CONV2[b2]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00034113 max=0.025784 mean_abs=0.0035345 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.1265 max=0.038905 mean_abs=0.0093393); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV1[b3]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00026616 max=0.0073224 mean_abs=0.0012397 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.02269 max=0.025259 mean_abs=0.0058443)
+  RESIDUAL_CONV2[b3]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00020097 max=0.021514 mean_abs=0.002771 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.058063 max=0.083581 mean_abs=0.0081406); TIE_FIX(n=2 fixes)
+  RESIDUAL_CONV1[b4]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00023491 max=0.0056581 mean_abs=0.0010375 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.033232 max=0.04184 mean_abs=0.0058685)
+  RESIDUAL_CONV2[b4]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00030248 max=0.042444 mean_abs=0.0037315 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.043077 max=0.11243 mean_abs=0.0091382); TIE_FIX(n=2 fixes)
+  RESIDUAL_CONV1[b5]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00025128 max=0.0081522 mean_abs=0.0010027 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.027131 max=0.065074 mean_abs=0.0067076)
+  RESIDUAL_CONV2[b5]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00045009 max=0.038539 mean_abs=0.005659 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.1078 max=0.09277 mean_abs=0.016827)
+  RESIDUAL_CONV1[b6]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00025959 max=0.0069673 mean_abs=0.00092367 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.028908 max=0.059431 mean_abs=0.0073635); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b6]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00031534 max=0.0328 mean_abs=0.0038716 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.1869 max=0.097991 mean_abs=0.01362)
+  RESIDUAL_CONV1[b7]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00020356 max=0.0047323 mean_abs=0.00081578 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.023758 max=0.063968 mean_abs=0.0077831)
+  RESIDUAL_CONV2[b7]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00032926 max=0.053475 mean_abs=0.0041174 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.0458 max=0.13762 mean_abs=0.010946); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV1[b8]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.0002088 max=0.0054509 mean_abs=0.00082969 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.024744 max=0.028067 mean_abs=0.006884)
+  RESIDUAL_CONV2[b8]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00040606 max=0.044013 mean_abs=0.0048091 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.073033 max=0.072794 mean_abs=0.014243)
+  RESIDUAL_CONV1[b9]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00018596 max=0.0055337 mean_abs=0.0008419 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.023844 max=0.030236 mean_abs=0.0067976); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b9]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00037955 max=0.041331 mean_abs=0.0051291 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.095224 max=0.10509 mean_abs=0.013081)
+  RESIDUAL_CONV1[b10]/res.conv1      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00018661 max=0.0059146 mean_abs=0.00081453 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.027543 max=0.035338 mean_abs=0.006956); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b10]/res.conv2      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00043164 max=0.065878 mean_abs=0.005241 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.1971 max=0.22075 mean_abs=0.015825); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV1[b11]/res.conv1      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00013385 max=0.0045787 mean_abs=0.00080424 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.053269 max=0.023709 mean_abs=0.0068986)
+  RESIDUAL_CONV2[b11]/res.conv2      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00053764 max=0.038265 mean_abs=0.0054624 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.10035 max=0.13858 mean_abs=0.014796); TIE_FIX(n=2 fixes)
+  RESIDUAL_CONV1[b12]/res.conv1      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.0001512 max=0.0057562 mean_abs=0.00085267 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.034808 max=0.033981 mean_abs=0.0082386); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b12]/res.conv2      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00036172 max=0.055673 mean_abs=0.00488 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.12134 max=0.12904 mean_abs=0.011141)
+  RESIDUAL_CONV1[b13]/res.conv1      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00018577 max=0.0050377 mean_abs=0.00094198 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.027539 max=0.037552 mean_abs=0.0082175)
+  RESIDUAL_CONV2[b13]/res.conv2      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=2.6075e-05 max=0.045385 mean_abs=0.0060161 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.083885 max=0.1395 mean_abs=0.015334)
+  RESIDUAL_CONV1[b14]/res.conv1      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=0.00016866 max=0.0059553 mean_abs=0.00092941 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.026169 max=0.02802 mean_abs=0.0066092); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b14]/res.conv2      DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=3072 min=1.3752e-05 max=0.055722 mean_abs=0.0060107 [16x192 (F(2x2) pts x C_out)]); BIAS_DELTA(n=192 min=-0.19121 max=0.15217 mean_abs=0.019913)
+
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t74_wino_f2_dyn.qcal --sites
+================================================================================
+File               : qcal-v2\t74_wino_f2_dyn.qcal (175,240 bytes)
+File SHA-256       : de47df1442051051ff253572d94e7f6c78277be3c98920b5dee0e1080584143f
+Format             : QCALv2 (format_version=2)
+Architecture       : resnet
+Recipe ID          : qcalv2-winograd-f2-dyn
+Calibration summary: wino-f2-dyn sites=20
+Tiers mask         : 0x80 (WINOGRAD_F2)
+Source proto SHA256: b17ac8e7560d8ed08fbe0f733530eaa24f51577c5dc2b5b5053a56417a052dd9
+Source file SHA256 : cbda6fe39c54bca948b7e10bd7d8ee7bbf9d3ade4e06830d7fa8b0f8991dcce1
+Counts             : 20 sites, 46 sections, header=367 B (payload@368), payload=174,872 B
+Integrity          : OK (CRC32=d1cf9ff7)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_BIAS_DELTA         20         10,240
+  TAG_TIE_FIX             6             56
+  TAG_W_SCALES           20        163,840
+
+Sites (20 groups)
+  Site                               Flags                  Tags & Summary
+  ---------------------------------- ---------------------- --------------------------------------------------
+  RESIDUAL_CONV1[b0]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00036647 max=0.013936 mean_abs=0.0028106 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.012279 max=0.015211 mean_abs=0.004203)
+  RESIDUAL_CONV2[b0]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.0002705 max=0.028979 mean_abs=0.0024974 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.086132 max=0.025993 mean_abs=0.0047488)
+  RESIDUAL_CONV1[b1]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00032272 max=0.016802 mean_abs=0.0022454 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.027562 max=0.025785 mean_abs=0.0041545); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b1]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00036304 max=0.06855 mean_abs=0.0036478 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.027923 max=0.052665 mean_abs=0.0058642)
+  RESIDUAL_CONV1[b2]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00034276 max=0.014191 mean_abs=0.0023148 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.027606 max=0.020404 mean_abs=0.0056472)
+  RESIDUAL_CONV2[b2]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00020887 max=0.028508 mean_abs=0.0034268 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.044525 max=0.03302 mean_abs=0.0055041); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV1[b3]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00050924 max=0.010818 mean_abs=0.0019721 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.053888 max=0.02498 mean_abs=0.0064066)
+  RESIDUAL_CONV2[b3]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00024075 max=0.041522 mean_abs=0.0034784 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.032721 max=0.039622 mean_abs=0.0065565)
+  RESIDUAL_CONV1[b4]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00041018 max=0.0086812 mean_abs=0.0016729 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.035767 max=0.039409 mean_abs=0.0075463)
+  RESIDUAL_CONV2[b4]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00025668 max=0.035357 mean_abs=0.0034533 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.012898 max=0.042702 mean_abs=0.0057503)
+  RESIDUAL_CONV1[b5]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00037653 max=0.015883 mean_abs=0.0019022 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.028281 max=0.034204 mean_abs=0.0073177); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV2[b5]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.0003749 max=0.054143 mean_abs=0.0054373 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.050358 max=0.041021 mean_abs=0.0086139)
+  RESIDUAL_CONV1[b6]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00041576 max=0.0094579 mean_abs=0.0016487 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.03532 max=0.030969 mean_abs=0.0080173)
+  RESIDUAL_CONV2[b6]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00036292 max=0.018218 mean_abs=0.003208 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.077767 max=0.059171 mean_abs=0.0082296); TIE_FIX(n=1 fixes)
+  RESIDUAL_CONV1[b7]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00027465 max=0.009757 mean_abs=0.0016475 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.033846 max=0.055555 mean_abs=0.006458); TIE_FIX(n=2 fixes)
+  RESIDUAL_CONV2[b7]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00044342 max=0.080733 mean_abs=0.0037896 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.01942 max=0.054708 mean_abs=0.0055762)
+  RESIDUAL_CONV1[b8]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00028325 max=0.009432 mean_abs=0.001847 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.032201 max=0.027243 mean_abs=0.0080772)
+  RESIDUAL_CONV2[b8]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00026702 max=0.074997 mean_abs=0.0053303 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.037735 max=0.023852 mean_abs=0.0050392)
+  RESIDUAL_CONV1[b9]/res.conv1       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00034789 max=0.012841 mean_abs=0.0018023 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.017977 max=0.02372 mean_abs=0.0058801)
+  RESIDUAL_CONV2[b9]/res.conv2       DYNAMIC_ACT,WINOGRAD_F2 W_SCALES(n=2048 min=0.00081312 max=0.090161 mean_abs=0.0057456 [16x128 (F(2x2) pts x C_out)]); BIAS_DELTA(n=128 min=-0.15528 max=0.043129 mean_abs=0.008073); TIE_FIX(n=1 fixes)
+
+================================================================================
+COMMAND: python qcal-v2/qcal_inspect.py qcal-v2/t1_full_dyn_fix.qcal --values --block 0 --limit 8
+================================================================================
+File               : qcal-v2\t1_full_dyn_fix.qcal (629,200 bytes)
+File SHA-256       : 89dcb0349de60bb93b1973a3a8e53f96935df2547586edd240ab555863f8f68c
+Format             : QCALv2 (format_version=2)
+Architecture       : transformer
+Recipe ID          : qcalv2-fullt1-dyn
+Calibration summary: sites=111 dynamic=46
+Tiers mask         : 0x11 (TIER1_W8A8, FULL_INT8_SITES)
+Source proto SHA256: 6ad1b1ceae674911a7fe5a0b3369d0bc5b1f68e655fbc8b302ebb4e9feb34bc0
+Source file SHA256 : bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406
+Counts             : 111 sites, 288 sections, header=368 B (payload@368), payload=628,832 B
+Integrity          : OK (CRC32=6c906bdf)
+
+Sections by Tag
+  Tag                 Count  Payload bytes
+  ------------------ ------ --------------
+  TAG_ACT_PARAMS         45            540
+  TAG_BIAS_DELTA        111        354,752
+  TAG_SMOOTH_S           30         61,440
+  TAG_W_SCALES          102        207,296
+
+TLV Sections (53 shown)
+  [  0] TAG_SMOOTH_S     FFN_MID[b0]/ffn.dense2_w         k= 4 sub=0 blk=0     flags=0x0000(0) | n=1024 min=0.23888 max=2.2631 mean_abs=1.0365
+        values: [1.35904, 1.08547, 0.393681, 1.05808, 0.81011, 1.0914, 1.28018, 1.13582 ... (+1016 more)]
+  [ 10] TAG_W_SCALES     IP_EMB[b0]/ip_emb_w              k=16 sub=2 blk=0     flags=0x0002(SQ109) | n=256 min=5.6906e-07 max=0.0029021 mean_abs=0.0003264
+        values: [1.2432e-05, 0.000213958, 0.00256463, 5.22864e-05, 1.42458e-05, 7.53429e-05, 0.000536871, 0.00103651 ... (+248 more)]
+  [ 11] TAG_BIAS_DELTA   IP_EMB[b0]/ip_emb_w              k=16 sub=2 blk=0     flags=0x0002(SQ109) | n=256 min=-0.0045848 max=0.0041373 mean_abs=0.00028653
+        values: [1.13943e-05, 0.000374647, -0.0045848, -9.81564e-05, -1.8148e-05, -1.21013e-05, 0.000274968, -0.00173979 ... (+248 more)]
+  [ 12] TAG_ACT_PARAMS   IP_EMB[b0]/ip_emb_w              k=16 sub=2 blk=0     flags=0x0000(0) | r=127.5 m=0.00784314 zp=127 (a_scale=0.00784314)
+  [ 13] TAG_W_SCALES     ATTN_IN[b0]/q_w                  k= 1 sub=1 blk=0     flags=0x0000(0) | n=256 min=0.002697 max=0.011376 mean_abs=0.0046344
+        values: [0.003291, 0.00771237, 0.00366751, 0.00543321, 0.00447436, 0.00405348, 0.00507988, 0.00379145 ... (+248 more)]
+  [ 14] TAG_BIAS_DELTA   ATTN_IN[b0]/q_w                  k= 1 sub=1 blk=0     flags=0x0000(0) | n=256 min=-0.0019525 max=0.0023266 mean_abs=0.00068638
+        values: [-0.000380646, -0.000105476, 0.000527917, -0.000703905, 0.000240137, -0.000291507, 0.00116745, -0.000273121 ... (+248 more)]
+  [ 15] TAG_ACT_PARAMS   ATTN_IN[b0]/shared_act           k= 1 sub=0 blk=0     flags=0x0000(0) | r=212.475 m=0.136487 zp=99 (a_scale=0.00470645)
+  [ 16] TAG_W_SCALES     ATTN_IN[b0]/k_w                  k= 1 sub=2 blk=0     flags=0x0000(0) | n=256 min=0.0023552 max=0.012131 mean_abs=0.0052465
+        values: [0.007213, 0.0113529, 0.0072505, 0.00771153, 0.00823284, 0.00720632, 0.00476963, 0.00541195 ... (+248 more)]
+  [ 17] TAG_BIAS_DELTA   ATTN_IN[b0]/k_w                  k= 1 sub=2 blk=0     flags=0x0000(0) | n=256 min=-0.0025273 max=0.0028603 mean_abs=0.00071512
+        values: [-0.00118408, -0.00164089, 3.15442e-05, -0.000541407, 0.000244916, 0.000901071, -0.00028342, 0.000390602 ... (+248 more)]
+  [ 18] TAG_W_SCALES     ATTN_IN[b0]/v_w                  k= 1 sub=3 blk=0     flags=0x0000(0) | n=256 min=0.0024261 max=0.011157 mean_abs=0.0051521
+        values: [0.0065665, 0.00493927, 0.00987202, 0.00788402, 0.0054048, 0.00403164, 0.00450755, 0.00722654 ... (+248 more)]
+  [ 19] TAG_BIAS_DELTA   ATTN_IN[b0]/v_w                  k= 1 sub=3 blk=0     flags=0x0000(0) | n=256 min=-0.0030441 max=0.002385 mean_abs=0.0008166
+        values: [-0.00150022, -0.00119774, 0.00179899, 0.000373435, 0.00039269, 0.000739598, -0.000976494, 0.00116329 ... (+248 more)]
+  [ 20] TAG_W_SCALES     SMOLGEN_COMPRESS[b0]/smolgen.compress k= 8 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=32 min=0.0025383 max=0.0089785 mean_abs=0.0045284
+        values: [0.00897847, 0.00440928, 0.00396991, 0.00425463, 0.00489645, 0.006004, 0.00422615, 0.00253828 ... (+24 more)]
+  [ 21] TAG_BIAS_DELTA   SMOLGEN_COMPRESS[b0]/smolgen.compress k= 8 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=32 min=-0.0012286 max=0.0018898 mean_abs=0.00067711
+        values: [0.000397341, -0.000433143, -0.00105487, -0.000834793, 0.000552719, -0.000807049, -0.000835725, -0.000152033 ... (+24 more)]
+  [ 22] TAG_W_SCALES     SMOLGEN_DENSE1[b0]/smolgen.dense1_w k= 9 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=0.0034555 max=0.01549 mean_abs=0.0048144
+        values: [0.00478375, 0.00459142, 0.00491231, 0.00426321, 0.00779499, 0.00567368, 0.00396954, 0.00504694 ... (+248 more)]
+  [ 23] TAG_BIAS_DELTA   SMOLGEN_DENSE1[b0]/smolgen.dense1_w k= 9 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=-0.096704 max=0.074777 mean_abs=0.020323
+        values: [-0.0284598, -0.0155894, -0.00429037, 0.0201347, 0.0334465, -0.00133791, 0.0174974, 0.0053795 ... (+248 more)]
+  [ 24] TAG_W_SCALES     SMOLGEN_DENSE2[b0]/smolgen.dense2_w k=10 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=2048 min=0.0026182 max=0.04582 mean_abs=0.0043765
+        values: [0.00456149, 0.00350138, 0.00431182, 0.00324204, 0.00410138, 0.00441514, 0.00362263, 0.00493644 ... (+2040 more)]
+  [ 25] TAG_BIAS_DELTA   SMOLGEN_DENSE2[b0]/smolgen.dense2_w k=10 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=2048 min=-0.11647 max=0.026453 mean_abs=0.0066836
+        values: [0.00863966, 0.0107754, -0.00533455, 0.00828504, -0.0107336, -0.00548215, -0.00629843, -0.00113986 ... (+2040 more)]
+  [ 26] TAG_SMOOTH_S     SMOLGEN_DENSE2[b0]/ln1_smooth    k=10 sub=1 blk=0     flags=0x0004(LN_SMOOTH) | n=256 min=0.52545 max=1.8806 mean_abs=1.0248
+        values: [0.814943, 0.955465, 0.96174, 1.33603, 0.992177, 0.690217, 1.17456, 1.38396 ... (+248 more)]
+  [ 28] TAG_BIAS_DELTA   SMOLGEN_GLOBAL[b0]/smolgen_w     k=11 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=4096 min=-0.006316 max=0.0067465 mean_abs=0.0013682
+        values: [-0.00401662, 0.000846155, 5.56667e-05, 0.00127971, 0.00111431, -0.00156392, 0.000537279, 0.00011277 ... (+4088 more)]
+  [ 29] TAG_SMOOTH_S     SMOLGEN_GLOBAL[b0]/ln2_smooth    k=11 sub=2 blk=0     flags=0x0004(LN_SMOOTH) | n=256 min=0.72205 max=2.1405 mean_abs=1.0116
+        values: [0.890879, 1.05631, 1.1828, 0.914758, 1.23998, 0.954072, 1.0364, 0.955892 ... (+248 more)]
+  [ 30] TAG_W_SCALES     ATTN_OUT[b0]/mha.dense_w         k= 2 sub=0 blk=0     flags=0x0000(0) | n=256 min=0.00087869 max=0.0068815 mean_abs=0.0039133
+        values: [0.00357738, 0.00340485, 0.00119941, 0.00381069, 0.00480335, 0.00436921, 0.00493283, 0.00231941 ... (+248 more)]
+  [ 31] TAG_BIAS_DELTA   ATTN_OUT[b0]/mha.dense_w         k= 2 sub=0 blk=0     flags=0x0000(0) | n=256 min=-0.0033045 max=0.0020109 mean_abs=0.00051748
+        values: [-8.7981e-05, -0.000523784, 2.12482e-06, -0.000508786, -0.000423518, -0.00185307, -0.000744027, 0.000506724 ... (+248 more)]
+  [ 32] TAG_ACT_PARAMS   ATTN_OUT[b0]/mha.dense_w         k= 2 sub=0 blk=0     flags=0x0000(0) | r=397.405 m=0.0201306 zp=120 (a_scale=0.00251633)
+  [ 33] TAG_W_SCALES     FFN_IN[b0]/ffn.dense1_w          k= 3 sub=0 blk=0     flags=0x0000(0) | n=1024 min=0.0016757 max=0.013455 mean_abs=0.0036763
+        values: [0.00305065, 0.00295321, 0.00390343, 0.00234102, 0.00496083, 0.00295864, 0.00352176, 0.00429131 ... (+1016 more)]
+  [ 34] TAG_BIAS_DELTA   FFN_IN[b0]/ffn.dense1_w          k= 3 sub=0 blk=0     flags=0x0000(0) | n=1024 min=-0.077785 max=0.082033 mean_abs=0.013577
+        values: [0.0124174, -0.0047632, 0.0104585, 0.0162286, 0.0305204, 0.00220122, -0.0184146, 0.00982836 ... (+1016 more)]
+  [ 35] TAG_ACT_PARAMS   FFN_IN[b0]/ffn.dense1_w          k= 3 sub=0 blk=0     flags=0x0000(0) | r=10.4239 m=9.20959 zp=32 (a_scale=0.0959333)
+  [ 36] TAG_W_SCALES     FFN_MID[b0]/ffn.dense2_w         k= 4 sub=0 blk=0     flags=0x0000(0) | n=256 min=0.0028113 max=0.012332 mean_abs=0.0049148
+        values: [0.00474555, 0.00365603, 0.00281126, 0.00499636, 0.00471428, 0.0053439, 0.00411007, 0.00470091 ... (+248 more)]
+  [ 37] TAG_BIAS_DELTA   FFN_MID[b0]/ffn.dense2_w         k= 4 sub=0 blk=0     flags=0x0000(0) | n=256 min=-0.24319 max=0.24593 mean_abs=0.025684
+        values: [0.0183155, 0.0434341, -0.00347884, 0.00927198, -0.0246732, -0.0362705, 0.0433645, 0.00804007 ... (+248 more)]
+  [ 38] TAG_ACT_PARAMS   FFN_MID[b0]/ffn.dense2_w         k= 4 sub=0 blk=0     flags=0x0000(0) | r=6.3728 m=20.0853 zp=0 (a_scale=0.156917)
+  [264] TAG_W_SCALES     ATTN_POL_EMB[b0]/ip_pol_w        k=14 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=0.00013965 max=0.0010646 mean_abs=0.00027836
+        values: [0.000236996, 0.000428922, 0.000153747, 0.000225506, 0.000204155, 0.000226439, 0.000210875, 0.000249157 ... (+248 more)]
+  [265] TAG_BIAS_DELTA   ATTN_POL_EMB[b0]/ip_pol_w        k=14 sub=0 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=-0.0058659 max=0.0099234 mean_abs=0.0014678
+        values: [-0.00172052, 0.00049407, -0.001184, 0.000629186, -5.81763e-05, 0.000178958, -0.00137666, 9.9617e-05 ... (+248 more)]
+  [266] TAG_W_SCALES     ATTN_POL_QK[b0]/ip2_pol_w(Q)     k=15 sub=1 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=0.0021095 max=0.0074694 mean_abs=0.0036341
+        values: [0.00316764, 0.00396007, 0.00291499, 0.00348774, 0.00226315, 0.00451463, 0.00392609, 0.00304756 ... (+248 more)]
+  [267] TAG_BIAS_DELTA   ATTN_POL_QK[b0]/ip2_pol_w(Q)     k=15 sub=1 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=-0.0085641 max=0.011947 mean_abs=0.0028542
+        values: [0.000353481, -0.000979296, -0.00129223, 0.00271392, 0.00513636, -0.00445889, 0.00267272, -0.00169571 ... (+248 more)]
+  [268] TAG_W_SCALES     ATTN_POL_QK[b0]/ip3_pol_w(K)     k=15 sub=2 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=0.0025895 max=0.011534 mean_abs=0.0044075
+        values: [0.00267908, 0.00415018, 0.00309348, 0.00299197, 0.00267524, 0.00407893, 0.00667079, 0.00399593 ... (+248 more)]
+  [269] TAG_BIAS_DELTA   ATTN_POL_QK[b0]/ip3_pol_w(K)     k=15 sub=2 blk=0     flags=0x0001(DYNAMIC_ACT) | n=256 min=-0.01177 max=0.015159 mean_abs=0.0031518
+        values: [-0.00183152, -0.00229932, -0.000749475, 0.00313217, 0.00083768, 0.00244869, -0.000366232, -0.000455068 ... (+248 more)]
+  [270] TAG_W_SCALES     ATTN_POL_QK[b0]/ip4_pol_w(promo) k=15 sub=3 blk=0     flags=0x0001(DYNAMIC_ACT) | n=4 min=0.0016709 max=0.0037059 mean_abs=0.0026767
+        values: [0.00167095, 0.00326005, 0.00370592, 0.0020697]
+  [271] TAG_BIAS_DELTA   ATTN_POL_QK[b0]/ip4_pol_w(promo) k=15 sub=3 blk=0     flags=0x0001(DYNAMIC_ACT) | n=4 min=-0.010133 max=0.0031268 mean_abs=0.004353
+        values: [-0.00127544, -0.0101327, -0.00287696, 0.00312684]
+  [272] TAG_W_SCALES     VALUE_HEAD[b0]/ip_val_w          k=19 sub=0 blk=0     flags=0x0000(0) | n=32 min=6.8976e-05 max=0.0017169 mean_abs=0.00044644
+        values: [0.00030853, 0.00147133, 7.10846e-05, 0.000368419, 0.000290041, 0.000124359, 0.000538845, 0.000274541 ... (+24 more)]
+  [273] TAG_BIAS_DELTA   VALUE_HEAD[b0]/ip_val_w          k=19 sub=0 blk=0     flags=0x0000(0) | n=32 min=-0.0068433 max=0.013023 mean_abs=0.003027
+        values: [0.000643228, 0.0130228, -0.0010983, -0.00612962, -0.000259202, -0.00120557, -0.00318306, -0.00114546 ... (+24 more)]
+  [274] TAG_ACT_PARAMS   VALUE_HEAD[b0]/ip_val_w          k=19 sub=0 blk=0     flags=0x0000(0) | r=3.54012 m=-14.4063 zp=179 (a_scale=0.282477)
+  [275] TAG_W_SCALES     VALUE_HEAD[b0]/ip1_val_w         k=19 sub=1 blk=0     flags=0x0000(0) | n=128 min=1e-08 max=0.00036529 mean_abs=1.5902e-05
+        values: [1.65731e-08, 1e-08, 1e-08, 1.65731e-08, 1e-08, 1.44618e-08, 1e-08, 1e-08 ... (+120 more)]
+  [276] TAG_BIAS_DELTA   VALUE_HEAD[b0]/ip1_val_w         k=19 sub=1 blk=0     flags=0x0000(0) | n=128 min=-0.046567 max=0.02333 mean_abs=0.0015417
+        values: [2.17045e-06, 2.57557e-06, 3.27593e-06, 7.5018e-07, 1.80444e-06, 1.95112e-07, 2.8112e-06, 1.96649e-06 ... (+120 more)]
+  [277] TAG_ACT_PARAMS   VALUE_HEAD[b0]/ip1_val_w         k=19 sub=1 blk=0     flags=0x0000(0) | r=10.2301 m=12.2189 zp=3 (a_scale=0.0977512)
+  [278] TAG_W_SCALES     VALUE_HEAD[b0]/ip2_val_w         k=19 sub=2 blk=0     flags=0x0001(DYNAMIC_ACT) | n=3 min=0.0021968 max=0.0027382 mean_abs=0.0025211
+        values: [0.00262821, 0.00219684, 0.00273818]
+  [279] TAG_BIAS_DELTA   VALUE_HEAD[b0]/ip2_val_w         k=19 sub=2 blk=0     flags=0x0001(DYNAMIC_ACT) | n=3 min=0.0062134 max=0.034156 mean_abs=0.016373
+        values: [0.0341564, 0.00874901, 0.00621343]
+  [280] TAG_W_SCALES     MLH_HEAD[b0]/ip_mov_w            k=20 sub=0 blk=0     flags=0x0000(0) | n=8 min=0.0014067 max=0.0060789 mean_abs=0.0027881
+        values: [0.00154274, 0.00227299, 0.00173386, 0.00303385, 0.00140667, 0.00155071, 0.00607887, 0.00468479]
+  [281] TAG_BIAS_DELTA   MLH_HEAD[b0]/ip_mov_w            k=20 sub=0 blk=0     flags=0x0000(0) | n=8 min=-0.071303 max=-0.00011496 mean_abs=0.020806
+        values: [-0.000114955, -0.071303, -0.00927543, -0.00910868, -0.00946584, -0.0056689, -0.000974503, -0.0605391]
+  [282] TAG_ACT_PARAMS   MLH_HEAD[b0]/ip_mov_w            k=20 sub=0 blk=0     flags=0x0000(0) | r=3.54012 m=-14.4063 zp=179 (a_scale=0.282477)
+  [283] TAG_W_SCALES     MLH_HEAD[b0]/ip1_mov_w           k=20 sub=1 blk=0     flags=0x0000(0) | n=128 min=1e-08 max=0.00078815 mean_abs=0.00010571
+        values: [1.58985e-08, 1e-08, 9.2105e-05, 1.57395e-08, 1e-08, 1e-08, 0.000278117, 1.57395e-08 ... (+120 more)]
+  [284] TAG_BIAS_DELTA   MLH_HEAD[b0]/ip1_mov_w           k=20 sub=1 blk=0     flags=0x0000(0) | n=128 min=-0.039107 max=0.056819 mean_abs=0.007954
+        values: [3.44066e-06, 2.61096e-06, 0.0119149, -3.24823e-06, 2.61096e-06, 2.61071e-06, -0.00014939, -3.4029e-06 ... (+120 more)]
+  [285] TAG_ACT_PARAMS   MLH_HEAD[b0]/ip1_mov_w           k=20 sub=1 blk=0     flags=0x0000(0) | r=2.86712 m=44.2953 zp=1 (a_scale=0.348782)
+  [286] TAG_W_SCALES     MLH_HEAD[b0]/ip2_mov_w           k=20 sub=2 blk=0     flags=0x0001(DYNAMIC_ACT) | n=1 min=0.0042449 max=0.0042449 mean_abs=0.0042449
+        values: [0.00424486]
+  [287] TAG_BIAS_DELTA   MLH_HEAD[b0]/ip2_mov_w           k=20 sub=2 blk=0     flags=0x0001(DYNAMIC_ACT) | n=1 min=-0.035781 max=-0.035781 mean_abs=0.035781
+        values: [-0.035781]
