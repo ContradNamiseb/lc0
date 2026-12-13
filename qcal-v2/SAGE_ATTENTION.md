@@ -23,6 +23,9 @@ For `T1-256x10` (`seq = 64` board squares, `H = 8` heads, `D = 32` per head), on
 - **DirectML (`experiment/qcal-v2-directml`):** Enabled **automatically by default** whenever `dp4a_int8=true` (and `flash_attn` is off) on qualifying blocks (`D = 32`, FP32 container, SM 6.4, `WaveLaneCountMin >= 16`).
   - Disable for A/B testing: `--backend-opts="dp4a_int8=true,sage_attn=false"`
   - Enable on unquantized FP32 nets: `--backend-opts="qcal=none,sage_attn=true"`
+- **SYCL-INT8 (`experiment/qcal-v2-sycl`):** Implemented via Intel ESIMD hardware DP4A (`__esimd_ssdp4a`, `esimd_sage_attn.h`, 8 ESIMD threads/head, `12 KB` SLM), fusing `QK^T + SmolgenBias + Softmax + P × V` **plus** the following static `quantizeToU8` epilogue directly into `int8_act_buf`. Enabled **automatically by default** under `sycl-int8` on `D = 32` blocks.
+  - Disable for A/B testing: `--backend-opts="sage_attn=false"`
+  - Enable on FP16 `sycl`: `--backend-opts="sage_attn=true"`
 
 ## Verified measurements (`T1-256x10`, Intel Iris Xe Gen12LP 80 EU, DirectML)
 
@@ -57,3 +60,14 @@ For `T1-256x10` (`seq = 64` board squares, `H = 8` heads, `D = 32` per head), on
 - **100-game FastChess (`UHO_2024_8mvs_+085_+094.epd`, `Threads=1`, `MinibatchSize=16`, `concurrency=1`, `0` timeouts):**
   - Fixed `400 nodes`: **`+13.90 ± 40.93` Elo** (`LOS 74.85%`, `26W-22L-52D`, PGN median `575` vs `424 nps`) — zero Elo cost at equal nodes.
   - Time control `30+0.5`: **`+111.37 ± 35.31` Elo** (`LOS 100.00%`, `37W-6L-57D`, `PairsRatio 28.00`, `Ptnml [0,1,21,24,4]`, PGN median `632 nps / 869 nodes` vs `410 nps / 514 nodes`).
+
+## Verified measurements (`T1-256x10`, Intel Iris Xe Gen12LP 80 EU, SYCL-INT8 ESIMD)
+
+- **Stage timing (`LC0_SYCL_T1_PROFILE=1`, `B=32`, per encoder block):**
+  - `oneMKL` FP16 `qk (0.388 ms) + softmax (0.275 ms) + av (0.385 ms)` = `1.048 ms` → ESIMD DP4A `SageAttnD32` **`0.42–0.51 ms`** (`>2.1×` faster, plus fused `quantizeToU8`).
+- **Raw GPU throughput (`backendbench`, `t1_full_dyn_fix.qcal`):**
+  - `B=1`: `118 → 123` (`+4.2%`), `B=16`: `522 → 549` (`+5.2%`), `B=32`: `597 → 603` (`+1.0%`), `B=64`: `549 → 587` (`+6.9%`), `B=128`: `517 → 567` (`+9.7%`).
+- **Warm ABBA `lc0 benchmark` (`--num-positions=5 --threads=2 --minibatch-size=0`):**
+  - `W3_111` base: `631` / `609` → `620.0 nps`
+  - `W3_111` + ESIMD SageAttention: `789` / `766` → **`777.5 nps` (`+25.4%` vs `W3_111` base; `+115%` vs FP16/FP32 `362 nps`)**
+- **300-FEN accuracy vs FP32:** `90.7%` top-1, `mean |dV| 0.0172` (vs `0.0174` base), `KL 0.0042`, `rule50 >= 10` `27/30 (90.0%)`, `max |dV| 0.0222` (vs `0.0232` base).

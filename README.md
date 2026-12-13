@@ -46,7 +46,7 @@ Sidecars in [`qcal-v2/`](qcal-v2/) (checksums in [`qcal-v2/SHA256SUMS`](qcal-v2/
 | Backend | Branch | Notes |
 | --- | --- | --- |
 | **DirectML** | `experiment/qcal-v2-directml` | Requires `dp4a_int8=true` (enables DP4A [SageAttention](qcal-v2/SAGE_ATTENTION.md) automatically on `D=32` transformers; override with `sage_attn=false`); keep `dxcompiler.dll` and `dxil.dll` beside `lc0.exe` |
-| **SYCL-INT8** | `experiment/qcal-v2-sycl` | Pass `max_batch=128` for 2-engine matches on a 2 GB iGPU |
+| **SYCL-INT8** | `experiment/qcal-v2-sycl` | Enables ESIMD DP4A [SageAttention](qcal-v2/SAGE_ATTENTION.md) automatically on `D=32` transformers (override with `sage_attn=false`); pass `max_batch=128` for 2-engine matches on a 2 GB iGPU |
 | **BLAS-INT8** | `experiment/qcal-v2-blas` | AVX-512 VNNI or AVX2 CPU |
 
 ```powershell
@@ -73,7 +73,7 @@ Measured solo on **Intel Core i5-1135G7 (4C/8T, AVX-512 VNNI) + Intel Iris Xe Ge
 | **DirectML** | **T1** (`t1_full_dyn_fix` + [SageAttn](qcal-v2/SAGE_ATTENTION.md)) | 223 | **1,121** *(665 w/o Sage)* | +403% | — |
 | **DirectML** | **T79** (`t79_p2_dyn_fix` / `t79_wino_f2_dyn`) | 386 | **1,368** | +254% | 292 |
 | **DirectML** | **T74** (`t74_p2_dyn_fix` / `t74_wino_f2_dyn`) | 1,605 | **3,870** | +141% | 892 |
-| **SYCL-INT8** | **T1** (`t1_full_dyn_fix`) | 362 | **546** | +51% | — |
+| **SYCL-INT8** | **T1** (`t1_full_dyn_fix` + [SageAttn](qcal-v2/SAGE_ATTENTION.md)) | 362 | **778** *(620 w/o Sage)* | +115% | — |
 | **SYCL-INT8** | **T79** (`t79_p2_dyn_fix` / `t79_wino_f2_dyn`) | 1,012 | **2,114** | +109% | 870 *(vs 1,013 spatial)* |
 | **SYCL-INT8** | **T74** (`t74_p2_dyn_fix` / `t74_wino_f2_dyn`) | 1,978 | **3,628** | +83% | 2,194 |
 | **BLAS-INT8** | **T1** (`t1_full_dyn_fix`) | 86.5 | **330.5** | +282% | — |
@@ -89,7 +89,7 @@ Spatial INT8 is currently the fastest path on all three backends. Winograd `F(2�
 | **DirectML** | **T1** (`111/111` + SageAttn) | 93.7% / 0.0170 / 0.0040 | — |
 | **DirectML** | **T79** | 93.7% / 0.0087 / 0.0015 | **97.7% / 0.0062 / 0.0006** |
 | **DirectML** | **T74** | 94.7% / 0.0103 / 0.0019 | **98.3% / 0.0077 / 0.0007** |
-| **SYCL-INT8** | **T1** (`111/111`) | 92.0% / 0.0174 / 0.0039 | — |
+| **SYCL-INT8** | **T1** (`111/111` + SageAttn) | 90.7% / 0.0172 / 0.0042 | — |
 | **SYCL-INT8** | **T79** | 95.0% / 0.0093 / 0.0015 | **96.7% / 0.0060 / 0.0005** |
 | **SYCL-INT8** | **T74** | 95.0% / 0.0115 / 0.0021 | **97.7% / 0.0074 / 0.0007** |
 | **BLAS-INT8** | **T1** (`111/111`) | 90.3% / 0.0164 / 0.0039 | — |
