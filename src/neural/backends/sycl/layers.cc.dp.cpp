@@ -138,7 +138,7 @@ void Int8DenseGemm(DataType* out, const DataType* in, int rows, int num_inputs,
                    const float* comb_scales, float inv_act_scale, int act_zp,
                    bool dynamic_act, uint8_t* int8_buf, int32_t* s32_buf,
                    const int32_t* zero_co, float* row_scales,
-                   sycl::queue& sycl_queue) {
+                   sycl::queue& sycl_queue, bool skip_static_quant = false) {
   if (dynamic_act) {
     quantizeSymmetricS8PerRow(int8_buf, row_scales, in, rows, num_inputs,
                               sycl_queue);
@@ -150,8 +150,12 @@ void Int8DenseGemm(DataType* out, const DataType* in, int rows, int num_inputs,
     dequantRowScaled(out, s32_buf, row_scales, w_scales, (DataType*)nullptr,
                      rows, num_outputs, sycl_queue);
   } else {
-    quantizeToU8<DataType>(int8_buf, in, rows * num_inputs, inv_act_scale,
-                           act_zp, sycl_queue);
+    // Phase-3 Front A: fused callers (e.g. SQ109 ip_emb) may have already
+    // filled int8_buf; then only the GEMM + dequant run here.
+    if (!skip_static_quant) {
+      quantizeToU8<DataType>(int8_buf, in, rows * num_inputs, inv_act_scale,
+                             act_zp, sycl_queue);
+    }
     oneapi::mkl::blas::column_major::gemm_bias(
         sycl_queue, transpose_type_transpose, transpose_type_notranspose,
         oneapi::mkl::offset::fix, num_outputs, rows, num_inputs, 1.0f, w_s8,
@@ -2433,6 +2437,31 @@ static void cublasXGemmBatched(transpose_type transa,
   #endif
 }
 
+// Front-A T1 profiling (Phase 3): LC0_SYCL_T1_PROFILE=1 prints per-stage GPU
+// ms (env-gated chrono + queue.wait() between stages, same pattern as
+// LC0_SYCL_WINO_PROFILE). Zero overhead when the env var is unset; no
+// mutexes (thread-local use is confined to explicit profile runs).
+namespace {
+inline bool T1ProfileOn() {
+  static const bool on = (std::getenv("LC0_SYCL_T1_PROFILE") != nullptr);
+  return on;
+}
+// Debug escape hatch for the Phase-3 Front A fusions (mirrors DirectML's
+// LC0_DML_NO_LNQUANT=1): with LC0_SYCL_NO_T1FUSION=1 the original unfused
+// dispatch pairs run instead. Used for accuracy/ABBA A/B comparisons.
+inline bool T1FusionOff() {
+  static const bool off = (std::getenv("LC0_SYCL_NO_T1FUSION") != nullptr);
+  return off;
+}
+inline std::chrono::steady_clock::time_point T1Now() {
+  return std::chrono::steady_clock::now();
+}
+inline double T1Ms(const std::chrono::steady_clock::time_point& a,
+                   const std::chrono::steady_clock::time_point& b) {
+  return std::chrono::duration<double, std::milli>(b - a).count();
+}
+}  // namespace
+
 // input/output tensor is in_out_tensor, others are used as scratch.
 template <typename DataType>
 void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
@@ -2451,6 +2480,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
   const int d_model = mha_q_size_;
   const int depth = d_model / encoder_heads_;
+  // Front-A T1 profiling (Phase 3): per-stage GPU ms when
+  // LC0_SYCL_T1_PROFILE=1. Zero overhead when unset.
+  const bool do_t1_profile = T1ProfileOn();
+  if (do_t1_profile) sycl_queue.wait();
+  auto t1_tp = T1Now();
+  double t1_smolgen = 0.0, t1_qkv = 0.0, t1_qk = 0.0, t1_softmax = 0.0;
+  double t1_av = 0.0, t1_dense = 0.0, t1_ln1 = 0.0, t1_ffn = 0.0;
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
   const bool run_int8 = use_int8_ && int8_act_buf != nullptr &&
                         int32_gemm_buf != nullptr && int32_zero_co != nullptr;
@@ -2521,6 +2557,9 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       }
     }
 
+    // Phase-3 Front A: set when the fused dense1 LN already emitted dense2's
+    // dynamic u8 + row scales (same tensor), so dense2 skips its quantize.
+    bool smol_dense2_quant_ready = false;
     {
       // Hidden 1 dense.
       // input shape: N, 64 * hidden_channels
@@ -2573,10 +2612,21 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       if (run_smol_int8) {
         // Dequant is bias-free; LayerNorm applies FBC bias + LN smoothing.
-        LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
-                            smol_dense1_b, (DataType*)nullptr,
-                            smol_ln1_gammas, smol_ln1_betas, 1e-3, 1.0,
-                            smolgen_activation_, sycl_queue);
+        if (use_int8_ln_fusion && smol_dense2_dynamic_ && !T1FusionOff()) {
+          // Phase-3 Front A: fuse this LN with dense2's dynamic row quantize
+          // (same tensor), saving one dispatch + one fp16 round-trip.
+          LayerNormQuantizeDynRow<DataType>(
+              batch, num_outputs, scratch, buffer1, smol_dense1_b,
+              (DataType*)nullptr, smol_ln1_gammas, smol_ln1_betas, 1e-3, 1.0,
+              smolgen_activation_, smol_int8_buf_, smol_row_scales_, 1,
+              sycl_queue);
+          smol_dense2_quant_ready = true;
+        } else {
+          LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
+                              smol_dense1_b, (DataType*)nullptr,
+                              smol_ln1_gammas, smol_ln1_betas, 1e-3, 1.0,
+                              smolgen_activation_, sycl_queue);
+        }
       }
 #endif
     }
@@ -2591,8 +2641,10 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       if (run_smol_int8) {
         if (smol_dense2_dynamic_) {
-          quantizeSymmetricS8PerRow(smol_int8_buf_, smol_row_scales_, scratch,
-                                    batch, num_inputs, sycl_queue);
+          if (!smol_dense2_quant_ready) {
+            quantizeSymmetricS8PerRow(smol_int8_buf_, smol_row_scales_, scratch,
+                                      batch, num_inputs, sycl_queue);
+          }
           oneapi::mkl::blas::column_major::gemm_bias(
               sycl_queue, transpose_type_transpose,
               transpose_type_notranspose, oneapi::mkl::offset::fix,
@@ -2633,6 +2685,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       if (run_smol_int8) {
         // Dequant is bias-free; LayerNorm applies FBC bias + LN smoothing.
+        // NOTE (measured, Phase-3 Front A): a fused LN + sub-row dynamic
+        // quantize was tried here and reverted. The duplicated LN math drifts
+        // by 1 ulp on rare elements under icx fast-math (context-dependent
+        // contraction), which crosses quantize boundaries (9/300 FENs,
+        // max |dV| 0.0216). The whole-row F1 fusion above is unaffected
+        // (bit-exact, 300/300).
         LayerNorm<DataType>(batch, num_outputs, scratch, buffer1,
                             smol_dense2_b, (DataType*)nullptr,
                             smol_ln2_gammas, smol_ln2_betas, 1e-3, 1.0,
@@ -2693,6 +2751,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_smolgen = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   DataType* mha_q;
   DataType* mha_k;
   DataType* mha_v;
@@ -2751,6 +2815,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_qkv = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   // Apply split_heads() to q, k and v
   // which basically transposes (batch_size, 64, num_heads, depth)
   // to (batch_size, num_heads, 64, depth)
@@ -2803,6 +2873,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_, sycl_queue_);
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_qk = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   // attention_weights = tf.nn.softmax(scaled_attention_logits, axis = -1)
   // attention_weights -> buffer1
   if (has_smolgen_) {
@@ -2812,6 +2888,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   } else {
     Softmax(encoder_heads_ * N * 64, 64, buffer1, buffer1,
             (const DataType*)nullptr, sycl_queue_);
+  }
+
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_softmax = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
   }
 
   {
@@ -2831,6 +2913,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         d_model /*LDC*/,
         // 64 * d_model /*strideC*/,
         N * encoder_heads_, sycl_queue_);
+  }
+
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_av = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
   }
 
   // #final dense layer (mha_dense), buffer2 -> buffer1
@@ -2861,6 +2949,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_dense = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
   // buffer1/in_out_tensor -> scratch
   if (run_int8 && use_fusion) {
@@ -2874,6 +2968,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1,
                         mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
                         default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_);
+  }
+
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_ln1 = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
   }
 
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
@@ -2962,6 +3062,12 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_ffn = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   // LN2: skip connection and layer normilization (also bias add of prev gemm)
   // buffer1/scratch -> in_out_tensor. When a next block exists, also emit its
   // QKV input in u8 in the same pass.
@@ -2975,6 +3081,14 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     LayerNorm<DataType>(N * 64, embedding_op_size_, in_out_tensor, buffer1,
                         ffn_dense2_b, scratch, ln2_gammas, ln2_betas,
                         default_eps_, alpha_, ACTIVATION_NONE, sycl_queue_);
+  }
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    const double t1_ln2 = T1Ms(t1_tp, T1Now());
+    CERR << "T1prof block N=" << N << " smolgen=" << t1_smolgen << "ms qkv="
+         << t1_qkv << "ms qk=" << t1_qk << "ms softmax=" << t1_softmax
+         << "ms av=" << t1_av << "ms dense=" << t1_dense << "ms ln1="
+         << t1_ln1 << "ms ffn=" << t1_ffn << "ms ln2=" << t1_ln2 << "ms.";
   }
 }
 
@@ -2990,6 +3104,10 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
   DataType* buffer2 = input2_tensor + scratch_size / (2 * sizeof(DataType));
 
   int inputC = this->input_->GetC();
+  const bool do_t1_profile = T1ProfileOn();
+  if (do_t1_profile) sycl_queue.wait();
+  auto t1_tp = T1Now();
+  double t1_pemb = 0.0, t1_penc = 0.0, t1_pwqk = 0.0;
   if (!attention_body_)
     convertNCHWtoNHWC((DataType*)scratch, input, N, inputC, N, inputC, 8, 8, sycl_queue);
 
@@ -3044,10 +3162,22 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_pemb = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   // 2. Encoder layers
   for (const auto pEnc : encoder_weights_) {
     pEnc->Eval(N, input2_tensor, (DataType*)scratch, buffer1, buffer2, sycl_queue, offset_pointers);
   }  // End of encoder blocks
+
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_penc = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
 
   DataType* wq;
   DataType* wk;
@@ -3122,6 +3252,12 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_pwqk = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   // dk = tf.math.sqrt(tf.cast(tf.shape(keys)[-1], self.model_dtype))
   // policy matmul_qk = tf.matmul(queries, keys, transpose_b=True)
   // policy_attn_logits = matmul_qk / dk
@@ -3177,6 +3313,13 @@ void AttentionPolicyHead<DataType>::Eval(int N, DataType* output, const DataType
   {
   ComputePromotionLogits<DataType>(N, policy_d_model_, promotion_logits, wk,
                                    ip4_pol_w_, output, sycl_queue);
+  }
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    const double t1_pattn = T1Ms(t1_tp, T1Now());
+    CERR << "T1prof polhead N=" << N << " pemb=" << t1_pemb << "ms penc="
+         << t1_penc << "ms wqk=" << t1_pwqk << "ms attn=" << t1_pattn
+         << "ms.";
   }
 }
 
@@ -3575,6 +3718,10 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
   DataType* output_tensor = (DataType*)output;
   DataType* buffer1 = (DataType*)input2;
   DataType* buffer2 = buffer1 + scratch_size / (2 * sizeof(DataType));
+  const bool do_t1_profile = T1ProfileOn();
+  if (do_t1_profile) sycl_queue.wait();
+  auto t1_tp = T1Now();
+  double t1_embed = 0.0;
 
   int inputC = input_c_;
   if (num_resi_blocks_ == 0) {
@@ -3646,14 +3793,28 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
         // SQ109: stored INT8 weights carry x100 in the plane-109 column, so
         // divide input plane 109 by 100 before quantize. In-place on temp,
         // which LayerNorm below fully overwrites (dead after this GEMM).
-        if (ip_emb_sq109_) {
-          ScalePlane109<DataType>(temp, batch, num_inputs, sycl_queue);
+        // Phase-3 Front A: static path fuses the scale + quantize; the
+        // pre-quantized u8 then feeds the GEMM directly.
+        if (ip_emb_sq109_ && !ip_emb_dynamic_act_ && !T1FusionOff()) {
+          ScalePlane109QuantizeU8<DataType>(
+              ip_emb_u8_, temp, batch, num_inputs, ip_emb_inv_act_scale_,
+              ip_emb_act_zp_, sycl_queue);
+          Int8DenseGemm(embedding, temp, batch, num_inputs, num_outputs,
+                        ip_emb_s8_, ip_emb_w_scales_, ip_emb_comb_scales_,
+                        ip_emb_inv_act_scale_, ip_emb_act_zp_,
+                        ip_emb_dynamic_act_, ip_emb_u8_, ip_emb_s32_,
+                        ip_emb_zero_, ip_emb_row_scales_, sycl_queue,
+                        /*skip_static_quant=*/true);
+        } else {
+          if (ip_emb_sq109_) {
+            ScalePlane109<DataType>(temp, batch, num_inputs, sycl_queue);
+          }
+          Int8DenseGemm(embedding, temp, batch, num_inputs, num_outputs,
+                        ip_emb_s8_, ip_emb_w_scales_, ip_emb_comb_scales_,
+                        ip_emb_inv_act_scale_, ip_emb_act_zp_,
+                        ip_emb_dynamic_act_, ip_emb_u8_, ip_emb_s32_,
+                        ip_emb_zero_, ip_emb_row_scales_, sycl_queue);
         }
-        Int8DenseGemm(embedding, temp, batch, num_inputs, num_outputs,
-                      ip_emb_s8_, ip_emb_w_scales_, ip_emb_comb_scales_,
-                      ip_emb_inv_act_scale_, ip_emb_act_zp_,
-                      ip_emb_dynamic_act_, ip_emb_u8_, ip_emb_s32_,
-                      ip_emb_zero_, ip_emb_row_scales_, sycl_queue);
       } else
 #endif
       {
@@ -3716,16 +3877,30 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       if (use_ip_emb_int8_ && num_inputs == ip_emb_in_ch_) {
         // SQ109: see dense-PE branch above. In-place on scratch, which is
         // dead after this GEMM (encoders reuse it as staging).
-        if (ip_emb_sq109_) {
-          ScalePlane109<DataType>((DataType*)scratch, batch, num_inputs,
-                                  sycl_queue);
+        // Phase-3 Front A: static path fuses the scale + quantize; the
+        // pre-quantized u8 then feeds the GEMM directly.
+        if (ip_emb_sq109_ && !ip_emb_dynamic_act_ && !T1FusionOff()) {
+          ScalePlane109QuantizeU8<DataType>(
+              ip_emb_u8_, (DataType*)scratch, batch, num_inputs,
+              ip_emb_inv_act_scale_, ip_emb_act_zp_, sycl_queue);
+          Int8DenseGemm(embedding, (DataType*)scratch, batch, num_inputs,
+                        num_outputs, ip_emb_s8_, ip_emb_w_scales_,
+                        ip_emb_comb_scales_, ip_emb_inv_act_scale_,
+                        ip_emb_act_zp_, ip_emb_dynamic_act_, ip_emb_u8_,
+                        ip_emb_s32_, ip_emb_zero_, ip_emb_row_scales_,
+                        sycl_queue, /*skip_static_quant=*/true);
+        } else {
+          if (ip_emb_sq109_) {
+            ScalePlane109<DataType>((DataType*)scratch, batch, num_inputs,
+                                    sycl_queue);
+          }
+          Int8DenseGemm(embedding, (DataType*)scratch, batch, num_inputs,
+                        num_outputs, ip_emb_s8_, ip_emb_w_scales_,
+                        ip_emb_comb_scales_, ip_emb_inv_act_scale_,
+                        ip_emb_act_zp_, ip_emb_dynamic_act_, ip_emb_u8_,
+                        ip_emb_s32_, ip_emb_zero_, ip_emb_row_scales_,
+                        sycl_queue);
         }
-        Int8DenseGemm(embedding, (DataType*)scratch, batch, num_inputs,
-                      num_outputs, ip_emb_s8_, ip_emb_w_scales_,
-                      ip_emb_comb_scales_, ip_emb_inv_act_scale_,
-                      ip_emb_act_zp_, ip_emb_dynamic_act_, ip_emb_u8_,
-                      ip_emb_s32_, ip_emb_zero_, ip_emb_row_scales_,
-                      sycl_queue);
       } else
 #endif
       {
@@ -3743,6 +3918,12 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
                                  ip_add_gate_, N, 64, embedding_op_size_,
                                  sycl_queue);
     }
+  }
+
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_embed = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
   }
 
   // 2. Encoder blocks
@@ -3767,6 +3948,12 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
                fuse_next ? next->qkv_zp() : 0, use_int8_ln_fusion_);
     prev_qkv_quantized = fuse_next;
   }  // End of encoder blocks
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    const double t1_enc = T1Ms(t1_tp, T1Now());
+    CERR << "T1prof trunk N=" << N << " embed=" << t1_embed << "ms encoders="
+         << t1_enc << "ms.";
+  }
 }
 
 template <typename DataType>
@@ -3879,6 +4066,10 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
                                size_t scratch_size, sycl::queue &sycl_queue,
                                DataType***) {
   DataType* buffer = (DataType*)input2;
+  const bool do_t1_profile = T1ProfileOn();
+  if (do_t1_profile) sycl_queue.wait();
+  auto t1_tp = T1Now();
+  double t1_vip = 0.0, t1_vd1 = 0.0;
   {
     const int num_inputs = this->input_->GetC();
     const int num_outputs = embedding_size_;
@@ -3907,6 +4098,12 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     }
   }
 
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_vip = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
+  }
+
   {
     // Value dense 1
     const int num_inputs = embedding_size_ * 64;
@@ -3930,6 +4127,12 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     }
     addBiasBatched<DataType>(layer_out, layer_out, ip1_val_b_, 1, batch,
                              num_outputs, act_, sycl_queue);
+  }
+
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    t1_vd1 = T1Ms(t1_tp, T1Now());
+    t1_tp = T1Now();
   }
 
   {
@@ -3957,6 +4160,12 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     addVectors(layer_out, layer_out, ip2_val_b_, num_outputs * batch,
                num_outputs * batch, num_outputs,
                wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, sycl_queue);
+  }
+  if (do_t1_profile) {
+    sycl_queue.wait();
+    const double t1_vd2 = T1Ms(t1_tp, T1Now());
+    CERR << "T1prof valhead N=" << N << " ip=" << t1_vip << "ms d1="
+         << t1_vd1 << "ms d2=" << t1_vd2 << "ms.";
   }
 }
 

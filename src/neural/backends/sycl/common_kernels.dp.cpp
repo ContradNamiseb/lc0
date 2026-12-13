@@ -1505,6 +1505,264 @@ void LayerNorm(int N, int C, T* output, const T* input, const T* bias,
   }
 }
 
+// Phase-3 Front A: fused LayerNorm + dynamic per-row INT8 quantize. The LN
+// math below is a verbatim copy of layer_norm_kernel (do not diverge it);
+// only the epilogue differs (rounded-value absmax/scales + u8 writes).
+// Bit-exact vs the unfused pair: absmax and q operate on the rounded T
+// outputs with the quantizeSymmetricS8PerRow contract (scale =
+// max(absmax,1e-6)/127, q = clamp(rint(x/scale),-127,127) as u8 q+128;
+// max is order-independent, so the different reduction shape is exact).
+// quant_subrows splits each LN row into contiguous sub-rows for the
+// absmax/scales (1 = whole row).
+template <typename T>
+void layer_norm_quantize_dyn_row_kernel(
+    int N, int C, T* output, const T* input, const T* bias, const T* skip,
+    const T* gammas, const T* betas, float ep, float alpha,
+    ActivationFunction act, uint8_t* quantized_out, float* row_scales,
+    int quant_subrows, const sycl::nd_item<3>& item_ct1,
+    sycl::local_accessor<float, 2> sum, sycl::local_accessor<float, 1> maxred) {
+  int n = item_ct1.get_group(2) * item_ct1.get_local_range(0) +
+          item_ct1.get_local_id(0);
+  if (n >= N) return;
+  int c = (item_ct1.get_local_id(1) * 32 + item_ct1.get_local_id(2)) * 16;
+  bool oobThread = c >= C;
+
+  int biasIndex = c;
+  int tensorIndex = n * C + c;
+
+  float val[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  float oth[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+  const bool fp16 = std::is_same<sycl::half, T>::value;
+  if (!oobThread) {
+    // Load from memory (16 elements a time)
+    if (fp16) {
+      sycl::half inp[8];
+      copyAs<sycl::uint4>(&inp[0], &input[tensorIndex]);
+      for (int i = 0; i < 8; i++) val[i] = (float)inp[i];
+      copyAs<sycl::uint4>(&inp[0], &input[tensorIndex + 8]);
+      for (int i = 0; i < 8; i++) val[i + 8] = (float)inp[i];
+      copyAs<sycl::uint4>(&inp[0], &bias[biasIndex]);
+      for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
+      copyAs<sycl::uint4>(&inp[0], &bias[biasIndex + 8]);
+      for (int i = 0; i < 8; i++) oth[i + 8] = (float)inp[i];
+      for (int i = 0; i < 16; i++) val[i] += oth[i];
+    } else {
+      copyAs<sycl::uint4>(&val[0], &input[tensorIndex]);
+      copyAs<sycl::uint4>(&val[4], &input[tensorIndex + 4]);
+      copyAs<sycl::uint4>(&val[8], &input[tensorIndex + 8]);
+      copyAs<sycl::uint4>(&val[12], &input[tensorIndex + 12]);
+      copyAs<sycl::uint4>(&oth[0], &bias[biasIndex]);
+      copyAs<sycl::uint4>(&oth[4], &bias[biasIndex + 4]);
+      copyAs<sycl::uint4>(&oth[8], &bias[biasIndex + 8]);
+      copyAs<sycl::uint4>(&oth[12], &bias[biasIndex + 12]);
+      for (int i = 0; i < 16; i++) val[i] += oth[i];
+    }
+  }
+
+  if (!oobThread) {
+    if (skip != nullptr) {
+      // Load from memory (16 elements a time)
+      if (fp16) {
+        sycl::half inp[8];
+        copyAs<sycl::uint4>(&inp[0], &skip[tensorIndex]);
+        for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
+        copyAs<sycl::uint4>(&inp[0], &skip[tensorIndex + 8]);
+        for (int i = 0; i < 8; i++) oth[i + 8] = (float)inp[i];
+      } else {
+        copyAs<sycl::uint4>(&oth[0], &skip[tensorIndex]);
+        copyAs<sycl::uint4>(&oth[4], &skip[tensorIndex + 4]);
+        copyAs<sycl::uint4>(&oth[8], &skip[tensorIndex + 8]);
+        copyAs<sycl::uint4>(&oth[12], &skip[tensorIndex + 12]);
+      }
+    }
+  }
+
+  // 1. Compute mean
+  float s = 0;
+  if (!oobThread)
+    if (skip != nullptr) {
+      for (int i = 0; i < 16; i++) {
+        val[i] = activate(val[i], act) * alpha + oth[i];
+        s += val[i];
+      }
+    } else {
+      for (int i = 0; i < 16; i++) {
+        val[i] = activate(val[i], act) * alpha;
+        s += val[i];
+      }
+    }
+
+  s = shared_sum_for_layer_norm(s, item_ct1, sum);
+  float mean = s / C;
+
+  // 2. Compute varience
+  s = 0;
+  if (!oobThread)
+    for (int i = 0; i < 16; i++) {
+      float d = val[i] - mean;
+      float d_sq = d * d;
+      s += d_sq;
+    }
+  s = shared_sum_for_layer_norm(s, item_ct1, sum);
+  float var = s / C;
+
+  if (!oobThread) {
+    // Load from memory (16 elements a time)
+    if (fp16) {
+      sycl::half inp[8];
+      copyAs<sycl::uint4>(&inp[0], &gammas[biasIndex]);
+      for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
+      copyAs<sycl::uint4>(&inp[0], &gammas[biasIndex + 8]);
+      for (int i = 0; i < 8; i++) oth[i + 8] = (float)inp[i];
+    } else {
+      copyAs<sycl::uint4>(&oth[0], &gammas[biasIndex]);
+      copyAs<sycl::uint4>(&oth[4], &gammas[biasIndex + 4]);
+      copyAs<sycl::uint4>(&oth[8], &gammas[biasIndex + 8]);
+      copyAs<sycl::uint4>(&oth[12], &gammas[biasIndex + 12]);
+    }
+  }
+
+  // 3. Normalize
+  for (int i = 0; i < 16; i++) {
+    float d = val[i] - mean;
+    float norm = d / sycl::sqrt(var + ep);
+    float op = norm * oth[i];
+    val[i] = op;
+  }
+
+  if (!oobThread) {
+    // Load from memory (16 elements a time)
+    if (fp16) {
+      sycl::half inp[8];
+      copyAs<sycl::uint4>(&inp[0], &betas[biasIndex]);
+      for (int i = 0; i < 8; i++) oth[i] = (float)inp[i];
+      copyAs<sycl::uint4>(&inp[0], &betas[biasIndex + 8]);
+      for (int i = 0; i < 8; i++) oth[i + 8] = (float)inp[i];
+    } else {
+      copyAs<sycl::uint4>(&oth[0], &betas[biasIndex]);
+      copyAs<sycl::uint4>(&oth[4], &betas[biasIndex + 4]);
+      copyAs<sycl::uint4>(&oth[8], &betas[biasIndex + 8]);
+      copyAs<sycl::uint4>(&oth[12], &betas[biasIndex + 12]);
+    }
+  }
+
+  for (int i = 0; i < 16; i++) {
+    val[i] += oth[i];
+  }
+
+  // 4. Fused dynamic per-row quantize over the rounded outputs.
+  const int n_sub = quant_subrows < 1 ? 1 : quant_subrows;
+  const int sub_cols = C / n_sub;
+  const int lid1 = item_ct1.get_local_id(1);
+  const int lid2 = item_ct1.get_local_id(2);
+  const int flat_lid =
+      lid1 * static_cast<int>(item_ct1.get_local_range(2)) + lid2;
+  const int flat_lsz =
+      static_cast<int>(item_ct1.get_local_range(1)) *
+      static_cast<int>(item_ct1.get_local_range(2));
+  T rnd[16];
+  if (!oobThread) {
+    for (int i = 0; i < 16; i++) rnd[i] = static_cast<T>(val[i]);
+  }
+  for (int st = 0; st < n_sub; ++st) {
+    float thr_max = 0.0f;
+    if (!oobThread) {
+      const int lo = st * sub_cols - c;
+      const int hi = (st + 1) * sub_cols - c;
+      for (int i = 0; i < 16; i++) {
+        if (i >= lo && i < hi) {
+          const float a = sycl::fabs(static_cast<float>(rnd[i]));
+          if (a > thr_max) thr_max = a;
+        }
+      }
+    }
+    maxred[st * flat_lsz + flat_lid] = thr_max;
+  }
+  item_ct1.barrier(sycl::access::fence_space::local_space);
+  if (flat_lid == 0) {
+    for (int st = 0; st < n_sub; ++st) {
+      float row_max = 0.0f;
+      for (int i = 0; i < flat_lsz; ++i) {
+        const float v = maxred[st * flat_lsz + i];
+        if (v > row_max) row_max = v;
+      }
+      float scale = row_max / 127.0f;
+      if (!(scale >= 1e-6f)) scale = 1e-6f;
+      row_scales[n * n_sub + st] = scale;
+      maxred[st * flat_lsz] = scale;  // broadcast slot for the quantize below
+    }
+  }
+  item_ct1.barrier(sycl::access::fence_space::local_space);
+
+  if (!oobThread) {
+    // fp16/fp32 output write (identical values to layer_norm_kernel).
+    if (fp16) {
+      copyAs<sycl::uint4>(&output[tensorIndex], &rnd[0]);
+      copyAs<sycl::uint4>(&output[tensorIndex + 8], &rnd[8]);
+    } else {
+      copyAs<sycl::uint4>(&output[tensorIndex], &rnd[0]);
+      copyAs<sycl::uint4>(&output[tensorIndex + 4], &rnd[4]);
+      copyAs<sycl::uint4>(&output[tensorIndex + 8], &rnd[8]);
+      copyAs<sycl::uint4>(&output[tensorIndex + 12], &rnd[12]);
+    }
+    // u8 quantize write (same contract as quantizeSymmetricS8PerRow).
+    for (int i = 0; i < 16; i += 4) {
+      sycl::uchar4 q;
+      for (int j = 0; j < 4; ++j) {
+        const int sub =
+            (c + i + j) / sub_cols >= n_sub ? n_sub - 1 : (c + i + j) / sub_cols;
+        const float inv = 1.0f / maxred[sub * flat_lsz];
+        float qf = sycl::rint(static_cast<float>(rnd[i + j]) * inv);
+        if (qf > 127.0f) qf = 127.0f;
+        if (qf < -127.0f) qf = -127.0f;
+        q[j] = static_cast<uint8_t>(static_cast<int>(qf) + 128);
+      }
+      *reinterpret_cast<sycl::uchar4*>(quantized_out + tensorIndex + i) = q;
+    }
+  }
+}
+
+template <typename T>
+void LayerNormQuantizeDynRow(int N, int C, T* output, const T* input,
+                             const T* bias, const T* skip, const T* gammas,
+                             const T* betas, float ep, float alpha,
+                             ActivationFunction act, uint8_t* quantized_out,
+                             float* row_scales, int quant_subrows,
+                             sycl::queue& sycl_queue) {
+  // Same launch geometry as LayerNorm (one work-group per row).
+  if (C % 16 != 0) throw Exception("unsupported filter size");
+  if (C > 8192) throw Exception("unsupported filter size");
+
+  sycl::range<3> blockDim(1, 1, 1), gridDim(1, 1, 1);
+  blockDim[2] = 32;
+  blockDim[1] = DivUp(C / 16, 32);
+  blockDim[0] = 1;
+  gridDim[2] = N;
+  gridDim[1] = 1;
+  gridDim[0] = 1;
+
+  {
+    const int flat_lsz = blockDim[1] * blockDim[2];
+    const int n_sub = quant_subrows < 1 ? 1 : quant_subrows;
+    sycl_queue.submit([&](sycl::handler& cgh) {
+      sycl::local_accessor<float, 2> sum_acc_ct1(sycl::range<2>(16, 16), cgh);
+      sycl::local_accessor<float, 1> max_acc_ct1(
+          sycl::range<1>(static_cast<size_t>(n_sub) * flat_lsz), cgh);
+
+      cgh.parallel_for(
+          sycl::nd_range<3>(gridDim * blockDim, blockDim),
+          [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(
+              SYCL_SUB_GROUP_SIZE)]] {
+            layer_norm_quantize_dyn_row_kernel<T>(
+                N, C, output, input, bias, skip, gammas, betas, ep, alpha, act,
+                quantized_out, row_scales, n_sub, item_ct1, sum_acc_ct1,
+                max_acc_ct1);
+          });
+    });
+  }
+}
+
 // Compute promotion logits in a single kernel
 // keys matrix is of N * 64 * C (but we use only last 8 from the 'rows'
 // dimension, so N * 8 * C)
@@ -2018,6 +2276,19 @@ template void LayerNorm<float>(int N, int C, float* output, const float* input,
                                uint8_t* quantized_out, float inv_scale,
                                float zero_point);
 
+template void LayerNormQuantizeDynRow<sycl::half>(
+    int N, int C, sycl::half* output, const sycl::half* input,
+    const sycl::half* bias, const sycl::half* skip, const sycl::half* gammas,
+    const sycl::half* betas, float ep, float alpha, ActivationFunction act,
+    uint8_t* quantized_out, float* row_scales, int quant_subrows,
+    sycl::queue& sycl_queue);
+
+template void LayerNormQuantizeDynRow<float>(
+    int N, int C, float* output, const float* input, const float* bias,
+    const float* skip, const float* gammas, const float* betas, float ep,
+    float alpha, ActivationFunction act, uint8_t* quantized_out,
+    float* row_scales, int quant_subrows, sycl::queue& sycl_queue);
+
 template void ComputePromotionLogits<sycl::half>(int N, int C, sycl::half* output,
                                            const sycl::half* keys, const sycl::half* ppo,
                                            const sycl::half* policy_attn_logits, sycl::queue &sycl_queue);
@@ -2048,6 +2319,46 @@ template void ScalePlane109<sycl::half>(sycl::half* data, int rows, int cols,
                                         sycl::queue& sycl_queue);
 template void ScalePlane109<float>(float* data, int rows, int cols,
                                    sycl::queue& sycl_queue);
+
+template <typename T>
+void ScalePlane109QuantizeU8(uint8_t* dst_u8, const T* src, int rows, int cols,
+                             float inv_scale, int zp,
+                             sycl::queue& sycl_queue) {
+  // Phase-3 Front A: fused SQ109 scale + static uint8 quantize for ip_emb.
+  // Bit-exact vs the unfused pair (ScalePlane109 + quantizeToU8): the plane
+  // uses the same (T)((float)x*0.01f) rounding, then q = clamp(
+  // rint(x*inv_scale)+zp, 0, 255). 100% GPU.
+  if (rows <= 0 || cols <= 109) return;
+  constexpr int kPlane = 109;
+  constexpr float kScale = 0.01f;
+  const float fzp = static_cast<float>(zp);
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+  const int kBlockSize = 256;
+  const int blocks = DivUp(static_cast<int>(total), kBlockSize);
+  sycl_queue.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(blocks) *
+                                       kBlockSize),
+                        sycl::range<1>(kBlockSize)),
+      [=](sycl::nd_item<1> item) {
+        const size_t tid = item.get_global_linear_id();
+        if (tid >= total) return;
+        float v = static_cast<float>(src[tid]);
+        if (static_cast<int>(tid % static_cast<size_t>(cols)) == kPlane) {
+          v = static_cast<float>(static_cast<T>(v * kScale));
+        }
+        const float qf = sycl::clamp(sycl::rint(v * inv_scale + fzp), 0.0f,
+                                     255.0f);
+        dst_u8[tid] = static_cast<uint8_t>(qf);
+      });
+}
+
+template void ScalePlane109QuantizeU8<sycl::half>(
+    uint8_t* dst_u8, const sycl::half* src, int rows, int cols,
+    float inv_scale, int zp, sycl::queue& sycl_queue);
+template void ScalePlane109QuantizeU8<float>(uint8_t* dst_u8, const float* src,
+                                             int rows, int cols,
+                                             float inv_scale, int zp,
+                                             sycl::queue& sycl_queue);
 
 template <typename SrcType>
 void QuantizePromoK8Slice(uint8_t* dst_u8, float* row_scales, const SrcType* wk,

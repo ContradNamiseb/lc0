@@ -133,6 +133,24 @@ void LayerNorm(int N, int C, T* output, const T* input, const T* bias,
                uint8_t* quantized_out = nullptr, float inv_scale = 0.0f,
                float zero_point = 0.0f);
 
+// Phase-3 Front A: fused LayerNorm + dynamic per-row INT8 quantize.
+// Matches the unfused pair (LayerNorm fp16 output + quantizeSymmetricS8PerRow
+// over the stored values) by operating on the rounded T values with the same
+// scale=max(absmax,1e-6)/127, q=clamp(rint(x/scale),-127,127) stored as
+// u8 q+128 contract. The LN output feeds the next dynamic GEMM input,
+// saving one dispatch + one fp16 round-trip per site. quant_subrows splits
+// each LN row into that many contiguous sub-rows for absmax/scales.
+// NOTE (measured): whole-row fusion (subrows=1, smolgen dense1->dense2) is
+// bit-exact (300/300 FENs); the sub-row path was reverted at its call site
+// after showing rare 1-ulp LN drift under icx fast-math (see layers).
+template <typename T>
+void LayerNormQuantizeDynRow(int N, int C, T* output, const T* input,
+                             const T* bias, const T* skip, const T* gammas,
+                             const T* betas, float ep, float alpha,
+                             ActivationFunction act, uint8_t* quantized_out,
+                             float* row_scales, int quant_subrows,
+                             sycl::queue &sycl_queue);
+
 template <typename T>
 void ComputePromotionLogits(int N, int C, T* output, const T* keys,
                             const T* ppo, const T* policy_attn_logits, sycl::queue &sycl_queue);
@@ -141,6 +159,15 @@ void ComputePromotionLogits(int N, int C, T* output, const T* keys,
 // quantize (INT8 ip_emb weights carry x100 in the plane-109 column).
 template <typename T>
 void ScalePlane109(T* data, int rows, int cols, sycl::queue& sycl_queue);
+
+// Phase-3 Front A: fused SQ109 scale + static uint8 quantize for ip_emb.
+// Bit-exact vs the unfused pair (ScalePlane109 + quantizeToU8): the /100
+// uses the same (T)((float)x*0.01f) rounding, then q=clamp(
+// rint(x*inv_scale)+zp,0,255). Saves one dispatch + one fp16 round-trip.
+template <typename T>
+void ScalePlane109QuantizeU8(uint8_t* dst_u8, const T* src, int rows, int cols,
+                             float inv_scale, int zp,
+                             sycl::queue& sycl_queue);
 
 // Wave-3 P3d promo: gather K rows [56,64) of wk [N,64,C] + quantize to
 // [N*8,C]. Dynamic: symmetric s8 per-row (same numerics as
