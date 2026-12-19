@@ -15,21 +15,20 @@
 
   You should have received a copy of the GNU General Public License
   along with this program.  If not, see <https://www.gnu.org/licenses/>.
-   
+
   SPDX-License-Identifier:GNU General Public License v3.0 or later
 */
 
 #pragma once
 
-#include <sycl/sycl.hpp>
-
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <sycl/sycl.hpp>
 
-#include "sycl_common.h"
+#include <vector>
 #include "neural/backends/shared/activation.h"
 #include "neural/network_legacy.h"
+#include "sycl_common.h"
 
 namespace lczero {
 namespace sycldnn_backend {
@@ -53,9 +52,9 @@ class BaseLayer {
   size_t GetOutputSize(int N) const { return sizeof(DataType) * N * C * H * W; }
 
   // Input2 is optional (skip connection).
-  //virtual void Eval(int N, DataType* output, const DataType* input,
-  //                  const DataType* input2, void* scratch, size_t scratch_size,
-  //                  cudnnHandle_t cudnn, dpct::queue_ptr cublas,
+  // virtual void Eval(int N, DataType* output, const DataType* input,
+  //                  const DataType* input2, void* scratch, size_t
+  //                  scratch_size, cudnnHandle_t cudnn, dpct::queue_ptr cublas,
   //                  dpct::queue_ptr stream, DataType*** = nullptr) = 0;
 
   virtual void Eval(int N, DataType* output, const DataType* input,
@@ -93,10 +92,10 @@ class FCLayer : public BaseLayer<DataType> {
   void EnableInt8(const std::vector<int8_t>& w_i8,
                   const std::vector<float>& w_scales, float act_scale,
                   uint8_t act_zp, bool dynamic_act, int max_batch);
-  //void Eval(int N, DataType* output, const DataType* input,
-  //          const DataType* input2, void* scratch, size_t scratch_size,
-  //          cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr stream,
-  //          DataType*** = nullptr) override;
+  // void Eval(int N, DataType* output, const DataType* input,
+  //           const DataType* input2, void* scratch, size_t scratch_size,
+  //           cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr
+  //           stream, DataType*** = nullptr) override;
 
   void Eval(int N, DataType* output, const DataType* input,
             const DataType* input2, void* scratch, size_t scratch_size,
@@ -303,6 +302,18 @@ class ResidualBlock : public BaseLayer<DataType> {
   DataType* b2_;
 };
 
+// Shared INT8 global Smolgen weights lifted to AttentionBody so all encoder
+// blocks reuse one device allocation instead of duplicating it per block.
+struct SmolgenSharedInt8 {
+  bool enabled = false;
+  bool dynamic = false;
+  int8_t* w_s8 = nullptr;
+  float* w_scales = nullptr;
+  float* comb_scales = nullptr;
+  float inv_act_scale = 0.0f;
+  uint8_t act_zp = 0;
+};
+
 template <typename DataType>
 class EncoderBlock {
  public:
@@ -312,7 +323,8 @@ class EncoderBlock {
                int max_batch_size, ActivationFunction smolgen_act,
                ActivationFunction ffn_act, float default_eps, sycl::queue &sycl_queue,
                bool use_int8 = false,
-               const BaseWeights* base_weights = nullptr);
+               const BaseWeights* base_weights = nullptr,
+               const SmolgenSharedInt8* shared_smolgen_int8 = nullptr);
   ~EncoderBlock();
 
   void Eval(int N, DataType* inpop, DataType* scratch0, DataType* scratch1,
@@ -324,9 +336,33 @@ class EncoderBlock {
             bool qkv_already_quantized = false,
             uint8_t* ln2_quantized_out = nullptr,
             float next_qkv_inv_scale = 0.0f, int next_qkv_zp = 0,
-            bool use_int8_ln_fusion = true, bool use_sage_attn = false);
+            bool use_int8_ln_fusion = true, bool use_sage_attn = false,
+            uint8_t* shared_smol_int8_buf = nullptr,
+            float* shared_smol_row_scales = nullptr);
 
-  bool uses_int8() const { return use_int8_ || use_smolgen_int8_ || use_smol_global_int8_; }
+  bool uses_int8() const { return use_int8_ || use_smolgen_int8_ || use_smol_global_int8_;
+  }
+  bool NeedsSmolRowScales() const {
+    return (use_int8_ && use_int8_dynamic()) || use_smolgen_int8_ ||
+           (use_smol_global_int8_ && smol_global_dynamic_);
+  }
+  size_t SmolInt8NeedBytes() const {
+    if (!has_smolgen_ || !(use_smolgen_int8_ || use_smol_global_int8_)) {
+      return 0;
+    }
+    const size_t mb = static_cast<size_t>(max_batch_size_);
+    const size_t heads = static_cast<size_t>(std::max(encoder_heads_, 1));
+    const size_t d_model = static_cast<size_t>(std::max(mha_q_size_, 1));
+    const size_t hidden = static_cast<size_t>(std::max(smol_compress_size_, 1));
+    const size_t d1 = static_cast<size_t>(std::max(smol_dense_1_size_, 1));
+    const size_t gen_sz = (heads > 0 && smol_dense_2_size_ > 0)
+                              ? static_cast<size_t>(smol_dense_2_size_) / heads
+                              : static_cast<size_t>(256);
+    size_t need = mb * 64 * d_model;
+    need = std::max(need, mb * 64 * hidden);
+    need = std::max(need, mb * d1);
+    need = std::max(need, mb * heads * gen_sz);
+    return need; }
   int d_model() const { return mha_q_size_; }
   int d_ff() const { return ffn_dense1_size_; }
   float qkv_inv_scale() const { return qkv_inv_act_scale_; }
@@ -420,6 +456,7 @@ class EncoderBlock {
   size_t smol_int8_cap_ = 0;
   // Shared global smolgen_w INT8 (QCALv2 kind 11, static or dynamic).
   bool use_smol_global_int8_ = false;
+  bool owns_smol_global_int8_ = false;
   int8_t* smol_global_s8_ = nullptr;
   float* smol_global_w_scales_ = nullptr;
   float* smol_global_comb_scales_ = nullptr;
@@ -544,19 +581,21 @@ class EmbeddingLayer : public BaseLayer<DataType> {
   using BaseLayer<DataType>::sycl_queue_;
 
  public:
-  EmbeddingLayer(BaseLayer<DataType>* ip, const std::vector<float>& weights,
+  EmbeddingLayer(BaseLayer<DataType>* ip,
                  const std::vector<float>& biases, void* scratch,
                  ActivationFunction activation, sycl::queue &sycl_queue);
   ~EmbeddingLayer();
+  // Uploads the FP weights unless EnableInt8 already succeeded.
+  void LoadWeights(const std::vector<float>& weights, void* scratch);
   // Optional W8A8 INT8 dense GEMM (Wave-3 P3b MLH ip_mov). Default off.
   void EnableInt8(const std::vector<int8_t>& w_i8,
                   const std::vector<float>& w_scales, float act_scale,
                   uint8_t act_zp, bool dynamic_act, int max_batch);
 
-  //void Eval(int N, DataType* output, const DataType* input,
-  //          const DataType* input2, void* scratch, size_t scratch_size,
-  //          cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr stream,
-  //          DataType*** = nullptr) override;
+  // void Eval(int N, DataType* output, const DataType* input,
+  //           const DataType* input2, void* scratch, size_t scratch_size,
+  //           cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr
+  //           stream, DataType*** = nullptr) override;
 
   void Eval(int N, DataType* output, const DataType* input,
             const DataType* input2, void* scratch, size_t scratch_size,
@@ -599,10 +638,10 @@ class AttentionBody : public BaseLayer<DataType> {
                 sycl::queue &sycl_queue, bool use_int8 = false,
                 bool use_int8_ln_fusion = true, bool use_sage_attn = false);
   ~AttentionBody();
-  //void Eval(int N, DataType* output, const DataType* input,
-  //          const DataType* input2, void* scratch, size_t scratch_size,
-  //          cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr stream,
-  //          DataType*** = nullptr) override;
+  // void Eval(int N, DataType* output, const DataType* input,
+  //           const DataType* input2, void* scratch, size_t scratch_size,
+  //           cudnnHandle_t cudnn, dpct::queue_ptr cublas, dpct::queue_ptr
+  //           stream, DataType*** = nullptr) override;
 
   void Eval(int N, DataType* output, const DataType* input,
             const DataType* input2, void* scratch, size_t scratch_size,
@@ -649,7 +688,16 @@ class AttentionBody : public BaseLayer<DataType> {
   const bool has_gating_;
   const bool has_smolgen_;
 
-  // Dedicated W8A8 INT8 staging buffers (allocated only when INT8 encoders are active).
+  // Shared Smolgen INT8 allocations hoisted from all encoder blocks.
+  SmolgenSharedInt8 shared_smolgen_int8_;
+  int8_t* smol_global_s8_ = nullptr;
+  float* smol_global_w_scales_ = nullptr;
+  float* smol_global_comb_scales_ = nullptr;
+  float* smol_row_scales_ = nullptr;
+  uint8_t* smol_int8_buf_ = nullptr;
+
+  // Dedicated W8A8 INT8 staging buffers (allocated only when INT8 encoders are
+  // active).
   void ensureInt8Scratch(int N, sycl::queue& sycl_queue);
   bool has_int8_encoders_ = false;
   const bool use_int8_ln_fusion_ = true;
@@ -783,9 +831,10 @@ class Int8ConvPolicy : public BaseLayer<DataType> {
   int max_batch_ = 0;
 };
 
-// W8A8 static INT8 residual tower backed by oneDNN SYCL direct INT8 convolutions
-// (Variant C: fused NHWC f16->blocked u8 reorder, conv1+act, conv2->NHWC f16)
-// bridged directly into FP32-accumulated NHWC SE + skip + activation.
+// W8A8 static INT8 residual tower backed by oneDNN SYCL direct INT8
+// convolutions (Variant C: fused NHWC f16->blocked u8 reorder, conv1+act,
+// conv2->NHWC f16) bridged directly into FP32-accumulated NHWC SE + skip +
+// activation.
 template <typename DataType>
 class Int8ResidualTower : public BaseLayer<DataType> {
   using BaseLayer<DataType>::C;

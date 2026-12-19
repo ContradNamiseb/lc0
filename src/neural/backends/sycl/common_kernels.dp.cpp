@@ -15,21 +15,23 @@
 
   You should have received a copy of the GNU General Public License
   along with this program.  If not, see <https://www.gnu.org/licenses/>.
-   
+
   SPDX-License-Identifier:GNU General Public License v3.0 or later
 */
-
-#include <sycl/sycl.hpp>
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <limits>
 
-#include "sycl_common.h"
+#include <sycl/sycl.hpp>
 #include "neural/backends/shared/activation.h"
 #include "neural/tables/attention_policy_map.h"
+#include "sycl_common.h"
 #include "winograd_helper.h"
+#if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
+    !defined(USE_HIPBLAS)
 #include "esimd_sage_attn.h"
+#endif
 #include <cmath>
 
 namespace lczero {
@@ -184,8 +186,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
 
   switch (activation) {
     case ACTIVATION_NONE:
-      //addBiasBatched_kernel<T, ACTIVATION_NONE>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
+      // addBiasBatched_kernel<T, ACTIVATION_NONE>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
         sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
                              addBiasBatched_kernel<T, ACTIVATION_NONE>(output, input, bias,
@@ -193,8 +195,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
                            });
       break;
     case ACTIVATION_SELU:
-      //addBiasBatched_kernel<T, ACTIVATION_SELU>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
+      // addBiasBatched_kernel<T, ACTIVATION_SELU>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
 
         sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -204,8 +206,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
 
       break;
     case ACTIVATION_MISH:
-      //addBiasBatched_kernel<T, ACTIVATION_MISH>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
+      // addBiasBatched_kernel<T, ACTIVATION_MISH>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
 
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -214,8 +216,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
                            });
       break;
     case ACTIVATION_RELU:
-      //addBiasBatched_kernel<T, ACTIVATION_RELU>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
+      // addBiasBatched_kernel<T, ACTIVATION_RELU>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
                              addBiasBatched_kernel<T, ACTIVATION_RELU>(output, input, bias,
@@ -223,8 +225,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
                            });
       break;
     case ACTIVATION_SWISH:
-      //addBiasBatched_kernel<T, ACTIVATION_SWISH>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
+      // addBiasBatched_kernel<T, ACTIVATION_SWISH>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
       
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -233,8 +235,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
                            });
       break;
     case ACTIVATION_RELU_2:  // square relu
-      //addBiasBatched_kernel<T, ACTIVATION_RELU_2>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
+      // addBiasBatched_kernel<T, ACTIVATION_RELU_2>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C);
       
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -320,9 +322,9 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
 
   switch (activation) {
     case ACTIVATION_NONE:
-      //addBiasBatched_kernel<T, ACTIVATION_NONE>
-      //    <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
-       //                                      Nstride);
+      // addBiasBatched_kernel<T, ACTIVATION_NONE>
+      //     <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
+      //                                       Nstride);
        sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
                              addBiasBatched_kernel<T, ACTIVATION_NONE>(output, input, bias,
@@ -340,9 +342,9 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
                             });
       break;
     case ACTIVATION_MISH:
-      //addBiasBatched_kernel<T, ACTIVATION_MISH>
-      //    <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
-       //                                      Nstride);
+      // addBiasBatched_kernel<T, ACTIVATION_MISH>
+      //     <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
+      //                                       Nstride);
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
                              addBiasBatched_kernel<T, ACTIVATION_MISH>(output, input, bias,
@@ -351,9 +353,9 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
 
       break;
     case ACTIVATION_RELU:
-      //addBiasBatched_kernel<T, ACTIVATION_RELU>
-        //  <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
-          //                                   Nstride);
+      // addBiasBatched_kernel<T, ACTIVATION_RELU>
+      //   <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
+      //                                    Nstride);
 
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -362,9 +364,9 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
                             });
       break;
     case ACTIVATION_SWISH:
-      //addBiasBatched_kernel<T, ACTIVATION_SWISH>
-      //    <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
-      //                                       Nstride);
+      // addBiasBatched_kernel<T, ACTIVATION_SWISH>
+      //     <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
+      //                                        Nstride);
 
        sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -374,7 +376,8 @@ void addBiasBatched(T* output, const T* input, const T* bias, int Batch, int N,
       break;
     case ACTIVATION_RELU_2:  // square relu
      // addBiasBatched_kernel<T, ACTIVATION_RELU_2>
-     //     <<<gridDim, blockDim, 0, stream>>>(output, input, bias, N, C,
+                             //     <<<gridDim, blockDim, 0, stream>>>(output,
+                             //     input, bias, N, C,
       //                                       Nstride);
       sycl_queue.parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim),
                            [=](sycl::nd_item<3> item_ct1) {
@@ -2688,7 +2691,8 @@ void fusedSE_SkipAct_Fp16_NHWC_Fast(sycl::half* output, const sycl::half* skip,
           smem[C + tid] = sh;
           item.barrier(sycl::access::fence_space::local_space);
 
-          // 4. Scale + skip + activation using register-cached conv2_out (half4).
+          // 4. Scale + skip + activation using register-cached conv2_out
+          // (half4).
           const int c0 = vc << 2;
           const sycl::float4 vsc(smem[c0], smem[c0 + 1], smem[c0 + 2],
                                  smem[c0 + 3]);
@@ -3423,18 +3427,27 @@ void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
   const int kTiles = 16;
   const int rows = N * kTiles;
   const size_t num_groups = static_cast<size_t>(N) * kTiles;
+  constexpr int kMaxWorkGroupSize = 128;
+  constexpr int kMaxStoredChannels = 4;
+  const int wg_size = std::min(C, kMaxWorkGroupSize);
+  const int channels_per_thread = (C + wg_size - 1) / wg_size;
+  const bool store_channels = channels_per_thread <= kMaxStoredChannels;
   sycl_queue.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(num_groups * static_cast<size_t>(C)),
-                        sycl::range<1>(static_cast<size_t>(C))),
+      sycl::nd_range<1>(sycl::range<1>(num_groups * static_cast<size_t>(wg_size)),
+                        sycl::range<1>(static_cast<size_t>(wg_size))),
       [=](sycl::nd_item<1> item) {
         const sycl::group<1> grp = item.get_group();
         const size_t gid = grp.get_group_linear_id();
         const int tile = static_cast<int>(gid % 16u);
         const int n = static_cast<int>(gid / 16u);
-        const int c = static_cast<int>(item.get_local_linear_id());
-        if (n >= N || c >= C) return;
+        const int tid = static_cast<int>(item.get_local_linear_id());
+        if (n >= N) return;
         const int ti = tile / 4;
         const int tj = tile % 4;
+        float local_amax[16] = {};
+        float local_vv[kMaxStoredChannels][16] = {};
+        int ch_index = 0;
+        for (int c = tid; c < C; c += wg_size, ++ch_index) {
         const SrcType* board =
             src + (static_cast<size_t>(n) * C + c) * 64u;
         float dd[4][4];
@@ -3456,39 +3469,88 @@ void WinogradF2TransformQuantize(int8_t* Vq, float* row_scales,
           eb[y][2] = dd[y][2] - dd[y][1];
           eb[y][3] = dd[y][1] - dd[y][3];
         }
-        float vv[4][4];
+        float vv[16];
         for (int a = 0; a < 4; ++a) {
           for (int b = 0; b < 4; ++b) {
             const float e0 = eb[0][b], e1 = eb[1][b], e2 = eb[2][b],
                         e3 = eb[3][b];
-            vv[a][b] = (a == 0)   ? (e0 - e2)
+              const float value = (a == 0)   ? (e0 - e2)
                        : (a == 1) ? (e1 + e2)
                        : (a == 2) ? (e2 - e1)
                                   : (e1 - e3);
+              vv[a * 4 + b] = value;
+              const float am = sycl::fabs(value);
+              if (am > local_amax[a * 4 + b]) local_amax[a * 4 + b] = am;
+              if (store_channels) local_vv[ch_index][a * 4 + b] = value;
+            }
           }
         }
         float scales[16];
         for (int p = 0; p < 16; ++p) {
-          const float am = sycl::fabs(vv[p / 4][p % 4]);
           const float amax =
-              sycl::reduce_over_group(grp, am, sycl::maximum<float>());
+              sycl::reduce_over_group(grp, local_amax[p], sycl::maximum<float>());
           float scale = amax / 127.0f;
           if (!(scale >= 1e-6f)) scale = 1e-6f;
           scales[p] = scale;
         }
         const int r = n * 16 + tile;
-        if (c == 0) {
+        if (tid == 0) {
           for (int p = 0; p < 16; ++p) {
             row_scales[static_cast<size_t>(r) * 16u + p] = scales[p];
           }
         }
+        ch_index = 0;
+        for (int c = tid; c < C; c += wg_size, ++ch_index) {
+          if (store_channels) {
         for (int p = 0; p < 16; ++p) {
           const float inv = 1.0f / scales[p];
-          float qf = sycl::rint(vv[p / 4][p % 4] * inv);
+          float qf = sycl::rint(local_vv[ch_index][p] * inv);
           if (qf > 127.0f) qf = 127.0f;
           if (qf < -127.0f) qf = -127.0f;
           Vq[(static_cast<size_t>(p) * rows + r) * C + c] =
               static_cast<int8_t>(static_cast<int>(qf));
+            }
+            continue;
+          }
+          // Rare fallback for very large C: recompute the transform so no
+          // per-thread storage scales with C.
+          const SrcType* board = src + (static_cast<size_t>(n) * C + c) * 64u;
+          float dd[4][4];
+          for (int y = 0; y < 4; ++y) {
+            const int py = 2 * ti + y - 1;
+            for (int x = 0; x < 4; ++x) {
+              const int px = 2 * tj + x - 1;
+              float v = 0.0f;
+              if (py >= 0 && py < 8 && px >= 0 && px < 8) {
+                v = static_cast<float>(board[py * 8 + px]);
+              }
+              dd[y][x] = v;
+            }
+          }
+          float eb[4][4];
+          for (int y = 0; y < 4; ++y) {
+            eb[y][0] = dd[y][0] - dd[y][2];
+            eb[y][1] = dd[y][1] + dd[y][2];
+            eb[y][2] = dd[y][2] - dd[y][1];
+            eb[y][3] = dd[y][1] - dd[y][3];
+          }
+          for (int a = 0; a < 4; ++a) {
+            for (int b = 0; b < 4; ++b) {
+              const float e0 = eb[0][b], e1 = eb[1][b], e2 = eb[2][b],
+                          e3 = eb[3][b];
+              const float value = (a == 0)   ? (e0 - e2)
+                                  : (a == 1) ? (e1 + e2)
+                                  : (a == 2) ? (e2 - e1)
+                                             : (e1 - e3);
+              const int p = a * 4 + b;
+              const float inv = 1.0f / scales[p];
+              float qf = sycl::rint(value * inv);
+              if (qf > 127.0f) qf = 127.0f;
+              if (qf < -127.0f) qf = -127.0f;
+              Vq[(static_cast<size_t>(p) * rows + r) * C + c] =
+                  static_cast<int8_t>(static_cast<int>(qf));
+            }
+          }
         }
       });
 }
@@ -3587,9 +3649,25 @@ void SageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr, const T* v_ptr,
                  const T* bias_ptr, T* out_fp, uint8_t* out_u8,
                  float out_inv_scale, float out_zp, float scale,
                  sycl::queue& sycl_queue) {
+#if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
+    !defined(USE_HIPBLAS)
   esimd_sage::launchSageAttnD32<T>(N, H, q_ptr, k_ptr, v_ptr, bias_ptr, out_fp,
                                    out_u8, out_inv_scale, out_zp, scale,
                                    sycl_queue);
+#else
+  (void)N;
+  (void)H;
+  (void)q_ptr;
+  (void)k_ptr;
+  (void)v_ptr;
+  (void)bias_ptr;
+  (void)out_fp;
+  (void)out_u8;
+  (void)out_inv_scale;
+  (void)out_zp;
+  (void)scale;
+  (void)sycl_queue;
+#endif
 }
 
 template void SageAttnD32<float>(int N, int H, const float* q, const float* k,

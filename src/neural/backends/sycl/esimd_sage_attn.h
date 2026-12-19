@@ -2,7 +2,7 @@
   This file is part of Leela Chess Zero.
   Copyright (C) 2026 The LCZero Authors
 
-  Leela Chess is free software: you can redistribute it and/or modify
+  Leela Chess Zero is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
   the Free Software Foundation, either version 3 of the License, or
   (at your option) any later version.
@@ -10,10 +10,14 @@
 
 #pragma once
 
+#include <cstdint>
+
+#if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
+    !defined(USE_HIPBLAS)
+#define SYCL_ESIMD_SAGE_ATTN_AVAILABLE 1
+
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
-
-#include <cstdint>
 #include <type_traits>
 
 namespace lczero {
@@ -54,25 +58,30 @@ ESIMD_INLINE esimd::simd<uint32_t, 32> quant_v_row_u32(
 }
 
 // Hardware DP4A ESIMD SageAttention for D=32 MHA blocks (seq=64).
+// Named after Zhang et al. (ICLR 2025, SageAttention, arXiv:2410.02367;
+// SageAttention2, arXiv:2411.10958): mean(K)-smoothed INT8 K quantization
+// follows their mu_K smoothing; this kernel diverges by using per-row
+// max-normalized q_P = round(127 * exp(s - m)) with fused Smolgen bias,
+// and fuses static u8 output requantization.
 // 8 ESIMD work-items per (batch n, head h); each work-item owns 8 tokens
 // and executes native 16-wide __esimd_ssdp4a for both QK^T and P*V, plus
 // optional fused static uint8 quantization directly into int8_act_buf.
+// Only cross-thread K/V tensors and reduction scratch live in SLM
+// (5,632 B total); each owned Q/P row is quantized and consumed from
+// ESIMD GRF registers in one fused per-row pass (no Q/P SLM traffic).
 template <typename T>
 void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
                        const T* v_ptr, const T* bias_ptr, T* out_fp,
                        uint8_t* out_u8, float out_inv_scale, float out_zp,
                        float scale, sycl::queue& sycl_queue) {
-  // SLM byte offsets (12,288 B = 12 KB exact, all 32-byte aligned):
-  constexpr uint32_t kOffQ     = 0u;      // Q_i8[64][8]   int32  (2,048 B)
-  constexpr uint32_t kOffK     = 2048u;   // K_i8[8][64]   int32  (2,048 B)
-  constexpr uint32_t kOffQSc   = 4096u;   // q_scale[64]   float  (  256 B)
-  constexpr uint32_t kOffKSc   = 4352u;   // k_scale[64]   float  (  256 B)
-  constexpr uint32_t kOffPart  = 4608u;   // part[8][32]   float  (1,024 B)
-  constexpr uint32_t kOffKMean = 5632u;   // k_mean[32]    float  (  128 B)
-  constexpr uint32_t kOffP     = 5760u;   // P_i8[64][16]  int32  (4,096 B)
-  constexpr uint32_t kOffPSc   = 9856u;   // p_scale[64]   float  (  256 B)
-  constexpr uint32_t kOffV     = 10112u;  // V_i8[16][32]  int32  (2,048 B)
-  constexpr uint32_t kOffVSc   = 12160u;  // v_scale[32]   float  (  128 B)
+  if (N <= 0 || H <= 0) return;
+  // SLM byte offsets (5,632 B = 5.5 KiB, all 32-byte aligned):
+  constexpr uint32_t kOffK     = 0u;   // K_i8[8][64]   int32  (2,048 B)
+  constexpr uint32_t kOffKSc   = 2048u;   // k_scale[64]   float  (  256 B)
+  constexpr uint32_t kOffPart  = 2304u;   // part[8][32]   float  (1,024 B)
+  constexpr uint32_t kOffKMean = 3328u;   // k_mean[32]    float  (  128 B)
+  constexpr uint32_t kOffV     = 3456u;  // V_i8[16][32]  int32  (2,048 B)
+  constexpr uint32_t kOffVSc   = 5504u;  // v_scale[32]   float  (  128 B)
 
   sycl_queue.submit([&](sycl::handler& cgh) {
     cgh.parallel_for(
@@ -80,7 +89,7 @@ void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
                                          static_cast<size_t>(H)),
                           sycl::range<2>(8u, 1u)),
         [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-          esimd::slm_init<12288u>();
+          esimd::slm_init<5632u>();
 
           const uint32_t n = static_cast<uint32_t>(item.get_group(0));
           const uint32_t h = static_cast<uint32_t>(item.get_group(1));
@@ -92,32 +101,7 @@ void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
               static_cast<size_t>(n * 64u + r0) * HD + h * 32u;
 
           // =================================================================
-          // Phase 1A: Load & dynamically quantize Q [8 rows x 32] -> SLM Q_i8
-          // =================================================================
-          {
-            esimd::simd<float, 8> q_sc_vec;
-            #pragma unroll
-            for (uint32_t r = 0u; r < 8u; ++r) {
-              esimd::simd<float, 32> qf = esimd::convert<float>(
-                  esimd::block_load<T, 32>(q_ptr + head_base +
-                                           static_cast<size_t>(r) * HD));
-              const float mx = esimd::hmax<float>(esimd::abs(qf));
-              const float q_sc = (mx > 1e-6f ? mx : 1e-6f) * (1.0f / 127.0f);
-              const float q_inv = 1.0f / q_sc;
-              q_sc_vec[r] = q_sc * scale;
-              esimd::simd<float, 32> qr = esimd::rnde<float>(qf * q_inv);
-              qr = esimd::min<float>(esimd::max<float>(qr, -127.0f), 127.0f);
-              esimd::simd<int8_t, 32> q8 =
-                  esimd::convert<int8_t>(esimd::convert<int32_t>(qr));
-              esimd::simd<int32_t, 8> qp =
-                  q8.template bit_cast_view<int32_t>();
-              esimd::slm_block_store<int32_t, 8>(kOffQ + (r0 + r) * 32u, qp);
-            }
-            esimd::slm_block_store<float, 8>(kOffQSc + ty * 32u, q_sc_vec);
-          }
-
-          // =================================================================
-          // Phase 1B: Load K, compute mean(K), smooth & quantize -> SLM K_i8
+          // Phase 1: Load K, compute mean(K), smooth & quantize -> SLM K_i8
           // =================================================================
           {
             esimd::simd<T, 32> k_raw[8];
@@ -169,74 +153,10 @@ void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
                   kOffK + k4 * 256u + ty * 32u, k_col[k4]);
             }
           }
-          esimd::barrier();
 
           // =================================================================
-          // Phase 2: Hardware DP4A QK^T + SmolgenBias + Softmax -> SLM P_i8
-          // =================================================================
-          {
-            const esimd::simd<float, 16> ksc0 =
-                esimd::slm_block_load<float, 16>(kOffKSc + 0u);
-            const esimd::simd<float, 16> ksc1 =
-                esimd::slm_block_load<float, 16>(kOffKSc + 64u);
-            const esimd::simd<float, 16> ksc2 =
-                esimd::slm_block_load<float, 16>(kOffKSc + 128u);
-            const esimd::simd<float, 16> ksc3 =
-                esimd::slm_block_load<float, 16>(kOffKSc + 192u);
-            const esimd::simd<float, 8> q_sc_vec =
-                esimd::slm_block_load<float, 8>(kOffQSc + ty * 32u);
-            const size_t bias_head = static_cast<size_t>(b) * 4096u;
-            esimd::simd<float, 8> p_sc_vec;
-
-            for (uint32_t r = 0u; r < 8u; ++r) {
-              const uint32_t rr = r0 + r;
-              const esimd::simd<int32_t, 8> q_row =
-                  esimd::slm_block_load<int32_t, 8>(kOffQ + rr * 32u);
-              esimd::simd<int32_t, 16> a0 = 0;
-              esimd::simd<int32_t, 16> a1 = 0;
-              esimd::simd<int32_t, 16> a2 = 0;
-              esimd::simd<int32_t, 16> a3 = 0;
-
-              #pragma unroll
-              for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                const uint32_t kb = kOffK + k4 * 256u;
-                const esimd::simd<int32_t, 16> qv(static_cast<int32_t>(q_row[k4]));
-                a0 = dp4a_s8s8<16>(a0, qv, esimd::slm_block_load<int32_t, 16>(kb + 0u));
-                a1 = dp4a_s8s8<16>(a1, qv, esimd::slm_block_load<int32_t, 16>(kb + 64u));
-                a2 = dp4a_s8s8<16>(a2, qv, esimd::slm_block_load<int32_t, 16>(kb + 128u));
-                a3 = dp4a_s8s8<16>(a3, qv, esimd::slm_block_load<int32_t, 16>(kb + 192u));
-              }
-
-              const float qs = q_sc_vec[r];
-              esimd::simd<float, 64> s;
-              s.select<16, 1>(0) = esimd::convert<float>(a0) * (qs * ksc0);
-              s.select<16, 1>(16) = esimd::convert<float>(a1) * (qs * ksc1);
-              s.select<16, 1>(32) = esimd::convert<float>(a2) * (qs * ksc2);
-              s.select<16, 1>(48) = esimd::convert<float>(a3) * (qs * ksc3);
-              if (bias_ptr != nullptr) {
-                const size_t bo = bias_head + static_cast<size_t>(rr) * 64u;
-                s.select<32, 1>(0) +=
-                    esimd::convert<float>(esimd::block_load<T, 32>(bias_ptr + bo));
-                s.select<32, 1>(32) += esimd::convert<float>(
-                    esimd::block_load<T, 32>(bias_ptr + bo + 32u));
-              }
-              const float rmx = esimd::hmax<float>(s);
-              const esimd::simd<float, 64> e = esimd::exp(s - rmx);
-              const float rsum = hsum64(e);
-              p_sc_vec[r] = 1.0f / (rsum * 127.0f);
-              esimd::simd<float, 64> qpf = esimd::rnde<float>(e * 127.0f);
-              qpf = esimd::min<float>(esimd::max<float>(qpf, 0.0f), 127.0f);
-              esimd::simd<int8_t, 64> qp8 =
-                  esimd::convert<int8_t>(esimd::convert<int32_t>(qpf));
-              esimd::simd<int32_t, 16> qp32 =
-                  qp8.template bit_cast_view<int32_t>();
-              esimd::slm_block_store<int32_t, 16>(kOffP + rr * 64u, qp32);
-            }
-            esimd::slm_block_store<float, 8>(kOffPSc + ty * 32u, p_sc_vec);
-          }
-
-          // =================================================================
-          // Phase 3: Load V [8 rows x 32], per-channel INT8 quantize -> SLM V_i8
+          // Phase 2: Load V [8 rows x 32], per-channel INT8 quantize -> SLM
+          // V_i8
           // =================================================================
           {
             esimd::simd<T, 32> v_raw[8];
@@ -280,23 +200,85 @@ void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
                   kOffV + (ty * 2u + g) * 128u, packed);
             }
           }
+          // The V phase barriers also order all prior K SLM stores.
           esimd::barrier();
 
-          // =================================================================
-          // Phase 4: Hardware DP4A P*V -> fused static u8 or FP16/FP32 output
-          // =================================================================
-          {
+          const esimd::simd<float, 16> ksc0 =
+              esimd::slm_block_load<float, 16>(kOffKSc + 0u);
+          const esimd::simd<float, 16> ksc1 =
+              esimd::slm_block_load<float, 16>(kOffKSc + 64u);
+          const esimd::simd<float, 16> ksc2 =
+              esimd::slm_block_load<float, 16>(kOffKSc + 128u);
+          const esimd::simd<float, 16> ksc3 =
+              esimd::slm_block_load<float, 16>(kOffKSc + 192u);
             const esimd::simd<float, 16> vsc0 =
                 esimd::slm_block_load<float, 16>(kOffVSc + 0u);
             const esimd::simd<float, 16> vsc1 =
                 esimd::slm_block_load<float, 16>(kOffVSc + 64u);
-            const esimd::simd<float, 8> p_sc_vec =
-                esimd::slm_block_load<float, 8>(kOffPSc + ty * 32u);
+            const size_t bias_head = static_cast<size_t>(b) * 4096u;
+
+// Fused per-row Q -> QK^T + bias -> softmax -> P*V -> output.
+#pragma unroll
 
             for (uint32_t r = 0u; r < 8u; ++r) {
               const uint32_t rr = r0 + r;
-              const esimd::simd<int32_t, 16> p_row =
-                  esimd::slm_block_load<int32_t, 16>(kOffP + rr * 64u);
+              const size_t row_off = head_base + static_cast<size_t>(r) * HD;
+
+            // Quantize this owned Q row into GRF.
+            esimd::simd<float, 32> qf = esimd::convert<float>(
+                esimd::block_load<T, 32>(q_ptr + row_off));
+            const float qmx = esimd::hmax<float>(esimd::abs(qf));
+            const float q_sc = (qmx > 1e-6f ? qmx : 1e-6f) * (1.0f / 127.0f);
+            const float q_inv = 1.0f / q_sc;
+            const float qs = q_sc * scale;
+            esimd::simd<float, 32> qr = esimd::rnde<float>(qf * q_inv);
+            qr = esimd::min<float>(esimd::max<float>(qr, -127.0f), 127.0f);
+            esimd::simd<int8_t, 32> q8 =
+                esimd::convert<int8_t>(esimd::convert<int32_t>(qr));
+            const esimd::simd<int32_t, 8> q_row =
+                q8.template bit_cast_view<int32_t>();
+
+            esimd::simd<int32_t, 16> a0 = 0;
+            esimd::simd<int32_t, 16> a1 = 0;
+            esimd::simd<int32_t, 16> a2 = 0;
+            esimd::simd<int32_t, 16> a3 = 0;
+#pragma unroll
+            for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
+              const uint32_t kb = kOffK + k4 * 256u;
+              const esimd::simd<int32_t, 16> qv(
+                  static_cast<int32_t>(q_row[k4]));
+              a0 = dp4a_s8s8<16>(a0, qv,
+                                 esimd::slm_block_load<int32_t, 16>(kb + 0u));
+              a1 = dp4a_s8s8<16>(a1, qv,
+                                 esimd::slm_block_load<int32_t, 16>(kb + 64u));
+              a2 = dp4a_s8s8<16>(a2, qv,
+                                 esimd::slm_block_load<int32_t, 16>(kb + 128u));
+              a3 = dp4a_s8s8<16>(a3, qv,
+                                 esimd::slm_block_load<int32_t, 16>(kb + 192u));
+            }
+
+            esimd::simd<float, 64> s;
+            s.select<16, 1>(0) = esimd::convert<float>(a0) * (qs * ksc0);
+            s.select<16, 1>(16) = esimd::convert<float>(a1) * (qs * ksc1);
+            s.select<16, 1>(32) = esimd::convert<float>(a2) * (qs * ksc2);
+            s.select<16, 1>(48) = esimd::convert<float>(a3) * (qs * ksc3);
+            if (bias_ptr != nullptr) {
+              const size_t bo = bias_head + static_cast<size_t>(rr) * 64u;
+              s.select<32, 1>(0) += esimd::convert<float>(
+                  esimd::block_load<T, 32>(bias_ptr + bo));
+              s.select<32, 1>(32) += esimd::convert<float>(
+                  esimd::block_load<T, 32>(bias_ptr + bo + 32u));
+            }
+            const float rmx = esimd::hmax<float>(s);
+            const esimd::simd<float, 64> e = esimd::exp(s - rmx);
+            const float rsum = hsum64(e);
+            const float ps = 1.0f / (rsum * 127.0f);
+            esimd::simd<float, 64> qpf = esimd::rnde<float>(e * 127.0f);
+            qpf = esimd::min<float>(esimd::max<float>(qpf, 0.0f), 127.0f);
+            esimd::simd<int8_t, 64> qp8 =
+                esimd::convert<int8_t>(esimd::convert<int32_t>(qpf));
+            const esimd::simd<int32_t, 16> p_row =
+                qp8.template bit_cast_view<int32_t>();
               esimd::simd<int32_t, 16> o0 = 0;
               esimd::simd<int32_t, 16> o1 = 0;
 
@@ -307,29 +289,43 @@ void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
                 o0 = dp4a_s8s8<16>(o0, pv, esimd::slm_block_load<int32_t, 16>(vb + 0u));
                 o1 = dp4a_s8s8<16>(o1, pv, esimd::slm_block_load<int32_t, 16>(vb + 64u));
               }
-
-              const float ps = p_sc_vec[r];
               esimd::simd<float, 32> val;
               val.select<16, 1>(0) = esimd::convert<float>(o0) * (ps * vsc0);
               val.select<16, 1>(16) = esimd::convert<float>(o1) * (ps * vsc1);
-              const size_t dst_off = head_base + static_cast<size_t>(r) * HD;
               if (out_u8 != nullptr) {
-                esimd::simd<float, 32> qf =
+                esimd::simd<float, 32> qout =
                     esimd::rnde<float>(val * out_inv_scale + out_zp);
-                qf = esimd::min<float>(esimd::max<float>(qf, 0.0f), 255.0f);
-                esimd::simd<uint8_t, 32> q8 =
-                    esimd::convert<uint8_t>(esimd::convert<int32_t>(qf));
-                esimd::block_store<uint8_t, 32>(out_u8 + dst_off, q8);
+              qout = esimd::min<float>(esimd::max<float>(qout, 0.0f), 255.0f);
+                esimd::simd<uint8_t, 32> q8out =
+                    esimd::convert<uint8_t>(esimd::convert<int32_t>(qout));
+                esimd::block_store<uint8_t, 32>(out_u8 + row_off, q8out);
               } else {
-                esimd::block_store<T, 32>(out_fp + dst_off,
+                esimd::block_store<T, 32>(out_fp + row_off,
                                           esimd::convert<T>(val));
               }
             }
-          }
-        });
+          });
   });
 }
 
 }  // namespace esimd_sage
 }  // namespace sycldnn_backend
 }  // namespace lczero
+
+#else
+#define SYCL_ESIMD_SAGE_ATTN_AVAILABLE 0
+
+namespace lczero {
+namespace sycldnn_backend {
+namespace esimd_sage {
+
+// Safe no-op fallback when ESIMD or SYCL-only attention is unavailable.
+// Runtime capability probing disables sage_attn before this can be reached.
+template <typename T, typename Queue>
+void launchSageAttnD32(int, int, const T*, const T*, const T*, const T*, T*,
+                       uint8_t*, float, float, float, Queue&) {}
+
+}  // namespace esimd_sage
+}  // namespace sycldnn_backend
+}  // namespace lczero
+#endif

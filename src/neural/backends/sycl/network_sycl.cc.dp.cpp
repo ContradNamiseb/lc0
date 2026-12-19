@@ -15,15 +15,19 @@
 
   You should have received a copy of the GNU General Public License
   along with this program.  If not, see <https://www.gnu.org/licenses/>.
-   
+
   SPDX-License-Identifier:GNU General Public License v3.0 or later
 */
 
 #define DPCT_COMPAT_RT_VERSION 12020
-
 #include <sycl/sycl.hpp>
+#if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
+    !defined(USE_HIPBLAS)
+#include <sycl/ext/oneapi/experimental/device_architecture.hpp>
+#endif
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <functional>
 #include <list>
 #include <memory>
@@ -40,10 +44,40 @@
 #include "neural/tables/policy_map.h"
 #include "utils/bititer.h"
 #include "utils/exception.h"
-#include <cmath>
 
 namespace lczero {
 using namespace sycldnn_backend;
+
+namespace {
+
+bool DeviceSupportsEsimdSageAttn(const sycl::device& device) {
+#if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
+    !defined(USE_HIPBLAS)
+  if (device.is_cpu() || !device.has(sycl::aspect::ext_intel_esimd)) {
+    return false;
+  }
+  if (device.get_info<sycl::info::device::local_mem_size>() < 5632u) {
+    return false;
+  }
+  try {
+    const auto arch = device.get_info<
+        sycl::ext::oneapi::experimental::info::device::architecture>();
+    using sycl::ext::oneapi::experimental::architecture;
+    // Intel Gen12+ (Tiger Lake and newer) GPUs with hardware DP4A support.
+    // Intel GPU architecture IDs live in [intel_gpu_tgllp, x86_64), while
+    // older GPUs (Gen9/Gen11) and non-Intel devices fall outside this range.
+    return arch != architecture::unknown &&
+           arch >= architecture::intel_gpu_tgllp && arch < architecture::x86_64;
+  } catch (...) {
+    return false;
+  }
+#else
+  (void)device;
+  return false;
+#endif
+}
+
+}  // namespace
 
 template <typename DataType>
 class SyclNetwork;
@@ -84,7 +118,8 @@ static size_t getMaxAttentionHeadSize(
   return size;
 }
 
-static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N) {
+static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N,
+                                      bool use_sage_attn = false) {
   const size_t embedding_op_size = weights.ip_emb_b.size();
 
   size_t encoder_d_model = 0;
@@ -106,7 +141,8 @@ static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N) {
       std::max(std::max(embedding_op_size, encoder_dff), encoder_d_model);
 
   // size of matmul_qk matrix = encoder_heads_ * Batch * 64 * 64
-  const size_t matmul_qk_size = encoder_heads * N * 64 * 64;
+  const size_t matmul_qk_size =
+      (use_sage_attn && !weights.has_smolgen) ? 0 : encoder_heads * N * 64 * 64;
   const size_t output_size = N * (64 * 64 + 8 * 24);
   size = std::max(size, std::max(matmul_qk_size, output_size));
 
@@ -125,6 +161,10 @@ class SyclNetworkComputation : public NetworkComputation {
   ~SyclNetworkComputation();
 
   void AddInput(InputPlanes&& input) override {
+    if (batch_size_ >= network_->GetMaxBatchSize()) {
+      throw Exception(
+          "Batch size exceeds max_batch_size for SYCL INT8 backend.");
+    }
     const auto iter_mask =
         &inputs_outputs_->input_masks_mem_shared_[batch_size_ * kInputPlanes];
     const auto iter_val =
@@ -300,19 +340,30 @@ class SyclNetwork : public Network {
                 "found in this net/build; running in FP16.";
       }
       if ((use_int8_ || use_int8_residual_ || use_wino_f2_) && multi_stream_) {
-        CERR << "SYCL INT8: disabling multi_stream for shared INT8 scratch safety.";
+        CERR << "SYCL INT8: disabling multi_stream for shared INT8 scratch "
+                "safety.";
         multi_stream_ = false;
       }
     }
-    const bool sage_attn_opt =
+    bool sage_attn_opt =
         options.GetOrDefault<bool>("sage_attn", use_int8_);
+    if (sage_attn_opt &&
+        !DeviceSupportsEsimdSageAttn(sycl_queue_->get_device())) {
+      if (options.Exists<bool>("sage_attn")) {
+        CERR
+            << "WARNING: sage_attn requested, but this device does not support "
+               "ESIMD DP4A SageAttention (requires Intel Gen12+ GPU with "
+               ">= 6 KiB local memory); disabling SageAttention.";
+      }
+      sage_attn_opt = false;
+    }
 
     // layout used by cuda backend is nchw.
     has_tensor_cores_ = false;
     constexpr bool fp16 = std::is_same<sycl::half, BufferType>::value;
 
-    //dpct::device_info deviceProp = {};
-    //sycl_queue_->get_device().get_device_info(deviceProp);
+    // dpct::device_info deviceProp = {};
+    // sycl_queue_->get_device().get_device_info(deviceProp);
 
 
     if (fp16) {
@@ -421,8 +472,21 @@ class SyclNetwork : public Network {
                                 max_batch_size_) *
         sizeof(BufferType);
 
+    bool all_encoders_sage = sage_attn_opt && !weights.encoder.empty() &&
+                             weights.encoder_head_count > 0;
+    if (all_encoders_sage) {
+      for (const auto& enc : weights.encoder) {
+        const int d_model = static_cast<int>(enc.mha.q_b.size());
+        if (d_model % weights.encoder_head_count != 0 ||
+            d_model / weights.encoder_head_count != 32) {
+          all_encoders_sage = false;
+          break;
+        }
+      }
+    }
+
     const size_t attentionBodySize =
-        getMaxAttentionBodySize(weights, max_batch_size_) * sizeof(BufferType);
+        getMaxAttentionBodySize(weights, max_batch_size_, all_encoders_sage) * sizeof(BufferType);
     scratch_size_ = std::max(scratch_size_,
                              std::max(attentionPolicySize, attentionBodySize));
 
@@ -490,26 +554,26 @@ class SyclNetwork : public Network {
         bool has_se = weights.residual[block].has_se;
         int se_k = (int)weights.residual[block].se.b1.size();
 
-        /*   
-        if (use_res_block_winograd_fuse_opt_) {
-          auto layer = std::make_unique<ResidualBlock<BufferType>>(
-              getLastLayer(), kNumFilters, has_se, se_k,
-              block == 0, block == (numBlocks_ - 1), act,
-              deviceProp.sharedMemPerBlockOptin);
-          layer->LoadWeights0(&weights.residual[block].conv1.weights[0],
-                              &weights.residual[block].conv1.biases[0],
-                              scratch_mem_);
-          layer->LoadWeights1(&weights.residual[block].conv2.weights[0],
-                              &weights.residual[block].conv2.biases[0],
-                              scratch_mem_);
-          if (has_se)
-            layer->LoadSEWeights(&weights.residual[block].se.w1[0],
-                                 &weights.residual[block].se.b1[0],
-                                 &weights.residual[block].se.w2[0],
-                                 &weights.residual[block].se.b2[0],
-                                 scratch_mem_);
-          network_.emplace_back(std::move(layer));
-        } else { */
+          /*
+          if (use_res_block_winograd_fuse_opt_) {
+            auto layer = std::make_unique<ResidualBlock<BufferType>>(
+                getLastLayer(), kNumFilters, has_se, se_k,
+                block == 0, block == (numBlocks_ - 1), act,
+                deviceProp.sharedMemPerBlockOptin);
+            layer->LoadWeights0(&weights.residual[block].conv1.weights[0],
+                                &weights.residual[block].conv1.biases[0],
+                                scratch_mem_);
+            layer->LoadWeights1(&weights.residual[block].conv2.weights[0],
+                                &weights.residual[block].conv2.biases[0],
+                                scratch_mem_);
+            if (has_se)
+              layer->LoadSEWeights(&weights.residual[block].se.w1[0],
+                                   &weights.residual[block].se.b1[0],
+                                   &weights.residual[block].se.w2[0],
+                                   &weights.residual[block].se.b2[0],
+                                   scratch_mem_);
+            network_.emplace_back(std::move(layer));
+          } else { */
           auto conv1 = std::make_unique<FusedWinogradConvSELayer<BufferType>>(
               getLastLayer(), kNumFilters, 8, 8, kNumFilters, act, true, false,
               false, 0, *sycl_queue_);
@@ -671,7 +735,7 @@ class SyclNetwork : public Network {
     if (moves_left_) {
       if (attn_body_) {
         auto embedded_mov = std::make_unique<EmbeddingLayer<BufferType>>(
-            encoder_last_, weights.ip_mov_w, weights.ip_mov_b, scratch_mem_,
+            encoder_last_, weights.ip_mov_b, scratch_mem_,
             act, *sycl_queue_);
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
         // Wave-3 P3b ip_mov (kind 20 sub 0, static W8A8).
@@ -683,6 +747,7 @@ class SyclNetwork : public Network {
                                    max_batch_size_);
         }
 #endif
+        embedded_mov->LoadWeights(weights.ip_mov_w, scratch_mem_);
         network_.emplace_back(std::move(embedded_mov));
       } else {
         auto convMov = std::make_unique<Conv1Layer<BufferType>>(
@@ -694,8 +759,6 @@ class SyclNetwork : public Network {
       }
       auto FCMov1 = std::make_unique<FCLayer<BufferType>>(
           getLastLayer(), weights.ip1_mov_b.size(), 1, 1, true, act, *sycl_queue_);
-      FCMov1->LoadWeights(&weights.ip1_mov_w[0], &weights.ip1_mov_b[0],
-                          scratch_mem_);
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       // Wave-3 P3b ip1_mov (kind 20 sub 1, static W8A8).
       if (weights.has_ip1_mov_int8) {
@@ -704,12 +767,12 @@ class SyclNetwork : public Network {
                            weights.ip1_mov_dynamic_act, max_batch_size_);
       }
 #endif
+      FCMov1->LoadWeights(&weights.ip1_mov_w[0], &weights.ip1_mov_b[0],
+                          scratch_mem_);
       network_.emplace_back(std::move(FCMov1));
 
       auto FCMov2 = std::make_unique<FCLayer<BufferType>>(getLastLayer(), 1, 1, 1,
                                                           true, ACTIVATION_RELU, *sycl_queue_);
-      FCMov2->LoadWeights(&weights.ip2_mov_w[0], &weights.ip2_mov_b[0],
-                          scratch_mem_);
 #if !defined(USE_CUBLAS) && !defined(USE_HIPBLAS)
       // Wave-3 P3d ip2_mov (kind 20 sub 2, dynamic-row W8A8).
       if (weights.has_ip2_mov_int8) {
@@ -718,6 +781,8 @@ class SyclNetwork : public Network {
                            weights.ip2_mov_dynamic_act, max_batch_size_);
       }
 #endif
+      FCMov2->LoadWeights(&weights.ip2_mov_w[0], &weights.ip2_mov_b[0],
+                          scratch_mem_);
       network_.emplace_back(std::move(FCMov2));
     }
 
@@ -740,7 +805,7 @@ class SyclNetwork : public Network {
 
     if (!multi_stream_) {
       for (auto& mem : tensor_mem_) {
-            //mem = (typename std::remove_reference<decltype(mem)>::type)
+        // mem = (typename std::remove_reference<decltype(mem)>::type)
             mem = (BufferType *)sycl::malloc_device(maxSize, *sycl_queue_);
             sycl_queue_->memset(mem, 0, maxSize).wait();
       }
@@ -748,12 +813,10 @@ class SyclNetwork : public Network {
 
     tensor_mem_size_ = multi_stream_ ? maxSize : 0;
 
-    // pre-allocate one InputsOutputs object
-    // The first call to allocate memory, create cublas,
-    // strem, etc takes really long (600 ms)
-    //CERR << "Creating Inputs Outputs. ";
+    // Pre-allocate one InputsOutputs and retain it in the free pool so the
+    // first computation reuses the warm USM allocations.
     std::unique_ptr<InputsOutputs> io = GetInputsOutputs();
-    //CERR << "Done loading network. ";
+    ReleaseInputsOutputs(std::move(io));
   }
 
   void forwardEval(InputsOutputs* io, int batchSize) {
@@ -783,16 +846,16 @@ class SyclNetwork : public Network {
       scratch_mem = io->scratch_mem_;
       offset_pointers = (BufferType***)&io->offset_pointers_;
       head_offset_pointers = (BufferType***)&io->head_offset_pointers_;
-      //stream = io->stream_;
-      //cublas = io->cublas_;
+      // stream = io->stream_;
+      // cublas = io->cublas_;
     } else {
       
       for (int i = 0; i < 3; i++) tensor_mem[i] = tensor_mem_[i];
       scratch_mem = scratch_mem_;
       offset_pointers = (BufferType***)&offset_pointers_;
       head_offset_pointers = (BufferType***)&head_offset_pointers_;
-      //stream = &dpct::get_default_queue();  // default stream
-      //cublas = cublas_;
+      // stream = &dpct::get_default_queue();  // default stream
+      // cublas = cublas_;
     }
 
     
@@ -820,35 +883,38 @@ class SyclNetwork : public Network {
             ? tensor_mem[2]
             : tensor_mem[1];
 
-    
-//#if DPCT_COMPAT_RT_VERSION >= 11000
+    // #if DPCT_COMPAT_RT_VERSION >= 11000
     const int pre_transform_tensor_size =
         batchSize * numFilters_ * 8 * 8 * sizeof(BufferType);
     const int transformed_tensor_size = pre_transform_tensor_size * 36 / 16;
     const int res_block_mem =
         transformed_tensor_size * 2 + pre_transform_tensor_size;
 
-    //cudaStreamAttrValue stream_attribute = {};
-    //stream_attribute.accessPolicyWindow.base_ptr = tensor_mem[2];
-    //stream_attribute.accessPolicyWindow.num_bytes = res_block_mem;
-    //stream_attribute.accessPolicyWindow.hitRatio = 1.0f;
-    //stream_attribute.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-    //stream_attribute.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    // cudaStreamAttrValue stream_attribute = {};
+    // stream_attribute.accessPolicyWindow.base_ptr = tensor_mem[2];
+    // stream_attribute.accessPolicyWindow.num_bytes = res_block_mem;
+    // stream_attribute.accessPolicyWindow.hitRatio = 1.0f;
+    // stream_attribute.accessPolicyWindow.hitProp =
+    // cudaAccessPropertyPersisting;
+    // stream_attribute.accessPolicyWindow.missProp =
+    // cudaAccessPropertyStreaming;
 
-    //if (allow_cache_opt_ && use_res_block_winograd_fuse_opt_ &&
-    //    (res_block_mem <= scratch_size_) && (res_block_mem <= l2_cache_size_)) {
-      // we can use a single alloc to hold all the required tensors, and enable
-      // persistent L2 caching on it
-      /*
-      DPCT1007:87: Migration of cudaStreamSetAttribute is not supported.
-      */
-      //cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &stream_attribute);
+    // if (allow_cache_opt_ && use_res_block_winograd_fuse_opt_ &&
+    //     (res_block_mem <= scratch_size_) && (res_block_mem <=
+    //     l2_cache_size_)) {
+    //  we can use a single alloc to hold all the required tensors, and enable
+    //  persistent L2 caching on it
+    /*
+    DPCT1007:87: Migration of cudaStreamSetAttribute is not supported.
+    */
+    // cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow,
+    // &stream_attribute);
 
      // enableCacheOpt = true;
     //  skip_connection =
     //      tensor_mem[2] + 2 * transformed_tensor_size / sizeof(BufferType);
    // }
-//#endif
+    // #endif
 
     int l = 0;
 
@@ -1015,8 +1081,8 @@ class SyclNetwork : public Network {
     auto event = io_sycl_queue_.memcpy(io->op_policy_mem_, io->op_policy_mem_gpu_, sizeof(float) * kNumOutputPolicy * batchSize);
 
     if (!multi_stream_) {
-      //ReportCUDAErrors(
-        //  DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()));
+      // ReportCUDAErrors(
+      //   DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()));
       // The next thread can start using the GPU now.
       lock_.unlock();
     }
@@ -1056,13 +1122,17 @@ class SyclNetwork : public Network {
           sycl::free(offset_pointers_, *sycl_queue_);
       if (head_offset_pointers_)
           sycl::free(head_offset_pointers_, *sycl_queue_);
-      //cublas_ = nullptr;
+      // cublas_ = nullptr;
     }
+    delete sycl_queue_;
+    sycl_queue_ = nullptr;
   }
 
   const NetworkCapabilities& GetCapabilities() const override {
     return capabilities_;
   }
+
+  int GetMaxBatchSize() const { return max_batch_size_; }
 
   // Check if device is the cpu for thread handling.
   bool IsCpu() const override { return is_cpu_; }
@@ -1150,7 +1220,7 @@ class SyclNetwork : public Network {
   bool has_tensor_cores_;
 
   // not used when multi-steam is enabled
-  //dpct::queue_ptr cublas_;
+  // dpct::queue_ptr cublas_;
   BufferType* tensor_mem_[3];
 
   mutable std::mutex inputs_outputs_lock_;
@@ -1299,7 +1369,19 @@ std::unique_ptr<Network> MakeSyclNetworkAuto(
   }
   int gpu_id = options.GetOrDefault<int>("gpu", 0);
 
-  auto devices = sycl::device::get_devices();
+  // Enumerate devices in the same platform order as SyclNetwork so gpu_id
+  // selects the same device under both sycl and sycl-auto.
+
+  auto platforms = sycl::platform::get_platforms();
+  if (platforms.empty()) {
+    throw Exception("No SYCL platform found.");
+  }
+  std::vector<sycl::device> devices;
+  for (const auto& platform : platforms) {
+    auto platform_devices = platform.get_devices();
+    devices.insert(devices.end(), platform_devices.begin(),
+                   platform_devices.end());
+  }
   if (gpu_id < 0 || gpu_id >= static_cast<int>(devices.size())) {
     throw Exception("Invalid GPU ID");
   }
