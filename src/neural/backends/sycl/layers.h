@@ -336,7 +336,7 @@ class EncoderBlock {
             bool qkv_already_quantized = false,
             uint8_t* ln2_quantized_out = nullptr,
             float next_qkv_inv_scale = 0.0f, int next_qkv_zp = 0,
-            bool use_int8_ln_fusion = true, bool use_sage_attn = false,
+            bool use_int8_ln_fusion = true, bool use_int8_flash_attn = false,
             uint8_t* shared_smol_int8_buf = nullptr,
             float* shared_smol_row_scales = nullptr);
 
@@ -636,7 +636,7 @@ class AttentionBody : public BaseLayer<DataType> {
                 Activations activations, int num_res_blocks, int input_c,
                 int max_batch_size, bool is_pe_dense_embedding,
                 sycl::queue &sycl_queue, bool use_int8 = false,
-                bool use_int8_ln_fusion = true, bool use_sage_attn = false);
+                bool use_int8_ln_fusion = true, bool use_int8_flash_attn = false);
   ~AttentionBody();
   // void Eval(int N, DataType* output, const DataType* input,
   //           const DataType* input2, void* scratch, size_t scratch_size,
@@ -701,7 +701,7 @@ class AttentionBody : public BaseLayer<DataType> {
   void ensureInt8Scratch(int N, sycl::queue& sycl_queue);
   bool has_int8_encoders_ = false;
   const bool use_int8_ln_fusion_ = true;
-  const bool use_sage_attn_ = false;
+  const bool use_int8_flash_attn_ = false;
   int int8_scratch_cap_batch_ = 0;
   size_t int8_act_per_pos_ = 0;
   size_t int32_gemm_per_pos_ = 0;

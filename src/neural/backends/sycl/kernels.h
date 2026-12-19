@@ -199,14 +199,14 @@ template <typename T>
 void genOffsetPointers(T** offsets, int heads, int max_batch, int depth,
                        int d_model, T* k, T* q, T* b1, T* v, T* b2, sycl::queue &sycl_queue);
 
-// DP4A SageAttention for D=32 MHA blocks (seq=64): fuses QK^T + SmolgenBias +
+// DP4A INT8 FlashAttention for D=32 MHA blocks (seq=64): fuses QK^T + SmolgenBias +
 // single-pass sub-group Softmax + P*V, with optional fused static uint8 output
 // quantization for the following INT8 mha_dense GEMM.
 template <typename T>
-void SageAttnD32(int N, int H, const T* q, const T* k, const T* v,
-                 const T* bias, T* out_fp, uint8_t* out_u8,
-                 float out_inv_scale, float out_zp, float scale,
-                 sycl::queue& sycl_queue);
+void Int8FlashAttnD32(int N, int H, const T* q, const T* k, const T* v,
+                      const T* bias, T* out_fp, uint8_t* out_u8,
+                      float out_inv_scale, float out_zp, float scale,
+                      sycl::queue& sycl_queue);
 
 // W8A8 INT8 quantization/dequantization kernels for Transformer EncoderBlock.
 template <typename SrcType>

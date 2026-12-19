@@ -2529,7 +2529,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
                                   uint8_t* ln2_quantized_out,
                                   float next_qkv_inv_scale, int next_qkv_zp,
                                   bool use_int8_ln_fusion,
-                                  bool use_sage_attn, uint8_t* shared_smol_int8_buf,
+                                  bool use_int8_flash_attn, uint8_t* shared_smol_int8_buf,
     float* shared_smol_row_scales) {
   // CERR << "EncoderBlock<DataType>::Eval. ";
   uint8_t* smol_int8_buf = shared_smol_int8_buf != nullptr
@@ -2908,32 +2908,32 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   float factor = 1.0f / sqrt((float)depth);
 #if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
     !defined(USE_HIPBLAS)
-  const bool use_sage = use_sage_attn && depth == 32;
+  const bool use_int8_flash = use_int8_flash_attn && depth == 32;
 #else
-  constexpr bool use_sage = false;
-  (void)use_sage_attn;
+  constexpr bool use_int8_flash = false;
+  (void)use_int8_flash_attn;
 #endif
   bool dense_already_quantized = false;
   DataType* mha_dense_in = buffer2;
   DataType* mha_dense_out = buffer1;
 #if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
     !defined(USE_HIPBLAS)
-    if (use_sage) {
+  if (use_int8_flash) {
     if (run_int8 && !dense_dynamic_) {
-      SageAttnD32<DataType>(N, encoder_heads_, mha_q, mha_k, mha_v,
-                            has_smolgen_ ? buffer2 : nullptr, nullptr,
-                            int8_act_buf, dense_inv_act_scale_,
-                            static_cast<float>(dense_act_zp_), factor,
-                            sycl_queue);
+      Int8FlashAttnD32<DataType>(N, encoder_heads_, mha_q, mha_k, mha_v,
+                                 has_smolgen_ ? buffer2 : nullptr, nullptr,
+                                 int8_act_buf, dense_inv_act_scale_,
+                                 static_cast<float>(dense_act_zp_), factor,
+                                 sycl_queue);
       dense_already_quantized = true;
     } else
     {
-      SageAttnD32<DataType>(N, encoder_heads_, mha_q, mha_k, mha_v,
-                            has_smolgen_ ? buffer2 : nullptr, buffer1, nullptr,
-                            0.0f, 0.0f, factor, sycl_queue);
+      Int8FlashAttnD32<DataType>(N, encoder_heads_, mha_q, mha_k, mha_v,
+                                 has_smolgen_ ? buffer2 : nullptr, buffer1,
+                                 nullptr, 0.0f, 0.0f, factor, sycl_queue);
       mha_dense_in = buffer1;
       // Route the dense output to the other scratch half so the subsequent
-      // FP GEMM never aliases its input (buffer2 is free after Sage).
+      // FP GEMM never aliases its input (buffer2 is free after attention).
       mha_dense_out = buffer2;
     }
     if (do_t1_profile) {
@@ -3689,7 +3689,7 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
                                        sycl::queue &sycl_queue,
                                        bool use_int8,
                                        bool use_int8_ln_fusion,
-                                       bool use_sage_attn)
+                                       bool use_int8_flash_attn)
     : BaseLayer<DataType>(weights.ip_emb_b.size(), 8, 8, nullptr, sycl_queue),
       embedding_op_size_(weights.ip_emb_b.size()),
       encoder_head_count_(weights.encoder_head_count),
@@ -3701,7 +3701,7 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
       has_smolgen_(weights.has_smolgen),
       is_pe_dense_embedding_(is_pe_dense_embedding),
       use_int8_ln_fusion_(use_int8_ln_fusion),
-      use_sage_attn_(use_sage_attn) {
+      use_int8_flash_attn_(use_int8_flash_attn) {
   ip_emb_w_ = nullptr;
   allocAndUpload<DataType>(&ip_emb_b_, weights.ip_emb_b, scratch, sycl_queue_);
 
@@ -4194,7 +4194,7 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
                fuse_next ? int8_act_buf_ : nullptr,
                fuse_next ? next->qkv_inv_scale() : 0.0f,
                fuse_next ? next->qkv_zp() : 0, use_int8_ln_fusion_,
-               use_sage_attn_, smol_int8_buf_, smol_row_scales_);
+               use_int8_flash_attn_, smol_int8_buf_, smol_row_scales_);
     prev_qkv_quantized = fuse_next;
   }  // End of encoder blocks
   if (do_t1_profile) {

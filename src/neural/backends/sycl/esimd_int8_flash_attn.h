@@ -14,7 +14,7 @@
 
 #if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
     !defined(USE_HIPBLAS)
-#define SYCL_ESIMD_SAGE_ATTN_AVAILABLE 1
+#define SYCL_ESIMD_INT8_FLASH_ATTN_AVAILABLE 1
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
@@ -22,7 +22,7 @@
 
 namespace lczero {
 namespace sycldnn_backend {
-namespace esimd_sage {
+namespace esimd_int8_flash {
 
 namespace esimd = sycl::ext::intel::esimd;
 
@@ -57,12 +57,11 @@ ESIMD_INLINE esimd::simd<uint32_t, 32> quant_v_row_u32(
   return esimd::convert<uint32_t>(esimd::convert<int32_t>(vr) & 255);
 }
 
-// Hardware DP4A ESIMD SageAttention for D=32 MHA blocks (seq=64).
-// Named after Zhang et al. (ICLR 2025, SageAttention, arXiv:2410.02367;
-// SageAttention2, arXiv:2411.10958): mean(K)-smoothed INT8 K quantization
-// follows their mu_K smoothing; this kernel diverges by using per-row
-// max-normalized q_P = round(127 * exp(s - m)) with fused Smolgen bias,
-// and fuses static u8 output requantization.
+// Hardware DP4A ESIMD INT8 FlashAttention for D=32 MHA blocks (seq=64).
+// Mean(K)-smoothed INT8 K quantization follows Zhang et al. (ICLR 2025,
+// SageAttention, arXiv:2410.02367; SageAttention2, arXiv:2411.10958); this
+// kernel diverges by using per-row max-normalized q_P = round(127 * exp(s - m))
+// with fused Smolgen bias, and fuses static u8 output requantization.
 // 8 ESIMD work-items per (batch n, head h); each work-item owns 8 tokens
 // and executes native 16-wide __esimd_ssdp4a for both QK^T and P*V, plus
 // optional fused static uint8 quantization directly into int8_act_buf.
@@ -70,10 +69,10 @@ ESIMD_INLINE esimd::simd<uint32_t, 32> quant_v_row_u32(
 // (5,632 B total); each owned Q/P row is quantized and consumed from
 // ESIMD GRF registers in one fused per-row pass (no Q/P SLM traffic).
 template <typename T>
-void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
-                       const T* v_ptr, const T* bias_ptr, T* out_fp,
-                       uint8_t* out_u8, float out_inv_scale, float out_zp,
-                       float scale, sycl::queue& sycl_queue) {
+void launchInt8FlashAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
+                            const T* v_ptr, const T* bias_ptr, T* out_fp,
+                            uint8_t* out_u8, float out_inv_scale, float out_zp,
+                            float scale, sycl::queue& sycl_queue) {
   if (N <= 0 || H <= 0) return;
   // SLM byte offsets (5,632 B = 5.5 KiB, all 32-byte aligned):
   constexpr uint32_t kOffK     = 0u;   // K_i8[8][64]   int32  (2,048 B)
@@ -308,24 +307,24 @@ void launchSageAttnD32(int N, int H, const T* q_ptr, const T* k_ptr,
   });
 }
 
-}  // namespace esimd_sage
+}  // namespace esimd_int8_flash
 }  // namespace sycldnn_backend
 }  // namespace lczero
 
 #else
-#define SYCL_ESIMD_SAGE_ATTN_AVAILABLE 0
+#define SYCL_ESIMD_INT8_FLASH_ATTN_AVAILABLE 0
 
 namespace lczero {
 namespace sycldnn_backend {
-namespace esimd_sage {
+namespace esimd_int8_flash {
 
 // Safe no-op fallback when ESIMD or SYCL-only attention is unavailable.
-// Runtime capability probing disables sage_attn before this can be reached.
+// Runtime capability probing disables int8_flash_attn before this can be reached.
 template <typename T, typename Queue>
-void launchSageAttnD32(int, int, const T*, const T*, const T*, const T*, T*,
-                       uint8_t*, float, float, float, Queue&) {}
+void launchInt8FlashAttnD32(int, int, const T*, const T*, const T*, const T*, T*,
+                            uint8_t*, float, float, float, Queue&) {}
 
-}  // namespace esimd_sage
+}  // namespace esimd_int8_flash
 }  // namespace sycldnn_backend
 }  // namespace lczero
 #endif

@@ -50,7 +50,7 @@ using namespace sycldnn_backend;
 
 namespace {
 
-bool DeviceSupportsEsimdSageAttn(const sycl::device& device) {
+bool DeviceSupportsEsimdInt8FlashAttn(const sycl::device& device) {
 #if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
     !defined(USE_HIPBLAS)
   if (device.is_cpu() || !device.has(sycl::aspect::ext_intel_esimd)) {
@@ -75,6 +75,28 @@ bool DeviceSupportsEsimdSageAttn(const sycl::device& device) {
   (void)device;
   return false;
 #endif
+}
+
+bool ParseInt8FlashAttnOption(const OptionsDict& options, bool default_val,
+                              bool* explicitly_set = nullptr) {
+  auto try_key = [&](const char* key, bool* out) -> bool {
+    if (options.Exists<bool>(key)) {
+      *out = options.Get<bool>(key);
+      return true;
+    }
+    if (options.Exists<int>(key)) {
+      *out = options.Get<int>(key) != 0;
+      return true;
+    }
+    return false;
+  };
+  bool val = default_val;
+  if (try_key("int8_flash_attn", &val) || try_key("sage_attn", &val)) {
+    if (explicitly_set != nullptr) *explicitly_set = true;
+    return val;
+  }
+  if (explicitly_set != nullptr) *explicitly_set = false;
+  return default_val;
 }
 
 }  // namespace
@@ -119,7 +141,7 @@ static size_t getMaxAttentionHeadSize(
 }
 
 static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N,
-                                      bool use_sage_attn = false) {
+                                      bool use_int8_flash_attn = false) {
   const size_t embedding_op_size = weights.ip_emb_b.size();
 
   size_t encoder_d_model = 0;
@@ -142,7 +164,8 @@ static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N,
 
   // size of matmul_qk matrix = encoder_heads_ * Batch * 64 * 64
   const size_t matmul_qk_size =
-      (use_sage_attn && !weights.has_smolgen) ? 0 : encoder_heads * N * 64 * 64;
+      (use_int8_flash_attn && !weights.has_smolgen) ? 0
+                                                    : encoder_heads * N * 64 * 64;
   const size_t output_size = N * (64 * 64 + 8 * 24);
   size = std::max(size, std::max(matmul_qk_size, output_size));
 
@@ -345,17 +368,18 @@ class SyclNetwork : public Network {
         multi_stream_ = false;
       }
     }
-    bool sage_attn_opt =
-        options.GetOrDefault<bool>("sage_attn", use_int8_);
-    if (sage_attn_opt &&
-        !DeviceSupportsEsimdSageAttn(sycl_queue_->get_device())) {
-      if (options.Exists<bool>("sage_attn")) {
+    bool int8_flash_attn_explicit = false;
+    bool int8_flash_attn_opt =
+        ParseInt8FlashAttnOption(options, use_int8_, &int8_flash_attn_explicit);
+    if (int8_flash_attn_opt &&
+        !DeviceSupportsEsimdInt8FlashAttn(sycl_queue_->get_device())) {
+      if (int8_flash_attn_explicit) {
         CERR
-            << "WARNING: sage_attn requested, but this device does not support "
-               "ESIMD DP4A SageAttention (requires Intel Gen12+ GPU with "
-               ">= 6 KiB local memory); disabling SageAttention.";
+            << "WARNING: int8_flash_attn requested, but this device does not support "
+               "ESIMD DP4A INT8 FlashAttention (requires Intel Gen12+ GPU with "
+               ">= 6 KiB local memory); disabling INT8 FlashAttention.";
       }
-      sage_attn_opt = false;
+      int8_flash_attn_opt = false;
     }
 
     // layout used by cuda backend is nchw.
@@ -472,21 +496,23 @@ class SyclNetwork : public Network {
                                 max_batch_size_) *
         sizeof(BufferType);
 
-    bool all_encoders_sage = sage_attn_opt && !weights.encoder.empty() &&
+    bool all_encoders_int8_flash = int8_flash_attn_opt && !weights.encoder.empty() &&
                              weights.encoder_head_count > 0;
-    if (all_encoders_sage) {
+    if (all_encoders_int8_flash) {
       for (const auto& enc : weights.encoder) {
         const int d_model = static_cast<int>(enc.mha.q_b.size());
         if (d_model % weights.encoder_head_count != 0 ||
             d_model / weights.encoder_head_count != 32) {
-          all_encoders_sage = false;
+          all_encoders_int8_flash = false;
           break;
         }
       }
     }
 
     const size_t attentionBodySize =
-        getMaxAttentionBodySize(weights, max_batch_size_, all_encoders_sage) * sizeof(BufferType);
+        getMaxAttentionBodySize(weights, max_batch_size_,
+                                all_encoders_int8_flash) *
+        sizeof(BufferType);
     scratch_size_ = std::max(scratch_size_,
                              std::max(attentionPolicySize, attentionBodySize));
 
@@ -623,11 +649,11 @@ class SyclNetwork : public Network {
           static_cast<InputEmbedding>(
               file.format().network_format().input_embedding()) ==
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
-          *sycl_queue_, use_int8_, int8_ln_fusion_opt, sage_attn_opt);
+          *sycl_queue_, use_int8_, int8_ln_fusion_opt, int8_flash_attn_opt);
       if (use_int8_) {
         CERR << "Using SYCL W8A8 INT8 Transformer trunk ("
-             << (sage_attn_opt ? "DP4A SageAttention on D=32"
-                               : "FP16 attention matmuls")
+             << (int8_flash_attn_opt ? "DP4A INT8 FlashAttention on D=32"
+                                     : "FP16 attention matmuls")
              << "; smolgen/heads INT8 where calibrated).";
       }
       network_.emplace_back(std::move(attention_body));
