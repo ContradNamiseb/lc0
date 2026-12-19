@@ -219,6 +219,43 @@ void GemmEpilogueAvx(size_t row_begin, size_t row_end, size_t outputs,
                      const int32_t* zero_point_corrections, const float* biases,
                      ActivationFunction activation, float* output);
 
+void GemmEpilogueQuantizeAvx(size_t row_begin, size_t row_end, size_t outputs,
+                             size_t inputs, const uint8_t* quantized_input,
+                             const int8_t* packed_weights,
+                             const float* output_scales,
+                             const int32_t* zero_point_corrections,
+                             const float* biases, ActivationFunction activation,
+                             float out_inverse_scale, float out_zero_point,
+                             uint8_t* quantized_output);
+
+void GemmDynamicEpilogueAvx(size_t row_begin, size_t row_end, size_t outputs,
+                            size_t inputs, const uint8_t* quantized_input,
+                            const float* row_scales, const float* row_mins,
+                            const int8_t* packed_weights,
+                            const float* weight_scales,
+                            const float* weight_sum_scaled, const float* biases,
+                            ActivationFunction activation, float* output);
+
+void QuantizeDynamicRowsAvx(size_t rows, size_t inputs, const float* input,
+                            uint8_t* q_out, float* row_scales, float* row_mins);
+
+void LayerNorm2DWithSkipAndQuantizeAvx(
+    size_t rows, size_t channels, float* data, float alpha, const float* skip,
+    const float* gammas, const float* betas, float epsilon,
+    uint8_t* quantized_out, float inverse_scale, float zero_point,
+    uint8_t* dyn_quantized_out, float* dyn_scales, float* dyn_mins);
+
+void LayerNormAndDynamicQuantizeAvx(size_t rows, size_t channels,
+                                    size_t quant_group_size, const float* input,
+                                    const float* gammas, const float* betas,
+                                    float epsilon, uint8_t* q_out,
+                                    float* group_scales, float* group_mins);
+
+void WinoTransformQuantizeAvx(size_t row_begin, size_t row_end, size_t rows,
+                              size_t channels, const float* input_nchw,
+                              uint8_t* vq_out, float* row_scales,
+                              float* row_mins);
+
 void ResidualBlockBoardAvx(
     size_t channels, float* board_io, const int8_t* conv1_packed_weights,
     const float* conv1_output_scales,
@@ -235,7 +272,9 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
                          const float* output_scales,
                          const int32_t* zero_point_corrections,
                          float inverse_scale, uint8_t zero_point,
-                         float* output_nhwc, const Conv3x3ScratchView& scratch);
+                         float* output_nhwc, const Conv3x3ScratchView& scratch,
+                         const float* biases = nullptr,
+                         ActivationFunction activation = ACTIVATION_NONE);
 #endif
 
 #ifdef LC0_HAS_AVX2_INT8

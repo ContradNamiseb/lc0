@@ -80,6 +80,17 @@ inline void CpuPause() {
 #endif
 }
 
+void ApplyBiasAndActivation(size_t outputs, float* values, const float* biases,
+                            ActivationFunction activation) {
+  if (biases != nullptr) {
+    Activate(outputs, values, biases, values, activation);
+  } else if (activation != ACTIVATION_NONE) {
+    for (size_t o = 0; o < outputs; ++o) {
+      values[o] = Activate(values[o], activation);
+    }
+  }
+}
+
 #if defined(_M_X64) || defined(__x86_64__)
 struct CpuIdRegs {
   uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -850,7 +861,7 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
                        zero_point_corrections_.data(), output);
   for (size_t row = 0; row < rows; row++) {
     float* values = output + row * outputs_;
-    Activate(outputs_, values, biases, values, activation);
+    ApplyBiasAndActivation(outputs_, values, biases, activation);
   }
   return;
 #endif
@@ -862,7 +873,7 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
           output_scales_[i] *
           static_cast<float>(accumulators[i] - zero_point_corrections_[i]);
     }
-    Activate(outputs_, values, biases, values, activation);
+    ApplyBiasAndActivation(outputs_, values, biases, activation);
   }
 }
 
@@ -908,6 +919,31 @@ void Int8Weights::ForwardQuantized(size_t rows, const uint8_t* quantized_input,
                                    uint8_t out_zero_point,
                                    uint8_t* quantized_output,
                                    Int8Scratch& scratch) const {
+#ifdef LC0_HAS_AVX_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx) {
+    const float out_zp_f = static_cast<float>(out_zero_point);
+    if (scratch.pool && scratch.pool->num_threads() > 1 && rows >= 8) {
+      const size_t strips = (rows + 3) / 4;
+      scratch.pool->ParallelFor(strips, 1, [&](size_t s0, size_t s1, size_t) {
+        const size_t r0 = s0 * 4;
+        const size_t r1 = std::min(rows, s1 * 4);
+        if (r0 < r1) {
+          GemmEpilogueQuantizeAvx(r0, r1, outputs_, inputs_, quantized_input,
+                                  packed_weights_.data(), output_scales_.data(),
+                                  zero_point_corrections_.data(), biases,
+                                  activation, out_inverse_scale, out_zp_f,
+                                  quantized_output);
+        }
+      });
+    } else {
+      GemmEpilogueQuantizeAvx(
+          0, rows, outputs_, inputs_, quantized_input, packed_weights_.data(),
+          output_scales_.data(), zero_point_corrections_.data(), biases,
+          activation, out_inverse_scale, out_zp_f, quantized_output);
+    }
+    return;
+  }
+#endif
 #ifdef LC0_HAS_AVX512_VNNI
   if (kernel_ == Int8Kernel::kVnniAvx512) {
     const float out_zp_f = static_cast<float>(out_zero_point);
@@ -1160,10 +1196,6 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
   if (scratch.conv3_scratch.size() < max_threads) {
     scratch.conv3_scratch.resize(max_threads);
   }
-#ifndef LC0_HAS_AVX512_VNNI
-  (void)biases;
-  (void)activation;
-#endif
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
@@ -1197,7 +1229,7 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
         Conv3x3NhwcBoardAvx(
             input_channels, outputs_, in_board, packed_weights_.data(),
             output_scales_.data(), zero_point_corrections_.data(),
-            inverse_input_scale_, input_zero_point_, out_board, view);
+            inverse_input_scale_, input_zero_point_, out_board, view, biases, activation);
         continue;
       }
 #endif
@@ -1236,7 +1268,8 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
                                       float plane109_scale, float* output_nhwc,
                                       Int8Scratch& scratch, const float* biases,
                                       ActivationFunction activation) const {
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   const size_t input_channels = inputs_ / kFilterTaps;
   const size_t padded_channels = ((input_channels + 3) / 4) * 4;
   constexpr size_t kPadSquares = 10 * 10;
@@ -1265,6 +1298,25 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
     for (size_t batch = b0; batch < b1; ++batch) {
       const float* in_board = input_nchw + batch * kSquares * input_channels;
       float* out_board = output_nhwc + batch * kSquares * outputs_;
+#ifdef LC0_HAS_AVX_VNNI
+      if (kernel_ == Int8Kernel::kVnniAvx) {
+        thread_scratch.nhwc_board.Resize(kSquares * input_channels);
+        float* nbuf = thread_scratch.nhwc_board.data();
+        for (size_t sq = 0; sq < kSquares; ++sq) {
+          for (size_t c = 0; c < input_channels; ++c) {
+            float v = in_board[c * kSquares + sq];
+            if (c == 109) v *= plane109_scale;
+            nbuf[sq * input_channels + c] = v;
+          }
+        }
+        Conv3x3NhwcBoardAvx(input_channels, outputs_, nbuf,
+                            packed_weights_.data(), output_scales_.data(),
+                            zero_point_corrections_.data(),
+                            inverse_input_scale_, input_zero_point_, out_board,
+                            view, biases, activation);
+        continue;
+      }
+#endif
 #ifdef LC0_HAS_AVX512_VNNI
       if (kernel_ == Int8Kernel::kVnniAvx512) {
         Conv3x3NhwcBoardAvx512(input_channels, outputs_, in_board,
@@ -1288,7 +1340,8 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
       }
 #endif
       throw Exception(
-          "Convolve3NchwToNhwc called without an AVX512/AVX2 kernel.");
+          "Convolve3NchwToNhwc called without an AVX512/AVX-VNNI/AVX2 "
+          "kernel.");
     }
   };
 
@@ -1500,6 +1553,8 @@ DynamicInt8Weights::DynamicInt8Weights(const float* weights_fp32,
   if (kernel_ == Int8Kernel::kAvx2) {
     PackGemmWeightsInt16(w_q.data(), outputs_, inputs_, 16,
                          packed_weights_i16_);
+  } else if (kernel_ == Int8Kernel::kVnniAvx) {
+    PackGemmWeights(w_q.data(), outputs_, inputs_, 16, packed_weights_);
   } else {
     PackGemmWeights(w_q.data(), outputs_, inputs_, 32, packed_weights_);
   }
@@ -1531,6 +1586,8 @@ DynamicInt8Weights::DynamicInt8Weights(const std::vector<int8_t>& weights_i8,
   if (kernel_ == Int8Kernel::kAvx2) {
     PackGemmWeightsInt16(weights_i8.data(), outputs_, inputs_, 16,
                          packed_weights_i16_);
+  } else if (kernel_ == Int8Kernel::kVnniAvx) {
+    PackGemmWeights(weights_i8.data(), outputs_, inputs_, 16, packed_weights_);
   } else {
     PackGemmWeights(weights_i8.data(), outputs_, inputs_, 32, packed_weights_);
   }
@@ -1538,7 +1595,8 @@ DynamicInt8Weights::DynamicInt8Weights(const std::vector<int8_t>& weights_i8,
 
 void DynamicInt8Weights::PrepareDynamicRows(size_t rows, const float* input,
                                             Int8Scratch& scratch) const {
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   if (scratch.dynamic_scales.size() < rows) {
     scratch.dynamic_scales.resize(rows);
   }
@@ -1586,6 +1644,22 @@ void DynamicInt8Weights::PrepareDynamicRows(size_t rows, const float* input,
     return;
   }
 #endif
+#ifdef LC0_HAS_AVX_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx) {
+    scratch.quantized_input2.Resize(rows * inputs_);
+    uint8_t* q_in = scratch.quantized_input2.data();
+    if (pool && pool->num_threads() > 1 && rows * inputs_ >= 16384 &&
+        rows >= 8) {
+      pool->ParallelFor(rows, 4, [&](size_t r0, size_t r1, size_t) {
+        QuantizeDynamicRowsAvx(r1 - r0, inputs_, input + r0 * inputs_,
+                               q_in + r0 * inputs_, r_scales + r0, r_mins + r0);
+      });
+    } else {
+      QuantizeDynamicRowsAvx(rows, inputs_, input, q_in, r_scales, r_mins);
+    }
+    return;
+  }
+#endif
   throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
 #else
   (void)rows;
@@ -1599,7 +1673,8 @@ void DynamicInt8Weights::ForwardPrepared(size_t rows, const float* biases,
                                          ActivationFunction activation,
                                          float* output,
                                          Int8Scratch& scratch) const {
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   const float* r_scales = scratch.dynamic_scales.data();
   const float* r_mins = scratch.dynamic_mins.data();
   Int8ThreadPool* pool = scratch.pool;
@@ -1641,6 +1716,29 @@ void DynamicInt8Weights::ForwardPrepared(size_t rows, const float* biases,
       GemmDynamicEpilogueAvx2I16(
           0, rows, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
           packed_weights_i16_.data(), weight_scales_.data(),
+          weight_sum_scaled_.data(), biases, activation, output);
+    }
+    return;
+  }
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx) {
+    const uint8_t* q_in = scratch.quantized_input2.data();
+    if (pool && pool->num_threads() > 1 && rows >= 8) {
+      const size_t strips = (rows + 3) / 4;
+      pool->ParallelFor(strips, 1, [&](size_t s0, size_t s1, size_t) {
+        const size_t r0 = s0 * 4;
+        const size_t r1 = std::min(rows, s1 * 4);
+        if (r0 < r1) {
+          GemmDynamicEpilogueAvx(
+              r0, r1, outputs_, inputs_, q_in, r_scales, r_mins,
+              packed_weights_.data(), weight_scales_.data(),
+              weight_sum_scaled_.data(), biases, activation, output);
+        }
+      });
+    } else {
+      GemmDynamicEpilogueAvx(0, rows, outputs_, inputs_, q_in, r_scales, r_mins,
+                             packed_weights_.data(), weight_scales_.data(),
           weight_sum_scaled_.data(), biases, activation, output);
     }
     return;
@@ -1711,7 +1809,8 @@ void DynamicInt8Weights::ForwardPreparedRange(
     size_t row_begin, size_t row_end, const float* biases,
     ActivationFunction activation, float* output,
     const Int8Scratch& scratch) const {
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   if (row_begin >= row_end) return;
   const float* r_scales = scratch.dynamic_scales.data();
   const float* r_mins = scratch.dynamic_mins.data();
@@ -1722,6 +1821,15 @@ void DynamicInt8Weights::ForwardPreparedRange(
     GemmDynamicEpilogueAvx2I16(
         row_begin, row_end, 0, n_blocks, outputs_, inputs_, q_in, r_scales,
         r_mins, packed_weights_i16_.data(), weight_scales_.data(),
+        weight_sum_scaled_.data(), biases, activation, output);
+    return;
+  }
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx) {
+    const uint8_t* q_in = scratch.quantized_input2.data();
+    GemmDynamicEpilogueAvx(row_begin, row_end, outputs_, inputs_, q_in,
+                           r_scales, r_mins, packed_weights_.data(), weight_scales_.data(),
         weight_sum_scaled_.data(), biases, activation, output);
     return;
   }
@@ -1795,6 +1903,9 @@ DynamicConv3x3Int8::DynamicConv3x3Int8(const float* weights_oihw,
   if (kernel_ == Int8Kernel::kAvx2) {
     PackConv3x3WeightsInt16(w_q.data(), output_channels_, input_channels_, 16,
                             packed_weights_i16_);
+  } else if (kernel_ == Int8Kernel::kVnniAvx) {
+    PackConv3x3Weights(w_q.data(), output_channels_, input_channels_, 16,
+                       packed_weights_);
   } else {
     PackConv3x3Weights(w_q.data(), output_channels_, input_channels_, 32,
                        packed_weights_);
@@ -1829,6 +1940,9 @@ DynamicConv3x3Int8::DynamicConv3x3Int8(const std::vector<int8_t>& weights_i8,
   if (kernel_ == Int8Kernel::kAvx2) {
     PackConv3x3WeightsInt16(weights_i8.data(), output_channels_,
                             input_channels_, 16, packed_weights_i16_);
+  } else if (kernel_ == Int8Kernel::kVnniAvx) {
+    PackConv3x3Weights(weights_i8.data(), output_channels_, input_channels_, 16,
+                       packed_weights_);
   } else {
     PackConv3x3Weights(weights_i8.data(), output_channels_, input_channels_, 32,
                        packed_weights_);
@@ -1840,7 +1954,8 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
                                      ActivationFunction activation,
                                      float* output_nhwc,
                                      Int8Scratch& scratch) const {
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   const size_t padded_channels = ((input_channels_ + 3) / 4) * 4;
   constexpr size_t kPadSquares = 10 * 10;
   const size_t max_threads =
@@ -1864,8 +1979,10 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
       view.pad1 = thread_scratch.pad1.data();
     }
 
-    std::vector<float> board_scales(output_channels_);
-    std::vector<int32_t> board_zp_corr(output_channels_);
+    thread_scratch.board_scales.Resize(output_channels_);
+    thread_scratch.board_zp_corr.Resize(output_channels_);
+    float* board_scales = thread_scratch.board_scales.data();
+    int32_t* board_zp_corr = thread_scratch.board_zp_corr.data();
     const size_t board_in_elems = kSquares * input_channels_;
 
     for (size_t batch = b0; batch < b1; ++batch) {
@@ -1883,10 +2000,11 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
       if (mn > 0.0f) mn = 0.0f;
       if (mx < 0.0f) mx = 0.0f;
       const float range = mx - mn;
-      const float in_scale = (range > 1e-12f) ? (range / 255.0f) : 1.0f;
-      const float inv_in_scale = (range > 1e-12f) ? (255.0f / range) : 0.0f;
+      const bool valid_range = range > 1e-12f;
+      const float in_scale = valid_range ? (range / 255.0f) : 1.0f;
+      const float inv_in_scale = valid_range ? (255.0f / range) : 0.0f;
       const uint8_t zp =
-          (mn == 0.0f)
+          (!valid_range || mn == 0.0f)
               ? uint8_t{0}
               : static_cast<uint8_t>(std::clamp<int>(
                     static_cast<int>(std::lround(-mn * inv_in_scale)), 0, 255));
@@ -1896,11 +2014,20 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
         board_zp_corr[o] = static_cast<int32_t>(zp) * weight_sums_[o];
       }
 
+#ifdef LC0_HAS_AVX_VNNI
+      if (kernel_ == Int8Kernel::kVnniAvx) {
+        Conv3x3NhwcBoardAvx(input_channels_, output_channels_, in_board,
+                            packed_weights_.data(), board_scales, board_zp_corr,
+                            inv_in_scale, zp, out_board, view, biases,
+                            activation);
+        continue;
+      }
+#endif
 #ifdef LC0_HAS_AVX2_INT8
       if (kernel_ == Int8Kernel::kAvx2) {
         Conv3x3NhwcBoardAvx2I16(input_channels_, output_channels_, in_board,
-                                packed_weights_i16_.data(), board_scales.data(),
-                                board_zp_corr.data(), inv_in_scale, zp,
+                                packed_weights_i16_.data(), board_scales,
+                                board_zp_corr, inv_in_scale, zp,
                                 out_board, view, biases, activation);
         continue;
       }
@@ -1908,13 +2035,14 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
 #ifdef LC0_HAS_AVX512_VNNI
       if (kernel_ == Int8Kernel::kVnniAvx512) {
         Conv3x3NhwcBoardAvx512(input_channels_, output_channels_, in_board,
-                               packed_weights_.data(), board_scales.data(),
-                               board_zp_corr.data(), inv_in_scale, zp,
+                               packed_weights_.data(), board_scales,
+                               board_zp_corr, inv_in_scale, zp,
                                out_board, view, biases, activation);
         continue;
       }
 #endif
-      throw Exception("DynamicConv3x3Int8 requires AVX-512 VNNI or AVX2.");
+      throw Exception(
+          "DynamicConv3x3Int8 requires AVX-512 VNNI, AVX-VNNI or AVX2.");
     }
   };
 
@@ -1930,7 +2058,8 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
   (void)activation;
   (void)output_nhwc;
   (void)scratch;
-  throw Exception("DynamicConv3x3Int8 requires AVX-512 VNNI or AVX2.");
+  throw Exception(
+      "DynamicConv3x3Int8 requires AVX-512 VNNI, AVX-VNNI or AVX2.");
 #endif
 }
 
@@ -1946,8 +2075,10 @@ DynamicWinogradF2Int8::DynamicWinogradF2Int8(const std::vector<int8_t>& U_q,
       kernel_(kernel),
       weight_scales_(w_scales),
       weight_sum_scaled_(w_scales.size(), 0.0f) {
-  if (kernel_ != Int8Kernel::kVnniAvx512 && kernel_ != Int8Kernel::kAvx2) {
-    throw Exception("DynamicWinogradF2Int8 requires AVX-512 VNNI or AVX2.");
+  if (kernel_ != Int8Kernel::kVnniAvx512 && kernel_ != Int8Kernel::kVnniAvx &&
+      kernel_ != Int8Kernel::kAvx2) {
+    throw Exception(
+        "DynamicWinogradF2Int8 requires AVX-512 VNNI, AVX-VNNI or AVX2.");
   }
   if (out_channels_ == 0 || in_channels_ == 0) {
     throw Exception("DynamicWinogradF2Int8 needs nonzero channels.");
@@ -1981,10 +2112,11 @@ DynamicWinogradF2Int8::DynamicWinogradF2Int8(const std::vector<int8_t>& U_q,
                            out_channels_, in_channels_, 16, packed_i16_[p]);
     }
   } else {
+    const size_t nr = (kernel_ == Int8Kernel::kVnniAvx) ? 16 : 32;
     packed_u8_.resize(kPoints);
     for (size_t p = 0; p < kPoints; ++p) {
       PackGemmWeights(U_q.data() + p * out_channels_ * in_channels_,
-                      out_channels_, in_channels_, 32, packed_u8_[p]);
+                      out_channels_, in_channels_, nr, packed_u8_[p]);
     }
   }
 }
@@ -2030,23 +2162,29 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
                                     float* output_nchw,
                                     Int8Scratch& scratch) const {
   if (batch_size == 0) return;
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   const size_t rows = batch_size * kTiles;
   const size_t in_c = in_channels_;
   const size_t out_c = out_channels_;
   const bool use_avx2 = (kernel_ == Int8Kernel::kAvx2);
 #ifdef LC0_HAS_AVX512_VNNI
-  const bool allow_vnni512 =
-      !use_avx2 && CpuSupportsAvx512Vnni() && !packed_u8_.empty();
+  const bool allow_vnni512 = (kernel_ == Int8Kernel::kVnniAvx512) && CpuSupportsAvx512Vnni() && !packed_u8_.empty();
 #else
   const bool allow_vnni512 = false;
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+  const bool allow_avx_vnni = (kernel_ == Int8Kernel::kVnniAvx) &&
+                              CpuSupportsAvxVnni() && !packed_u8_.empty();
+#else
+  const bool allow_avx_vnni = false;
 #endif
 #ifdef LC0_HAS_AVX2_INT8
   const bool allow_avx2 = use_avx2 && CpuSupportsAvx2() && !packed_i16_.empty();
 #else
   const bool allow_avx2 = false;
 #endif
-  if (!allow_vnni512 && !allow_avx2) {
+  if (!allow_vnni512 && !allow_avx_vnni && !allow_avx2) {
     throw Exception("DynamicWinogradF2Int8 kernel not available on CPU.");
   }
   // A null bias means "no bias" (the caller applies it, e.g. the residual
@@ -2081,6 +2219,13 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
 #ifdef LC0_HAS_AVX512_VNNI
     if (allow_vnni512) {
       WinoTransformQuantizeAvx512(r0, r1, rows, in_c, input_nchw, vq_u8,
+                                  row_scales, row_mins);
+      return;
+    }
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+    if (allow_avx_vnni) {
+      WinoTransformQuantizeAvx(r0, r1, rows, in_c, input_nchw, vq_u8,
                                   row_scales, row_mins);
       return;
     }
@@ -2161,6 +2306,16 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
 #else
         throw Exception("DynamicWinogradF2Int8 AVX2 kernel not compiled.");
 #endif
+      } else if (allow_avx_vnni) {
+#ifdef LC0_HAS_AVX_VNNI
+        GemmDynamicEpilogueAvx(0, rows, out_c, in_c, vq_u8 + p * rows * in_c,
+                               rsc, rmn, packed_u8_[p].data(),
+                               weight_scales_.data() + p * out_c,
+                               weight_sum_scaled_.data() + p * out_c, nullptr,
+                               ACTIVATION_NONE, m_out);
+#else
+        throw Exception("DynamicWinogradF2Int8 AVX-VNNI kernel not compiled.");
+#endif
       } else {
 #ifdef LC0_HAS_AVX512_VNNI
         const size_t n_blocks = (out_c + 31) / 32;
@@ -2189,6 +2344,13 @@ void DynamicWinogradF2Int8::Forward(size_t batch_size, const float* input_nchw,
 #ifdef LC0_HAS_AVX512_VNNI
     if (allow_vnni512) {
       WinoInverseTransformAvx512(r0, r1, rows, out_c, m_all, biases, activation,
+                                 output_nchw);
+      return;
+    }
+#endif
+#if defined(LC0_HAS_AVX_VNNI) && defined(LC0_HAS_AVX2_INT8)
+    if (allow_avx_vnni) {
+      WinoInverseTransformAvx2(r0, r1, rows, out_c, m_all, biases, activation,
                                  output_nchw);
       return;
     }

@@ -272,6 +272,8 @@ struct Conv3x3ThreadScratch {
   AlignedBuffer<float> se_fc1;        // se_fc_outputs
   AlignedBuffer<float> se_fc2;        // 2 * channels
   AlignedBuffer<float> nhwc_board;    // 64 * input_channels
+  AlignedBuffer<float> board_scales;     // output_channels (dynamic conv)
+  AlignedBuffer<int32_t> board_zp_corr;  // output_channels (dynamic conv)
 };
 
 }  // namespace blas_backend

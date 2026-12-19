@@ -51,6 +51,7 @@ size_t CountCalibratedDynamicLayers(
     bool conv_policy_nhwc) {
   const bool kernel_ok =
       (int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+      (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2());
   if (!kernel_ok) return 0;
   size_t layers = 0;
@@ -585,7 +586,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   const bool simd_avx512 =
 #ifdef LC0_HAS_AVX512_VNNI
       !use_eigen && CpuSupportsAvx512Vnni() &&
-      (!net_uses_int8 || int8_kernel_ != Int8Kernel::kAvx2);
+      (!net_uses_int8 || (int8_kernel_ != Int8Kernel::kAvx2 &&
+                          int8_kernel_ != Int8Kernel::kVnniAvx));
 #else
       false;
 #endif
@@ -618,6 +620,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     use_int8_input_conv_ =
         use_nhwc_residual_tower_ &&
         ((int8_kernel_ == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+         (int8_kernel_ == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
          (int8_kernel_ == Int8Kernel::kAvx2 && CpuSupportsAvx2()));
 
     if (!use_int8_input_conv_) {
@@ -646,6 +649,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     use_int8_conv_policy_ =
         use_nhwc_residual_tower_ && !attn_body_ &&
         ((int8_kernel_ == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+         (int8_kernel_ == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
          (int8_kernel_ == Int8Kernel::kAvx2 && CpuSupportsAvx2()));
     const size_t policy_channels = policy_weights.policy.biases.size();
     if (!use_int8_conv_policy_) {

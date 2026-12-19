@@ -76,6 +76,7 @@ bool CanUseWinogradF2Int8(const MultiHeadWeights::ConvBlock& conv,
                           Int8Kernel int8_kernel) {
   const bool kernel_ok =
       (int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+      (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2());
   if (!kernel_ok || !conv.has_int8 || !conv.winograd_f2 || !conv.dynamic_act) {
     return false;
@@ -154,6 +155,7 @@ ConvLayer<use_eigen>::ConvLayer(const MultiHeadWeights::ConvBlock& weights,
   }
   const bool int8_direct_supported =
       (int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+      (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
       (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2());
   const size_t conv_row_len = output_channels_ * input_channels_ * 9;
   if (dynamic_int8_nhwc && filter_size == 3 && int8_direct_supported) {
@@ -468,6 +470,7 @@ DenseLayer<use_eigen>::DenseLayer(
   // ip2_mov dynamic-row). Reuses Int8Weights/DynamicInt8Weights + pool.
   if (use_int8 && has_int8 && w_i8 != nullptr && w_scales != nullptr &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
       outputs > 0 && input_size_ > 0 && w_i8->size() == outputs * input_size_ &&
       w_scales->size() == outputs) {
@@ -543,6 +546,7 @@ EmbeddingLayer<use_eigen>::EmbeddingLayer(
   // Wave 3 Task 1B: optional W8A8 static for MLH ip_mov (kind 20 sub 0).
   if (use_int8 && has_int8 && w_i8 != nullptr && w_scales != nullptr &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
       biases_.size() > 0 && input_channels_ > 0 &&
       w_i8->size() == biases_.size() * input_channels_ &&
@@ -625,7 +629,8 @@ EncoderBlock<use_eigen>::EncoderBlock(
       use_avx512_simd_(
 #ifdef LC0_HAS_AVX512_VNNI
           CpuSupportsAvx512Vnni() &&
-          (!use_int8 || int8_kernel != Int8Kernel::kAvx2)
+          (!use_int8 || (int8_kernel != Int8Kernel::kAvx2 &&
+                         int8_kernel != Int8Kernel::kVnniAvx))
 #else
           false
 #endif
@@ -654,6 +659,7 @@ EncoderBlock<use_eigen>::EncoderBlock(
   }
   if ((mha.has_qkv_int8 || mha.has_dense_int8) && mha.has_smolgen &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2()))) {
     const size_t hidden_channels = mha.smolgen.compress.size() / embedding_size;
     const size_t hidden_size = mha.smolgen.dense1_b.size();
@@ -745,6 +751,25 @@ bool EncoderBlock<use_eigen>::Eval(
         LayerNorm2DWithSkipAndQuantizeAvx512(
             ln_rows, channels, data, alpha, skip, gammas, betas, eps, quant_out,
             inv_scale, zp, dyn_q, dyn_s, dyn_m);
+      }
+      return;
+    }
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+    if (use_avx2_simd_ && (quant_out != nullptr || dyn_q != nullptr)) {
+      if (pool && pool->num_threads() > 1 && ln_rows >= 64) {
+        pool->ParallelFor(ln_rows, 16, [&](size_t r0, size_t r1, size_t) {
+          LayerNorm2DWithSkipAndQuantizeAvx(
+              r1 - r0, channels, data + r0 * channels, alpha,
+              skip ? skip + r0 * channels : nullptr, gammas, betas, eps,
+              quant_out ? quant_out + r0 * channels : nullptr, inv_scale, zp,
+              dyn_q ? dyn_q + r0 * channels : nullptr,
+              dyn_s ? dyn_s + r0 : nullptr, dyn_m ? dyn_m + r0 : nullptr);
+        });
+      } else {
+        LayerNorm2DWithSkipAndQuantizeAvx(ln_rows, channels, data, alpha, skip,
+                                          gammas, betas, eps, quant_out,
+                                          inv_scale, zp, dyn_q, dyn_s, dyn_m);
       }
       return;
     }
@@ -843,7 +868,8 @@ bool EncoderBlock<use_eigen>::Eval(
     }
     // Layer Norm 1 + Dense 2.
     if (smolgen_dense2_int8_) {
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
       if (int8_scratch.dynamic_scales.size() < batch_size) {
         int8_scratch.dynamic_scales.resize(batch_size);
       }
@@ -857,6 +883,17 @@ bool EncoderBlock<use_eigen>::Eval(
             batch_size, hidden_size, hidden_size, buffer3.data(),
             mha.smolgen.ln1_gammas.data(), mha.smolgen.ln1_betas.data(), 1e-3f,
             int8_scratch.quantized_input2_i16.data(),
+            int8_scratch.dynamic_scales.data(),
+            int8_scratch.dynamic_mins.data());
+      } else
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+          if (smolgen_dense2_int8_->kernel() == Int8Kernel::kVnniAvx) {
+        int8_scratch.quantized_input2.Resize(batch_size * hidden_size);
+        LayerNormAndDynamicQuantizeAvx(
+            batch_size, hidden_size, hidden_size, buffer3.data(),
+            mha.smolgen.ln1_gammas.data(), mha.smolgen.ln1_betas.data(), 1e-3f,
+            int8_scratch.quantized_input2.data(),
             int8_scratch.dynamic_scales.data(),
             int8_scratch.dynamic_mins.data());
       } else
@@ -889,7 +926,8 @@ bool EncoderBlock<use_eigen>::Eval(
     // Layer Norm 2 + Global smolgen weights.
     if (smolgen_global_int8_) {
       const size_t total_heads = batch_size * heads;
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
       const size_t gen_per_head = generated_size / heads;
       if (int8_scratch.dynamic_scales.size() < total_heads) {
         int8_scratch.dynamic_scales.resize(total_heads);
@@ -907,6 +945,26 @@ bool EncoderBlock<use_eigen>::Eval(
               mha.smolgen.ln2_gammas.data(), mha.smolgen.ln2_betas.data(),
               1e-3f,
               int8_scratch.quantized_input2_i16.data() + b0 * generated_size,
+              int8_scratch.dynamic_scales.data() + b0 * heads,
+              int8_scratch.dynamic_mins.data() + b0 * heads);
+        };
+        if (pool && pool->num_threads() > 1 && batch_size >= 2 &&
+            batch_size * generated_size >= 8192) {
+          pool->ParallelFor(batch_size, 1, run_ln2_dyn);
+        } else {
+          run_ln2_dyn(0, batch_size, 0);
+        }
+      } else
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+          if (smolgen_global_int8_->kernel() == Int8Kernel::kVnniAvx) {
+        int8_scratch.quantized_input2.Resize(batch_size * generated_size);
+        auto run_ln2_dyn = [&](size_t b0, size_t b1, size_t) {
+          LayerNormAndDynamicQuantizeAvx(
+              b1 - b0, generated_size, gen_per_head,
+              buffer2.data() + b0 * generated_size,
+              mha.smolgen.ln2_gammas.data(), mha.smolgen.ln2_betas.data(),
+              1e-3f, int8_scratch.quantized_input2.data() + b0 * generated_size,
               int8_scratch.dynamic_scales.data() + b0 * heads,
               int8_scratch.dynamic_mins.data() + b0 * heads);
         };
@@ -1251,6 +1309,18 @@ bool EncoderBlock<use_eigen>::Eval(
              static_cast<float>(ffn_dense1_int8_->input_zero_point()));
       ffn1_prequantized = true;
     }
+#ifdef LC0_HAS_AVX_VNNI
+    else if (ffn_dense1_int8_->kernel() == Int8Kernel::kVnniAvx &&
+             use_avx2_simd_) {
+      int8_scratch.quantized_input.Resize(rows * embedding_size_);
+      run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
+             weights_.ln1_gammas.data(), weights_.ln1_betas.data(),
+             default_epsilon_, int8_scratch.quantized_input.data(), nullptr,
+             ffn_dense1_int8_->inverse_input_scale(),
+             static_cast<float>(ffn_dense1_int8_->input_zero_point()));
+      ffn1_prequantized = true;
+    }
+#endif
   }
   if (!ffn1_prequantized) {
     run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
@@ -1278,6 +1348,14 @@ bool EncoderBlock<use_eigen>::Eval(
 #else
       false;
 #endif
+  const bool fuse_ffn_avx_vnni =
+#ifdef LC0_HAS_AVX_VNNI
+      use_avx2_simd_ && ffn_dense1_int8_ && ffn_dense2_int8_ &&
+      ffn_dense1_int8_->kernel() == Int8Kernel::kVnniAvx &&
+      ffn_dense2_int8_->kernel() == Int8Kernel::kVnniAvx;
+#else
+      false;
+#endif
   if (fuse_ffn_avx2) {
     if (!ffn1_prequantized) {
       int8_scratch.quantized_input_i16.Resize(rows * embedding_size_);
@@ -1294,7 +1372,7 @@ bool EncoderBlock<use_eigen>::Eval(
     ffn_dense2_int8_->ForwardI16(rows, int8_scratch.quantized_input2_i16.data(),
                                  ffn.dense2_b.data(), ACTIVATION_NONE,
                                  buffer3.data(), int8_scratch);
-  } else if (fuse_ffn_avx512) {
+  } else if (fuse_ffn_avx512 || fuse_ffn_avx_vnni) {
     if (!ffn1_prequantized) {
       int8_scratch.quantized_input.Resize(rows * embedding_size_);
       ffn_dense1_int8_->QuantizeInput(rows * embedding_size_, flow.data(),
@@ -1349,7 +1427,8 @@ bool EncoderBlock<use_eigen>::Eval(
   // and smolgen_compress input quantization.
   bool next_qkv_quantized = false;
   if (next_smol_compress_quantized) *next_smol_compress_quantized = false;
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
   if (next_qkv_int8) {
     if (next_qkv_int8->kernel() == Int8Kernel::kAvx2 && use_avx2_simd_) {
       int8_scratch.quantized_input_i16.Resize(rows * embedding_size_);
@@ -1405,6 +1484,36 @@ bool EncoderBlock<use_eigen>::Eval(
              nullptr, dyn_s, dyn_m);
       next_qkv_quantized = true;
     }
+#ifdef LC0_HAS_AVX_VNNI
+    else if (next_qkv_int8->kernel() == Int8Kernel::kVnniAvx &&
+             use_avx2_simd_) {
+      int8_scratch.quantized_input.Resize(rows * embedding_size_);
+      uint8_t* dyn_q = nullptr;
+      float* dyn_s = nullptr;
+      float* dyn_m = nullptr;
+      if (next_has_smol_compress && next_smol_compress_quantized &&
+          embedding_size_ == 256) {
+        int8_scratch.quantized_input2.Resize(rows * embedding_size_);
+        if (int8_scratch.dynamic_scales.size() < rows) {
+          int8_scratch.dynamic_scales.resize(rows);
+        }
+        if (int8_scratch.dynamic_mins.size() < rows) {
+          int8_scratch.dynamic_mins.resize(rows);
+        }
+        dyn_q = int8_scratch.quantized_input2.data();
+        dyn_s = int8_scratch.dynamic_scales.data();
+        dyn_m = int8_scratch.dynamic_mins.data();
+        *next_smol_compress_quantized = true;
+      }
+      run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
+             weights_.ln2_gammas.data(), weights_.ln2_betas.data(),
+             default_epsilon_, int8_scratch.quantized_input.data(), nullptr,
+             next_qkv_int8->inverse_input_scale(),
+             static_cast<float>(next_qkv_int8->input_zero_point()), dyn_q,
+             nullptr, dyn_s, dyn_m);
+      next_qkv_quantized = true;
+    }
+#endif
   }
 #else
   (void)next_qkv_int8;
@@ -1443,7 +1552,8 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
       use_avx512_simd_(
 #ifdef LC0_HAS_AVX512_VNNI
           CpuSupportsAvx512Vnni() &&
-          (!use_int8 || int8_kernel != Int8Kernel::kAvx2)
+          (!use_int8 || (int8_kernel != Int8Kernel::kAvx2 &&
+                         int8_kernel != Int8Kernel::kVnniAvx))
 #else
           false
 #endif
@@ -1459,6 +1569,7 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
   const DynamicInt8Weights* smolgen_global_ptr = nullptr;
   if (use_int8 &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
       !weights.smolgen_w.empty()) {
     bool any_int8_smolgen = false;
@@ -1510,6 +1621,7 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
   // [out=256,in=emb_in] row-major; verified for T1 (176 = 112 + 64).
   if (use_int8 &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2()))) {
     const size_t emb_in = has_residual_tower_
                               ? input_channels_
@@ -1813,7 +1925,8 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
 
     // Layer Norm (optionally fused with encoder[0]'s QKV quantization).
     bool qkv_quantized = false;
-#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX2_INT8)
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI) || \
+    defined(LC0_HAS_AVX2_INT8)
     const Int8Weights* first_qkv =
         !encoders_.empty() ? encoders_[0].q_int8() : nullptr;
     if (use_avx512_simd_ || use_avx2_simd_) {
@@ -1825,8 +1938,14 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
         inv_s = first_qkv->inverse_input_scale();
         zp = static_cast<float>(first_qkv->input_zero_point());
       }
+#if defined(LC0_HAS_AVX_VNNI)
+      const bool use_avx_vnni_ln = use_avx2_simd_ && first_qkv != nullptr &&
+                                   first_qkv->kernel() == Int8Kernel::kVnniAvx;
+#else
+      const bool use_avx_vnni_ln = false;
+#endif
 #ifdef LC0_HAS_AVX2_INT8
-      if (use_avx2_simd_) {
+      if (use_avx2_simd_ && !use_avx_vnni_ln) {
         int16_t* q_out = nullptr;
         if (first_qkv && first_qkv->kernel() == Int8Kernel::kAvx2 &&
             ln_c == embedding_size_) {
@@ -1847,6 +1966,32 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
               ln_rows, ln_c, buffer2.data(), alpha_, flow.data(),
               weights_.ip_emb_ffn_ln_gammas.data(),
               weights_.ip_emb_ffn_ln_betas.data(), 1e-3f, q_out, inv_s, zp);
+        }
+      } else
+#endif
+#ifdef LC0_HAS_AVX_VNNI
+          if (use_avx_vnni_ln) {
+        uint8_t* q_out = nullptr;
+        if (ln_c == embedding_size_) {
+          workspace.int8.quantized_input.Resize(ln_rows * ln_c);
+          q_out = workspace.int8.quantized_input.data();
+          qkv_quantized = true;
+        }
+        if (pool && pool->num_threads() > 1 && ln_rows >= 64) {
+          pool->ParallelFor(ln_rows, 16, [&](size_t r0, size_t r1, size_t) {
+            LayerNorm2DWithSkipAndQuantizeAvx(
+                r1 - r0, ln_c, buffer2.data() + r0 * ln_c, alpha_,
+                flow.data() + r0 * ln_c, weights_.ip_emb_ffn_ln_gammas.data(),
+                weights_.ip_emb_ffn_ln_betas.data(), 1e-3f,
+                q_out ? q_out + r0 * ln_c : nullptr, inv_s, zp, nullptr,
+                nullptr, nullptr);
+          });
+        } else {
+          LayerNorm2DWithSkipAndQuantizeAvx(
+              ln_rows, ln_c, buffer2.data(), alpha_, flow.data(),
+              weights_.ip_emb_ffn_ln_gammas.data(),
+              weights_.ip_emb_ffn_ln_betas.data(), 1e-3f, q_out, inv_s, zp,
+              nullptr, nullptr, nullptr);
         }
       } else
 #endif
@@ -1938,7 +2083,8 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
       use_avx512_simd_(
 #ifdef LC0_HAS_AVX512_VNNI
           CpuSupportsAvx512Vnni() &&
-          (!use_int8 || int8_kernel != Int8Kernel::kAvx2)
+          (!use_int8 || (int8_kernel != Int8Kernel::kAvx2 &&
+                         int8_kernel != Int8Kernel::kVnniAvx))
 #else
           false
 #endif
@@ -1953,6 +2099,7 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
   const size_t policy_embedding_size = weights.ip_pol_b.size();
   if (use_int8 &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2())) &&
       !weights.ip_pol_w.empty()) {
     const size_t policy_d_model = weights.ip2_pol_b.size();
@@ -2268,6 +2415,7 @@ ValueHead<use_eigen>::ValueHead(const MultiHeadWeights::ValueHead& weights,
   // ip2_val [3,128] row-major [outputs][inputs].
   if (use_int8 &&
       ((int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+       (int8_kernel == Int8Kernel::kVnniAvx && CpuSupportsAvxVnni()) ||
        (int8_kernel == Int8Kernel::kAvx2 && CpuSupportsAvx2()))) {
     if (attention_body_) {
       const size_t input_planes = weights.ip_val_b.size();

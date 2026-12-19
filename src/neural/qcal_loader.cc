@@ -2431,7 +2431,7 @@ bool MaybeApplyQcalSidecar(WeightsFile* weights,
     const QcalSidecar sidecar = LoadQcalFile(sidecar_path);
     const QcalApplyStats stats =
         ApplyQcalToWeights(sidecar, proto_sha256, weights);
-    CERR << "Loaded QCALv1 sidecar '" << sidecar_path
+    CERR << "Loaded QCALv" << sidecar.format_version << " sidecar '" << sidecar_path
          << "' (recipe=" << sidecar.recipe_id << ", " << stats.sites_applied
          << " sites, " << stats.layers_quantized << " layers, "
          << stats.tie_fixes_applied << " tie-fixes) in "
