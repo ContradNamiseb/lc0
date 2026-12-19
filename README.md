@@ -45,8 +45,8 @@ Sidecars in [`qcal-v2/`](qcal-v2/) (checksums in [`qcal-v2/SHA256SUMS`](qcal-v2/
 
 | Backend | Branch | Notes |
 | --- | --- | --- |
-| **DirectML** | `experiment/qcal-v2-directml` | Requires `dp4a_int8=true` (enables DP4A [SageAttention](qcal-v2/SAGE_ATTENTION.md) automatically on `D=32` transformers; override with `sage_attn=false`); keep `dxcompiler.dll` and `dxil.dll` beside `lc0.exe` |
-| **SYCL-INT8** | `experiment/qcal-v2-sycl` | Enables ESIMD DP4A [SageAttention](qcal-v2/SAGE_ATTENTION.md) automatically on `D=32` transformers (override with `sage_attn=false`); pass `max_batch=128` for 2-engine matches on a 2 GB iGPU |
+| **DirectML** | `experiment/qcal-v2-directml` | Requires `dp4a_int8=true` (enables DP4A [INT8 FlashAttention](qcal-v2/INT8_FLASH_ATTENTION.md) automatically on `D=32` transformers; override with `int8_flash_attn=false`, legacy alias `sage_attn=false`); keep `dxcompiler.dll` and `dxil.dll` beside `lc0.exe` |
+| **SYCL-INT8** | `experiment/qcal-v2-sycl` | Enables ESIMD DP4A [INT8 FlashAttention](qcal-v2/INT8_FLASH_ATTENTION.md) automatically on `D=32` transformers (override with `int8_flash_attn=false`, legacy alias `sage_attn=false`); pass `max_batch=128` for 2-engine matches on a 2 GB iGPU |
 | **BLAS-INT8** | `experiment/qcal-v2-blas` | AVX-512 VNNI or AVX2 CPU |
 
 ```powershell
@@ -60,7 +60,7 @@ lc0 --weights=t1-256x10-distilled-swa-2432500.pb.gz --backend=sycl-int8 --backen
 lc0 --weights=t1-256x10-distilled-swa-2432500.pb.gz --backend=blas --backend-opts='qcal="qcal-v2/t1_full_dyn_fix.qcal"'
 ```
 
-Startup logs print `Loaded QCALv1 sidecar '...'` for both `format_version=1` and `format_version=2`; verify `recipe=` and site count in that line.
+Startup logs print `Loaded QCALv2 sidecar '...'` (or `QCALv1` on older builds); verify `recipe=` and site count in that line.
 
 ## Benchmarks and accuracy
 
@@ -70,10 +70,10 @@ Measured solo on **Intel Core i5-1135G7 (4C/8T, AVX-512 VNNI) + Intel Iris Xe Ge
 
 | Backend | Net | FP32 / FP16 | Spatial INT8 | Gain vs FP32/FP16 | Winograd `F(2×2)` INT8 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **DirectML** | **T1** (`t1_full_dyn_fix` + [SageAttn](qcal-v2/SAGE_ATTENTION.md)) | 223 | **1,121** *(665 w/o Sage)* | +403% | — |
+| **DirectML** | **T1** (`t1_full_dyn_fix` + [INT8 FlashAttn](qcal-v2/INT8_FLASH_ATTENTION.md)) | 223 | **1,121** *(665 w/o INT8 Flash)* | +403% | — |
 | **DirectML** | **T79** (`t79_p2_dyn_fix` / `t79_wino_f2_dyn`) | 386 | **1,368** | +254% | 292 |
 | **DirectML** | **T74** (`t74_p2_dyn_fix` / `t74_wino_f2_dyn`) | 1,605 | **3,870** | +141% | 892 |
-| **SYCL-INT8** | **T1** (`t1_full_dyn_fix` + [SageAttn](qcal-v2/SAGE_ATTENTION.md)) | 362 | **778** *(620 w/o Sage)* | +115% | — |
+| **SYCL-INT8** | **T1** (`t1_full_dyn_fix` + [INT8 FlashAttn](qcal-v2/INT8_FLASH_ATTENTION.md)) | 362 | **778** *(620 w/o INT8 Flash)* | +115% | — |
 | **SYCL-INT8** | **T79** (`t79_p2_dyn_fix` / `t79_wino_f2_dyn`) | 1,012 | **2,114** | +109% | 870 *(vs 1,013 spatial)* |
 | **SYCL-INT8** | **T74** (`t74_p2_dyn_fix` / `t74_wino_f2_dyn`) | 1,978 | **3,628** | +83% | 2,194 |
 | **BLAS-INT8** | **T1** (`t1_full_dyn_fix`) | 86.5 | **330.5** | +282% | — |
@@ -86,10 +86,10 @@ Spatial INT8 is currently the fastest path on all three backends. Winograd `F(2�
 
 | Backend | Net | Spatial INT8 | Winograd `F(2×2)` INT8 |
 | --- | --- | --- | --- |
-| **DirectML** | **T1** (`111/111` + SageAttn) | 93.7% / 0.0170 / 0.0040 | — |
+| **DirectML** | **T1** (`111/111` + INT8 FlashAttn) | 93.7% / 0.0170 / 0.0040 | — |
 | **DirectML** | **T79** | 93.7% / 0.0087 / 0.0015 | **97.7% / 0.0062 / 0.0006** |
 | **DirectML** | **T74** | 94.7% / 0.0103 / 0.0019 | **98.3% / 0.0077 / 0.0007** |
-| **SYCL-INT8** | **T1** (`111/111` + SageAttn) | 90.7% / 0.0172 / 0.0042 | — |
+| **SYCL-INT8** | **T1** (`111/111` + INT8 FlashAttn) | 90.7% / 0.0172 / 0.0042 | — |
 | **SYCL-INT8** | **T79** | 95.0% / 0.0093 / 0.0015 | **96.7% / 0.0060 / 0.0005** |
 | **SYCL-INT8** | **T74** | 95.0% / 0.0115 / 0.0021 | **97.7% / 0.0074 / 0.0007** |
 | **BLAS-INT8** | **T1** (`111/111`) | 90.3% / 0.0164 / 0.0039 | — |
@@ -98,10 +98,10 @@ Spatial INT8 is currently the fastest path on all three backends. Winograd `F(2�
 
 ### Playing strength (100-game FastChess)
 
-- **DirectML `t1_full_dyn_fix` + SageAttention vs `t1_full_dyn_fix` base** (`Threads=1`, `MinibatchSize=16`):
+- **DirectML `t1_full_dyn_fix` + INT8 FlashAttention vs `t1_full_dyn_fix` base** (`Threads=1`, `MinibatchSize=16`):
   - `30+0.5`: **`+111.37 ± 35.31` Elo** (`LOS 100.00%`, `37W-6L-57D`, `632` vs `410` median nps)
   - `400 nodes`: **`+13.90 ± 40.93` Elo** (`26W-22L-52D`, zero Elo cost at equal nodes)
-- **SYCL-INT8 `t1_full_dyn_fix` + ESIMD SageAttention vs `t1_full_dyn_fix` base** (`max_batch=128`, `Threads=1`, `MinibatchSize=16`):
+- **SYCL-INT8 `t1_full_dyn_fix` + ESIMD INT8 FlashAttention vs `t1_full_dyn_fix` base** (`max_batch=128`, `Threads=1`, `MinibatchSize=16`):
   - `30+0.5`: **`+17.39 ± 33.90` Elo** (`LOS 84.38%`, `22W-17L-61D`, `559` vs `519` median nps)
 - **`t1_full_dyn_fix` (`111/111`) vs `t1_p1_dyn_final` (`100/111`):**
   - DirectML `30+0.5`: `+10.43 ± 35.42` Elo (24W-21L-55D); `400 nodes`: `-13.90 ± 36.01` Elo (22W-26L-52D)
