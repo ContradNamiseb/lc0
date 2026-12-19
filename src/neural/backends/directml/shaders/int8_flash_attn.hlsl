@@ -1,4 +1,8 @@
-// SM 6.4 DP4A SageAttention for DirectML MHA blocks (D = 32, seq = 64).
+// SM 6.4 DP4A INT8 FlashAttention for DirectML MHA blocks (D = 32, seq = 64).
+// Mean(K)-smoothed INT8 K quantization follows Zhang et al. (ICLR 2025,
+// SageAttention, arXiv:2410.02367; SageAttention2, arXiv:2411.10958); this
+// kernel diverges by using per-row max-normalized q_P = round(127 * exp(s - m))
+// with fused Smolgen bias.
 //
 // Replaces the head-split transpose, FP32 DML attention graph (QK^T +
 // SmolgenBias + Softmax + Attn*V), and merge transpose with one SM 6.4
@@ -14,7 +18,7 @@
 // Requires WaveGetLaneCount() >= 16 (sub-group 16-lane butterfly reductions
 // work identically on SIMD16, Wave32, and Wave64).
 
-cbuffer SageAttnConstants : register(b0) {
+cbuffer Int8FlashAttnConstants : register(b0) {
   uint sa_batch;    // N
   uint sa_heads;    // H
   uint sa_has_bias; // 1 = add Smolgen bias, 0 = skip
@@ -103,7 +107,7 @@ uint4 Pack4RowsU4(int4 q, uint base_lane) {
   }
 
 [numthreads(16, 8, 1)]
-void SageAttnD32(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+void Int8FlashAttnD32(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
   const uint h = gid.x;
   const uint n = gid.y;
   if (h >= sa_heads || n >= sa_batch) return;

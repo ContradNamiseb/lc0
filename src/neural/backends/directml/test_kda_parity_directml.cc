@@ -1919,14 +1919,14 @@ TEST(DirectMlKdaParity, MatchesBlasWithFusedMha) {
   CompareBackendsBatch(MakeSmolgenMhaNet(), 4, &packed);
 }
 
-TEST(DirectMlKdaParity, MatchesReferenceWithSageAttnD32) {
+TEST(DirectMlKdaParity, MatchesReferenceWithInt8FlashAttnD32) {
   if (!HasBackend("directml") || !DirectMlAvailability().available) {
     GTEST_SKIP() << "no usable directml device";
   }
   auto make_d32_net = [](bool with_smolgen) {
     NetDims d;
     d.embedding = 64;
-    d.heads = 2;  // head_dim = 32 -> exercises SageAttnD32
+    d.heads = 2;  // head_dim = 32 -> exercises Int8FlashAttnD32
     d.dff = 128;
     d.pol_emb = 32;
     const SmolgenDims sd;
@@ -1959,9 +1959,12 @@ TEST(DirectMlKdaParity, MatchesReferenceWithSageAttnD32) {
 
   OptionsDict ref_opts;
   ref_opts.Set<bool>("capture", true);
-  OptionsDict sage_opts;
-  sage_opts.Set<bool>("sage_attn", true);
-  sage_opts.Set<bool>("capture", true);
+  OptionsDict int8_flash_opts;
+  int8_flash_opts.Set<bool>("int8_flash_attn", true);
+  int8_flash_opts.Set<bool>("capture", true);
+  OptionsDict legacy_alias_opts;
+  legacy_alias_opts.Set<bool>("sage_attn", true);
+  legacy_alias_opts.Set<bool>("capture", true);
 
   for (bool with_smolgen : {false, true}) {
     const pblczero::Net net = make_d32_net(with_smolgen);
@@ -1969,16 +1972,22 @@ TEST(DirectMlKdaParity, MatchesReferenceWithSageAttnD32) {
       const std::vector<InputPlanes> planes = EncodeDistinctPositions(batch);
       const std::vector<Outputs> ref =
           RunNetworkBatch("directml", net, planes, &ref_opts);
-      const std::vector<Outputs> sage =
-          RunNetworkBatch("directml", net, planes, &sage_opts);
+      const std::vector<Outputs> got =
+          RunNetworkBatch("directml", net, planes, &int8_flash_opts);
+      const std::vector<Outputs> alias =
+          RunNetworkBatch("directml", net, planes, &legacy_alias_opts);
       for (int n = 0; n < batch; ++n) {
-        EXPECT_NEAR(sage[n].q, ref[n].q, 0.015f)
+        EXPECT_NEAR(got[n].q, ref[n].q, 0.015f)
             << "smolgen=" << with_smolgen << " batch=" << batch << " n=" << n;
-        EXPECT_NEAR(sage[n].d, ref[n].d, 0.015f)
+        EXPECT_NEAR(got[n].d, ref[n].d, 0.015f)
             << "smolgen=" << with_smolgen << " batch=" << batch << " n=" << n;
+        EXPECT_FLOAT_EQ(alias[n].q, got[n].q)
+            << "legacy sage_attn alias mismatch";
+        EXPECT_FLOAT_EQ(alias[n].d, got[n].d)
+            << "legacy sage_attn alias mismatch";
         float worst = 0.0f;
         for (int i = 0; i < 1858; ++i) {
-          worst = std::max(worst, std::fabs(sage[n].policy[i] - ref[n].policy[i]));
+          worst = std::max(worst, std::fabs(got[n].policy[i] - ref[n].policy[i]));
         }
         EXPECT_LT(worst, 0.025f)
             << "smolgen=" << with_smolgen << " batch=" << batch << " n=" << n;
@@ -3199,6 +3208,7 @@ TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
       {"dp4a_conv3x3", "dp4a_conv3x3_shader_source.h"},
       {"dp4a_gemm", "dp4a_gemm_shader_source.h"},
       {"flash_attn", "flash_attn_shader_source.h"},
+      {"int8_flash_attn", "int8_flash_attn_shader_source.h"},
       {"kda_local_conv", "kda_local_conv_shader_source.h"},
       {"kda_recurrence", "kda_recurrence_shader_source.h"},
       {"kda_rms_gate", "kda_rms_gate_shader_source.h"},
@@ -3206,7 +3216,6 @@ TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
       {"ln_quantize", "ln_quantize_shader_source.h"},
       {"mha_transpose", "mha_transpose_shader_source.h"},
       {"policy_finalize", "policy_finalize_shader_source.h"},
-      {"sage_attn", "sage_attn_shader_source.h"},
       {"se_tail", "se_tail_shader_source.h"},
       {"smolgen_bias", "smolgen_bias_shader_source.h"},
   };

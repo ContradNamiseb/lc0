@@ -475,11 +475,12 @@ class DmlDeviceContext {
   // applies on the unfused path (fused_mha=false); fused_mha keeps its own
   // MULTIHEAD_ATTENTION1 operator.
   bool flash_attn() const { return flash_attn_; }
-  // `sage_attn` (default on when `dp4a_int8` is enabled and `flash_attn` is
-  // off; override with `sage_attn=false` or opt in on FP32 with `sage_attn=true`)
-  // replaces MHA split + attention graph + merge on D=32 blocks with SM 6.4
-  // DP4A SageAttention (shaders/sage_attn.hlsl).
-  bool sage_attn() const { return sage_attn_; }
+  // `int8_flash_attn` (default on when `dp4a_int8` is enabled and `flash_attn`
+  // is off; override with `int8_flash_attn=false` or opt in on FP32 with
+  // `int8_flash_attn=true`; `sage_attn` accepted as a legacy alias) replaces
+  // MHA split + attention graph + merge on D=32 blocks with SM 6.4 DP4A INT8
+  // FlashAttention (shaders/int8_flash_attn.hlsl).
+  bool int8_flash_attn() const { return int8_flash_attn_; }
   bool supports_sm64() const { return supports_sm64_; }
   uint32_t total_lane_count() const { return total_lane_count_; }
   uint32_t wave_lane_count_min() const { return wave_lane_count_min_; }
@@ -607,7 +608,7 @@ class DmlDeviceContext {
   bool fused_se_ = true;
   bool dp4a_int8_ = false;
   bool flash_attn_ = false;
-  bool sage_attn_ = false;
+  bool int8_flash_attn_ = false;
   bool supports_sm64_ = false;
   uint32_t total_lane_count_ = 0;
   uint32_t wave_lane_count_min_ = 0;

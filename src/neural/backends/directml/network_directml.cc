@@ -197,11 +197,18 @@ void DmlDeviceContext::Init(const OptionsDict& options) {
   flash_attn_ = flash_attn_int >= 0
                     ? (flash_attn_int != 0)
                     : options.GetOrDefault<bool>("flash_attn", false);
-  const int sage_attn_int = options.GetOrDefault<int>("sage_attn", -1);
-  const bool sage_attn_default = dp4a_int8_ && !flash_attn_;
-  sage_attn_ = sage_attn_int >= 0
-                   ? (sage_attn_int != 0)
-                   : options.GetOrDefault<bool>("sage_attn", sage_attn_default);
+  const bool int8_flash_attn_default = dp4a_int8_ && !flash_attn_;
+  if (options.Exists<bool>("int8_flash_attn")) {
+    int8_flash_attn_ = options.Get<bool>("int8_flash_attn");
+  } else if (options.Exists<int>("int8_flash_attn")) {
+    int8_flash_attn_ = options.Get<int>("int8_flash_attn") != 0;
+  } else if (options.Exists<bool>("sage_attn")) {
+    int8_flash_attn_ = options.Get<bool>("sage_attn");
+  } else if (options.Exists<int>("sage_attn")) {
+    int8_flash_attn_ = options.Get<int>("sage_attn") != 0;
+  } else {
+    int8_flash_attn_ = int8_flash_attn_default;
+  }
 
   ReportD3DErrors(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory_)),
                   "CreateDXGIFactory1");
