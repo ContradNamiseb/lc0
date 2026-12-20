@@ -48,6 +48,11 @@ option('cutlass_include',
        value: '',
        description: 'Paths to cutlass include directory')
 
+option('vulkan_include',
+       type: 'string',
+       value: '',
+       description: 'Path to Vulkan include directory (takes precedence over pkg-config)')
+
 option('build_backends',
        type: 'boolean',
        value: true,
@@ -107,6 +112,11 @@ option('dx',
        type: 'boolean',
        value: false,
        description: 'Enable DirectX12 backend')
+
+option('vulkan',
+       type: 'boolean',
+       value: false,
+       description: 'Enable Vulkan backend')
 
 option('tensorflow',
        type: 'boolean',

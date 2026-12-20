@@ -1,0 +1,60 @@
+// This file is part of Leela Chess Zero.
+// Copyright (C) 2026 The LCZero Authors
+//
+// Leela Chess is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Leela Chess is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+
+// Minimal test shader for the Phase 1 build-integration harness. The real
+// kernel is a full port of expandPlanes_kernel_NCHW (see architecture report
+// 1.5); this version only exercises the 3-binding descriptor layout, push
+// constants and the glslc -> spv_header.py pipeline.
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights {
+  float weights[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer Activations {
+  float activations[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer Io {
+  uint mask_words[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint out_offset;     // byte offset into binding 1
+  uint mask_offset;    // byte offset into binding 2
+  uint num_planes;     // 112 for the supported nets
+  uint batch;          // padded batch size N
+} pc;
+
+void main() {
+  const uint linear = gl_GlobalInvocationID.x;
+  const uint total = pc.batch * pc.num_planes * 64u;
+  if (linear >= total) return;
+
+  const uint plane_index = linear / 64u;
+  const uint square = linear % 64u;
+  const uint word_index =
+      pc.mask_offset / 4u + plane_index * 2u + square / 32u;
+  const uint word = mask_words[word_index];
+  const uint bit = (word >> (square % 32u)) & 1u;
+  // Keep binding 0 live so the test module has the same interface as kernels.
+  const float scale = weights[0] * 0.0f + 1.0f;
+  activations[pc.out_offset / 4u + linear] =
+      (bit != 0u ? 1.0f : 0.0f) * scale;
+}
