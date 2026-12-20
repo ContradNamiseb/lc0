@@ -607,6 +607,12 @@ QcalSidecar ParseQcalBuffer(std::string_view buffer) {
     throw Exception("QCAL payload CRC32 mismatch");
   }
 
+  if (sc.section_count > payload.size() / 16) {
+    throw Exception("QCAL section_count (" +
+                    std::to_string(sc.section_count) +
+                    ") exceeds payload capacity (" +
+                    std::to_string(payload.size() / 16) + ")");
+  }
   sc.sections.reserve(sc.section_count);
   size_t off = 0;
   for (uint32_t i = 0; i < sc.section_count; ++i) {
@@ -2437,7 +2443,7 @@ bool MaybeApplyQcalSidecar(WeightsFile* weights,
          << stats.tie_fixes_applied << " tie-fixes) in "
          << static_cast<int>(std::llround(stats.elapsed_ms)) << " ms.";
     return true;
-  } catch (const Exception& e) {
+  } catch (const std::exception& e) {
     if (is_explicit) {
       throw;
     }

@@ -10,18 +10,26 @@
 
 #pragma once
 
-#include <sycl/sycl.hpp>
-#include <sycl/ext/intel/esimd.hpp>
-
 #include <cstdint>
 #include <vector>
 
+#include <sycl/sycl.hpp>
+#if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
+    !defined(USE_HIPBLAS)
+#include <sycl/ext/intel/esimd.hpp>
+#define SYCL_ESIMD_DP4A_AVAILABLE 1
+#else
+#define SYCL_ESIMD_DP4A_AVAILABLE 0
+#endif
+
 #include "neural/backends/shared/activation.h"
+#include "utils/exception.h"
 
 namespace lczero {
 namespace sycldnn_backend {
 namespace esimd_dp4a {
 
+#if SYCL_ESIMD_DP4A_AVAILABLE
 namespace esimd = sycl::ext::intel::esimd;
 
 static constexpr int kBorderIdx[36] = {
@@ -57,6 +65,7 @@ ESIMD_INLINE esimd::simd<float, 16> activate16(esimd::simd<float, 16> x) {
     return x;
   }
 }
+#endif  // SYCL_ESIMD_DP4A_AVAILABLE
 
 // Pack OIHW int8 weights [C, C, 3, 3] -> [C/32, C/4, 9, 2, 16] int32_t
 // (each int32_t packs 4 consecutive input channels for one output channel).
@@ -97,6 +106,7 @@ inline std::vector<int32_t> packWeightsB16OC32(const std::vector<int8_t>& w_oihw
 // Coalesced NHWC DataType [N, 64, C] -> padded B16 s8 [B16, 100, C/4, 16]
 // Uses 2-3 KB SLM transpose so global reads are coalesced along C and global
 // writes are 100% coalesced 64-byte cache lines along board lane bl=0..15.
+#if SYCL_ESIMD_DP4A_AVAILABLE
 template <typename DataType>
 void launchQuantizeNhwcToB16(int32_t* dst_b16, const DataType* src_nhwc, int N,
                              int C, float inv_scale, int zp, int32_t pad_i32,
@@ -399,6 +409,26 @@ void launchConv2NhwcB16(sycl::queue& q, int N, int B16, const int32_t* act_in,
     });
   });
 }
+#else
+template <typename DataType>
+void launchQuantizeNhwcToB16(int32_t*, const DataType*, int, int, float, int,
+                             int32_t, sycl::queue&) {
+  throw Exception("SYCL ESIMD DP4A kernels require Intel LLVM SYCL compiler.");
+}
+
+template <int C, ActivationFunction kAct>
+void launchConv1RequantB16(sycl::queue&, int, const int32_t*, const int32_t*,
+                           const float*, const float*, float, int, int32_t,
+                           int32_t*) {
+  throw Exception("SYCL ESIMD DP4A kernels require Intel LLVM SYCL compiler.");
+}
+
+template <int C, typename DataType>
+void launchConv2NhwcB16(sycl::queue&, int, int, const int32_t*, const int32_t*,
+                        const float*, const float*, DataType*) {
+  throw Exception("SYCL ESIMD DP4A kernels require Intel LLVM SYCL compiler.");
+}
+#endif  // SYCL_ESIMD_DP4A_AVAILABLE
 
 }  // namespace esimd_dp4a
 }  // namespace sycldnn_backend

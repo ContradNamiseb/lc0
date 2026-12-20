@@ -50,13 +50,13 @@ using namespace sycldnn_backend;
 
 namespace {
 
-bool DeviceSupportsEsimdInt8FlashAttn(const sycl::device& device) {
+bool DeviceSupportsEsimdDp4a(const sycl::device& device, size_t min_local_mem_bytes) {
 #if defined(__INTEL_LLVM_COMPILER) && !defined(USE_CUBLAS) && \
     !defined(USE_HIPBLAS)
   if (device.is_cpu() || !device.has(sycl::aspect::ext_intel_esimd)) {
     return false;
   }
-  if (device.get_info<sycl::info::device::local_mem_size>() < 5632u) {
+  if (device.get_info<sycl::info::device::local_mem_size>() < min_local_mem_bytes) {
     return false;
   }
   try {
@@ -64,17 +64,21 @@ bool DeviceSupportsEsimdInt8FlashAttn(const sycl::device& device) {
         sycl::ext::oneapi::experimental::info::device::architecture>();
     using sycl::ext::oneapi::experimental::architecture;
     // Intel Gen12+ (Tiger Lake and newer) GPUs with hardware DP4A support.
-    // Intel GPU architecture IDs live in [intel_gpu_tgllp, x86_64), while
+    // Use detail::max_intel_gpu_architecture so non-Intel GPU IDs (< x86_64) are excluded.
     // older GPUs (Gen9/Gen11) and non-Intel devices fall outside this range.
     return arch != architecture::unknown &&
-           arch >= architecture::intel_gpu_tgllp && arch < architecture::x86_64;
+           arch >= architecture::intel_gpu_tgllp && arch <= sycl::ext::oneapi::experimental::detail::max_intel_gpu_architecture;
   } catch (...) {
     return false;
   }
 #else
-  (void)device;
+  (void)device; (void)min_local_mem_bytes;
   return false;
 #endif
+}
+
+bool DeviceSupportsEsimdInt8FlashAttn(const sycl::device& device) {
+  return DeviceSupportsEsimdDp4a(device, 5632u);
 }
 
 bool ParseInt8FlashAttnOption(const OptionsDict& options, bool default_val,
@@ -324,8 +328,15 @@ class SyclNetwork : public Network {
         options.GetOrDefault<bool>("int8_input_conv", true);
     const bool int8_ln_fusion_opt =
         options.GetOrDefault<bool>("int8_ln_fusion", true);
-    const bool esimd_dp4a_opt =
+    bool esimd_dp4a_opt =
         options.GetOrDefault<bool>("esimd_dp4a", false);
+    if (esimd_dp4a_opt &&
+        !DeviceSupportsEsimdDp4a(sycl_queue_->get_device(), 4096u)) {
+      CERR << "WARNING: esimd_dp4a requested, but this device does not support "
+              "ESIMD DP4A kernels (requires Intel Gen12+ GPU with >= 4 KiB "
+              "local memory); disabling esimd_dp4a.";
+      esimd_dp4a_opt = false;
+    }
 
     if constexpr (kEnableInt8) {
       bool has_int8_encoder_weights = false;
@@ -362,7 +373,26 @@ class SyclNetwork : public Network {
         CERR << "WARNING: sycl-int8 requested, but no usable INT8 layers were "
                 "found in this net/build; running in FP16.";
       }
-      if ((use_int8_ || use_int8_residual_ || use_wino_f2_) && multi_stream_) {
+      bool has_any_int8_heads =
+          weights.has_ip_emb_int8 || weights.has_ip_mov_int8 ||
+          weights.has_ip1_mov_int8 || weights.has_ip2_mov_int8;
+      for (const auto& kv : weights.policy_heads) {
+        if (kv.second.has_attn_pol_int8 || kv.second.has_ip4_pol_int8 ||
+            kv.second.policy1.has_int8 || kv.second.policy.has_int8) {
+          has_any_int8_heads = true;
+          break;
+        }
+      }
+      for (const auto& kv : weights.value_heads) {
+        if (kv.second.has_ip_val_int8 || kv.second.has_ip1_val_int8 ||
+            kv.second.has_ip2_val_int8) {
+          has_any_int8_heads = true;
+          break;
+        }
+      }
+      if ((use_int8_ || use_int8_residual_ || use_wino_f2_ ||
+           has_any_int8_heads) &&
+          multi_stream_) {
         CERR << "SYCL INT8: disabling multi_stream for shared INT8 scratch "
                 "safety.";
         multi_stream_ = false;

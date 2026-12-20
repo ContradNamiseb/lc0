@@ -1844,14 +1844,36 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
          << ").";
     // Persistent INT8 scratch for policy GEMMs (100% GPU, no per-Eval malloc).
     {
-      size_t max_act = static_cast<size_t>(max_batch_size) * 64 *
-                       static_cast<size_t>(embedding_op_size_);
-      size_t max_s32 = static_cast<size_t>(max_batch_size) * 64 *
-                       static_cast<size_t>(policy_d_model_ * 2);
+      const size_t input_c = ip != nullptr ? static_cast<size_t>(ip->GetC()) : 0;
+      const size_t max_act_cols =
+          std::max(input_c, static_cast<size_t>(embedding_op_size_));
+      const size_t max_s32_cols = std::max(
+          static_cast<size_t>(embedding_op_size_),
+          static_cast<size_t>(policy_d_model_) * 2);
+      const size_t max_act =
+          static_cast<size_t>(max_batch_size) * 64 * max_act_cols;
+      const size_t max_s32 =
+          static_cast<size_t>(max_batch_size) * 64 * max_s32_cols;
       attn_int8_buf_ = sycl::malloc_device<uint8_t>(max_act, sycl_queue_);
-      attn_s32_buf_ =
-          sycl::malloc_device<int32_t>(max_s32, sycl_queue_);
+      attn_s32_buf_ = sycl::malloc_device<int32_t>(max_s32, sycl_queue_);
       attn_zero_ = sycl::malloc_device<int32_t>(1, sycl_queue_);
+      if (attn_int8_buf_ == nullptr || attn_s32_buf_ == nullptr ||
+          attn_zero_ == nullptr) {
+        if (attn_int8_buf_ != nullptr) {
+          sycl::free(attn_int8_buf_, sycl_queue_);
+          attn_int8_buf_ = nullptr;
+        }
+        if (attn_s32_buf_ != nullptr) {
+          sycl::free(attn_s32_buf_, sycl_queue_);
+          attn_s32_buf_ = nullptr;
+        }
+        if (attn_zero_ != nullptr) {
+          sycl::free(attn_zero_, sycl_queue_);
+          attn_zero_ = nullptr;
+        }
+        throw Exception(
+            "Failed to allocate SYCL INT8 attention policy scratch buffers.");
+      }
       sycl_queue_.memset(attn_zero_, 0, sizeof(int32_t)).wait();
     }
   }
