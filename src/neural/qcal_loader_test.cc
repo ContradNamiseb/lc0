@@ -196,6 +196,21 @@ TEST(QcalLoader, ParseRejectsCorruptionAndTruncation) {
   std::string bad_magic = valid;
   bad_magic[0] = 'X';
   EXPECT_THROW(ParseQcalBuffer(bad_magic), Exception);
+
+  // Hostile section_count (outside payload CRC) -> must throw Exception
+  // without attempting a multi-GB reserve().
+  std::string crafted = "LC0QCAL1\n";
+  crafted += "format_version=1\n";
+  crafted += "source_proto_sha256=" + sha + "\n";
+  crafted += "arch=resnet\n";
+  crafted += "recipe_id=hostile\n";
+  crafted += "tier_mask=1\n";
+  crafted += "section_count=4294967295\n";
+  crafted += "payload_bytes=0\n";
+  crafted += "payload_crc32=00000000\n";
+  crafted += "END_HEADER\n";
+  while ((crafted.size() & 7u) != 0u) crafted.push_back('\0');
+  EXPECT_THROW(ParseQcalBuffer(crafted), Exception);
 }
 
 TEST(QcalLoader, ApplyResnetBnFoldBiasDeltaAndTieFix) {
