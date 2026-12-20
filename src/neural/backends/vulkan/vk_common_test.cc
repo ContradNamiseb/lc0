@@ -50,6 +50,20 @@ TEST(BumpAllocatorTest, RejectsNonPowerOfTwoAlignment) {
   EXPECT_THROW(BumpAllocator(64, 48), Exception);
 }
 
+TEST(BumpAllocatorTest, EnforcesMaxRange) {
+  EXPECT_EQ(BumpAllocator(256, 64).MaxRange(), kDefaultArenaRange);
+  EXPECT_THROW(BumpAllocator(256, 64, 0), Exception);
+  EXPECT_THROW(BumpAllocator(256, 64, 128), Exception);
+  BumpAllocator clamped(256, 64, uint64_t{1} << 40);
+  EXPECT_EQ(clamped.MaxRange(), uint64_t{UINT32_MAX});
+  BumpAllocator limited(192, 64, 192);
+  EXPECT_EQ(limited.MaxRange(), 192u);
+  EXPECT_EQ(limited.Allocate(4).offset, 0u);
+  EXPECT_EQ(limited.Allocate(8).offset, 64u);
+  EXPECT_THROW(limited.Allocate(121), Exception);
+  EXPECT_EQ(limited.Used(), 72u);
+}
+
 TEST(BumpAllocatorTest, RejectsInvalidCapacityAndZeroSize) {
   EXPECT_THROW(BumpAllocator(uint64_t{UINT32_MAX} + 1, 64), Exception);
   BumpAllocator allocator(128, 64);
@@ -184,16 +198,18 @@ TEST(InstanceTest, ValidationRequiresLayerAndWorksWhenPresent) {
     return;
   }
   ValidationErrorCount().store(0);
-  Instance instance(/*enable_validation=*/true);
-  EXPECT_TRUE(instance.ValidationEnabled());
-  EXPECT_NE(instance.Dispatch().vkCreateDebugUtilsMessengerEXT, nullptr);
-  EXPECT_NE(instance.Dispatch().vkDestroyDebugUtilsMessengerEXT, nullptr);
-  const std::vector<PhysicalDeviceInfo> devices =
-      EnumerateComputeDevices(instance);
-  if (!devices.empty()) {
-    const PhysicalDeviceInfo info = PickPhysicalDevice(instance, 0);
-    Device device(instance, info.physical_device, info.queue_family, {});
-    device.WaitIdle();
+  {
+    Instance instance(/*enable_validation=*/true);
+    EXPECT_TRUE(instance.ValidationEnabled());
+    EXPECT_NE(instance.Dispatch().vkCreateDebugUtilsMessengerEXT, nullptr);
+    EXPECT_NE(instance.Dispatch().vkDestroyDebugUtilsMessengerEXT, nullptr);
+    const std::vector<PhysicalDeviceInfo> devices =
+        EnumerateComputeDevices(instance);
+    if (!devices.empty()) {
+      const PhysicalDeviceInfo info = PickPhysicalDevice(instance, 0);
+      Device device(instance, info.physical_device, info.queue_family, {});
+      device.WaitIdle();
+    }
   }
   EXPECT_EQ(ValidationErrorCount().load(), 0);
 }
@@ -214,6 +230,11 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
   EXPECT_THROW(Device(instance, info.physical_device, info.queue_family,
                       Device::Options{false, 3}),
                Exception);
+  EXPECT_THROW(Device(instance, info.physical_device, UINT32_MAX, {}),
+               Exception);
+  EXPECT_THROW(
+      Device(instance, info.physical_device, info.queue_family + 100, {}),
+      Exception);
 
   VkPhysicalDeviceSubgroupSizeControlProperties subgroup_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
@@ -222,11 +243,24 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
   props2.pNext = &subgroup_props;
   instance.Dispatch().vkGetPhysicalDeviceProperties2(info.physical_device,
                                                      &props2);
+  EXPECT_EQ(device.MinSubgroupSize(), subgroup_props.minSubgroupSize);
+  EXPECT_EQ(device.MaxSubgroupSize(), subgroup_props.maxSubgroupSize);
+  EXPECT_EQ(device.RequiredSubgroupSizeStages(),
+            subgroup_props.requiredSubgroupSizeStages);
+  if (device.HasComputeFullSubgroups()) {
+    EXPECT_TRUE(device.HasSubgroupSizeControl());
+  }
   if (subgroup_props.maxSubgroupSize > 0) {
     EXPECT_THROW(
         Device(instance, info.physical_device, info.queue_family,
                Device::Options{false, subgroup_props.maxSubgroupSize * 2}),
         Exception);
+  }
+  if (subgroup_props.maxSubgroupSize > 0 &&
+      subgroup_props.maxSubgroupSize < 64) {
+    EXPECT_THROW(Device(instance, info.physical_device, info.queue_family,
+                        Device::Options{false, 64}),
+                 Exception);
   }
 
   CommandPool pool(device);
@@ -306,6 +340,19 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
     bindings.push_back(binding);
   }
   DescriptorSetLayout set_layout(device, bindings);
+  auto expect_bad_push_range = [&](uint32_t offset, uint32_t size) {
+    EXPECT_THROW(
+        PipelineLayout(device, set_layout,
+                       std::vector<VkPushConstantRange>{
+                           {VK_SHADER_STAGE_COMPUTE_BIT, offset, size}}),
+        Exception);
+  };
+  expect_bad_push_range(0, 0);
+  expect_bad_push_range(2, 4);
+  expect_bad_push_range(0, 2);
+  expect_bad_push_range(128, 4);
+  expect_bad_push_range(124, 8);
+  expect_bad_push_range(0xFFFFFFFCu, 8);
   DescriptorPool desc_pool(device, 4,
                            {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12}});
   DescriptorPool moved_pool(std::move(desc_pool));
@@ -334,9 +381,17 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
   Pipeline pipeline(device, pipeline_layout.Get(), pipeline_cache.Get(),
                     shader);
   EXPECT_NE(pipeline.Get(), VK_NULL_HANDLE);
+  EXPECT_THROW(Pipeline(device, pipeline_layout.Get(), pipeline_cache.Get(),
+                        shader, nullptr),
+               Exception);
+  const std::vector<VkSpecializationMapEntry> spec_entries = {{0, 0, 4}};
+  EXPECT_THROW(Pipeline(device, pipeline_layout.Get(), pipeline_cache.Get(),
+                        shader, "main", spec_entries, nullptr, 4),
+               Exception);
 
   uint32_t chosen_subgroup_size = 0;
-  if ((subgroup_props.requiredSubgroupSizeStages &
+  if (device.HasSubgroupSizeControl() &&
+      (subgroup_props.requiredSubgroupSizeStages &
        VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
     for (uint32_t candidate : {8u, 16u, 32u}) {
       if (candidate >= subgroup_props.minSubgroupSize &&
@@ -347,6 +402,25 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
     }
   }
   if (chosen_subgroup_size != 0) {
+    const uint32_t too_large = subgroup_props.maxSubgroupSize * 2;
+    EXPECT_THROW(Pipeline(device, pipeline_layout.Get(), pipeline_cache.Get(),
+                          shader, "main", {}, nullptr, 0, too_large),
+                 Exception);
+    if (device.HasComputeFullSubgroups()) {
+      Pipeline full_pipeline(device, pipeline_layout.Get(),
+                             pipeline_cache.Get(), shader, "main", {}, nullptr,
+                             0, chosen_subgroup_size, true);
+      EXPECT_NE(full_pipeline.Get(), VK_NULL_HANDLE);
+    } else {
+      EXPECT_THROW(
+          Pipeline(device, pipeline_layout.Get(), pipeline_cache.Get(), shader,
+                   "main", {}, nullptr, 0, chosen_subgroup_size, true),
+          Exception);
+    }
+    Pipeline opt_out_pipeline(device, pipeline_layout.Get(),
+                              pipeline_cache.Get(), shader, "main", {}, nullptr,
+                              0, chosen_subgroup_size, false);
+    EXPECT_NE(opt_out_pipeline.Get(), VK_NULL_HANDLE);
     Device subgroup_device(instance, info.physical_device, info.queue_family,
                            Device::Options{false, chosen_subgroup_size});
     EXPECT_NE(subgroup_device.Get(), VK_NULL_HANDLE);
@@ -360,7 +434,8 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
         std::vector<VkPushConstantRange>{{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16}});
     Pipeline subgroup_pipeline(subgroup_device, subgroup_pipeline_layout.Get(),
                                subgroup_cache.Get(), subgroup_shader, "main",
-                               {}, nullptr, 0, chosen_subgroup_size);
+                               {}, nullptr, 0, chosen_subgroup_size,
+                               subgroup_device.HasComputeFullSubgroups());
     EXPECT_NE(subgroup_pipeline.Get(), VK_NULL_HANDLE);
     subgroup_device.WaitIdle();
   }

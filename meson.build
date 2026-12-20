@@ -775,7 +775,8 @@ if get_option('build_backends')
   #      point it at a directory with only vulkan/ and vk_video/, not a full
   #      sysroot that shadows the C/C++ standard headers).
   #   2. pkg-config module `vulkan` (Vulkan SDK or distro libvulkan-dev).
-  #   3. wrap fallback `vulkan-headers` (downloads at setup when absent).
+  # If neither is available, configure fails with instructions rather than
+  # attempting a network wrap download.
   #
   # The loader itself is loaded at runtime (see vulkan_loader.{h,cc} and
   # VK_NO_PROTOTYPES), so no vulkan-1.lib / libvulkan link dependency is
@@ -792,21 +793,18 @@ if get_option('build_backends')
           include_directories: vulkan_inc_dirs)
     else
       vulkan_dep = dependency('vulkan', required: false)
-      if vulkan_dep.found()
-        # Headers only; do not link the loader library.
-        vulkan_header_dep = vulkan_dep.partial_dependency(
-            compile_args: true, includes: true)
-      else
-        vulkan_header_dep = dependency(
-            'VulkanHeaders',
-            fallback: ['vulkan-headers', 'vulkan_headers_dep'],
-            required: true)
+      if not vulkan_dep.found()
+        error('Vulkan headers not found: install libvulkan-dev / the Vulkan SDK with pkg-config support, or pass -Dvulkan_include=<dir containing vulkan/ and vk_video/>.')
       endif
+      # Headers only; do not link the loader library.
+      vulkan_header_dep = vulkan_dep.partial_dependency(
+          compile_args: true, includes: true)
     endif
 
     deps += vulkan_header_dep
     if host_machine.system() != 'windows'
-      deps += cc.find_library('dl', required: false)
+      vulkan_dl_dep = cc.find_library('dl', required: false)
+      deps += vulkan_dl_dep
     endif
 
     # Makes generated shader headers (build/src/neural/backends/vulkan/shaders)
@@ -1245,6 +1243,10 @@ if get_option('gtest')
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
 
   if get_option('build_backends') and get_option('vulkan')
+    vk_common_test_deps = [gtest, vulkan_header_dep]
+    if host_machine.system() != 'windows'
+      vk_common_test_deps += vulkan_dl_dep
+    endif
     test('VkCommon',
       executable('vk_common_test',
                  'src/neural/backends/vulkan/vk_common_test.cc',
@@ -1252,7 +1254,7 @@ if get_option('gtest')
                  'src/utils/logging.cc',
                  vulkan_shader_headers,
         include_directories: includes,
-        dependencies: [gtest, vulkan_header_dep]
+        dependencies: vk_common_test_deps
       ), args: '--gtest_output=xml:vk_common_test.xml', timeout: 90,
       suite: 'vulkan')
   endif
