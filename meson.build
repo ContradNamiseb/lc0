@@ -766,6 +766,58 @@ if get_option('build_backends')
     has_backends = true
   endif
 
+  ## ~~~~~~
+  ## Vulkan
+  ## ~~~~~~
+
+  # Headers are discovered in this order:
+  #   1. -Dvulkan_include=<dir containing vulkan/vulkan.h> (explicit override;
+  #      point it at a directory with only vulkan/ and vk_video/, not a full
+  #      sysroot that shadows the C/C++ standard headers).
+  #   2. pkg-config module `vulkan` (Vulkan SDK or distro libvulkan-dev).
+  #   3. wrap fallback `vulkan-headers` (downloads at setup when absent).
+  #
+  # The loader itself is loaded at runtime (see vulkan_loader.{h,cc} and
+  # VK_NO_PROTOTYPES), so no vulkan-1.lib / libvulkan link dependency is
+  # needed on Windows; Linux additionally needs -ldl for dlopen/dlsym.
+  if get_option('vulkan')
+    vulkan_include = get_option('vulkan_include')
+    if vulkan_include != ''
+      vulkan_inc_dirs = include_directories(vulkan_include, is_system: true)
+      if not cc.has_header('vulkan/vulkan.h',
+                           include_directories: vulkan_inc_dirs)
+        error('vulkan/vulkan.h not found under -Dvulkan_include=' + vulkan_include)
+      endif
+      vulkan_header_dep = declare_dependency(
+          include_directories: vulkan_inc_dirs)
+    else
+      vulkan_dep = dependency('vulkan', required: false)
+      if vulkan_dep.found()
+        # Headers only; do not link the loader library.
+        vulkan_header_dep = vulkan_dep.partial_dependency(
+            compile_args: true, includes: true)
+      else
+        vulkan_header_dep = dependency(
+            'VulkanHeaders',
+            fallback: ['vulkan-headers', 'vulkan_headers_dep'],
+            required: true)
+      endif
+    endif
+
+    deps += vulkan_header_dep
+    if host_machine.system() != 'windows'
+      deps += cc.find_library('dl', required: false)
+    endif
+
+    # Makes generated shader headers (build/src/neural/backends/vulkan/shaders)
+    # and shaders/shaders.h visible to the backend sources.
+    includes += include_directories('src/neural/backends/vulkan/shaders')
+
+    subdir('src/neural/backends/vulkan')
+
+    has_backends = true
+  endif
+
   if get_option('onednn') and dnnl_lib.found()
     includes += include_directories(get_option('dnnl_dir') + '/include')
     deps += [ dnnl_lib, dependency('openmp', required:true) ]
@@ -1191,6 +1243,19 @@ if get_option('gtest')
                'src/neural/memcache.cc', pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, gmock]),
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
+
+  if get_option('build_backends') and get_option('vulkan')
+    test('VkCommon',
+      executable('vk_common_test',
+                 'src/neural/backends/vulkan/vk_common_test.cc',
+                 'src/neural/backends/vulkan/vulkan_loader.cc',
+                 'src/utils/logging.cc',
+                 vulkan_shader_headers,
+        include_directories: includes,
+        dependencies: [gtest, vulkan_header_dep]
+      ), args: '--gtest_output=xml:vk_common_test.xml', timeout: 90,
+      suite: 'vulkan')
+  endif
 endif
 
 

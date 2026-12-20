@@ -1,0 +1,126 @@
+name: Vulkan Backend
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/neural/backends/vulkan/**'
+      - 'scripts/spv_header.py'
+      - 'meson.build'
+      - 'meson_options.txt'
+      - '.github/workflows/vulkan.yml'
+  pull_request:
+    paths:
+      - 'src/neural/backends/vulkan/**'
+      - 'scripts/spv_header.py'
+      - 'meson.build'
+      - 'meson_options.txt'
+      - '.github/workflows/vulkan.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-lavapipe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+
+      - name: Install build and Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build python3-venv glslc spirv-tools \
+            libvulkan-dev vulkan-tools vulkan-validationlayers \
+            mesa-vulkan-drivers
+
+      - name: Install meson
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --upgrade pip meson
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: |
+          meson setup build --buildtype=release \
+            -Dvulkan=true -Dgtest=true -Dnative_arch=false
+
+      - name: Build
+        run: ninja -C build lc0 vk_common_test
+
+      - name: Validate SPIR-V shaders
+        run: |
+          find build -name '*.spv' -type f -print -exec spirv-val --target-env vulkan1.3 {} +
+
+      - name: Run Vulkan tests on lavapipe with validation layers
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          set -o pipefail
+          vulkaninfo --summary
+          ./build/vk_common_test 2>&1 | tee vk_common_test.log
+          if grep -Eq 'Validation Error|VUID-' vk_common_test.log; then
+            echo "Vulkan validation errors detected" >&2
+            exit 1
+          fi
+          meson test -C build --suite vulkan --print-errorlogs
+
+  windows-build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1
+        with:
+          vulkan_version: 1.3.296.0
+          install_runtime: true
+          cache: true
+          stripdown: true
+
+      - name: Verify stripped Vulkan SDK contents
+        shell: pwsh
+        run: |
+          $glslc = Join-Path $env:VULKAN_SDK 'Bin/glslc.exe'
+          $vk_video = Join-Path $env:VULKAN_SDK 'Include/vk_video'
+          $vulkan_h = Join-Path $env:VULKAN_SDK 'Include/vulkan/vulkan.h'
+          if (-not (Test-Path $glslc)) {
+            throw "glslc.exe missing from stripped Vulkan SDK: $glslc"
+          }
+          if (-not (Test-Path $vk_video)) {
+            throw "vk_video headers missing from stripped Vulkan SDK: $vk_video"
+          }
+          if (-not (Test-Path $vulkan_h)) {
+            throw "vulkan.h missing from stripped Vulkan SDK: $vulkan_h"
+          }
+
+      - name: Install meson and ninja
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade meson ninja
+          "$env:VULKAN_SDK/Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $vulkan_include = "$env:VULKAN_SDK/Include" -replace '\\', '/'
+          meson setup build --buildtype=release `
+            -Dvulkan=true "-Dvulkan_include=$vulkan_include" `
+            -Dgtest=false -Dnative_arch=false
+
+      - name: Build
+        shell: pwsh
+        run: ninja -C build lc0
