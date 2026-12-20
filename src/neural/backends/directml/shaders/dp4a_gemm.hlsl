@@ -15,7 +15,8 @@
 //                            Dp4aGemmStaticActFp32) or [M, N/4] uint32
 //                            (Dp4aGemmActRequantI8)
 //
-// Requires K % 32 == 0 and N % 4 == 0 (always true for transformer encoders).
+// Requires K % 32 == 0 and N % 4 == 0 (for Dp4aGemmDynRowFp32, g_N is the
+// 4-padded weight/SB column count and g_N_out is the logical output width).
 // Uses RWByteAddressBuffer Load4/Store4 over D3D12 raw root UAVs.
 //
 // 64x64 workgroup tile ([numthreads(16, 8, 1)] = 128 threads, BK=32):
@@ -189,7 +190,7 @@ cbuffer GemmParams : register(b0) {
   uint g_K4;
   float g_out_inv_scale;
   uint g_out_zp;
-  uint g_pad0;
+  uint g_N_out;
   uint g_pad1;
   uint g_pad2;
 };
@@ -596,6 +597,8 @@ void Dp4aGemmDynRowFp32(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
   const uint col = n_base + (tx << 2);
   if (col >= g_N) return;
+  const uint n_out = (g_N_out != 0u) ? g_N_out : g_N;
+  if (col >= n_out) return;
 
   const uint sb_byte = col << 3;
   const float4 sb01 = asfloat(g_sb.Load4(sb_byte));
@@ -613,14 +616,37 @@ void Dp4aGemmDynRowFp32(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   const uint rs_byte5 = min((gm0 + 5u) << 2, rs_last);
   const uint rs_byte6 = min((gm0 + 6u) << 2, rs_last);
   const uint rs_byte7 = min((gm0 + 7u) << 2, rs_last);
-  if (gm0 + 0u < g_M) g_out.Store4(((gm0 + 0u) * g_N + col) << 2, asuint(Activate4(float4(acc0) * (asfloat(g_row.Load(rs_byte0)) * sc) + bi)));
-  if (gm0 + 1u < g_M) g_out.Store4(((gm0 + 1u) * g_N + col) << 2, asuint(Activate4(float4(acc1) * (asfloat(g_row.Load(rs_byte1)) * sc) + bi)));
-  if (gm0 + 2u < g_M) g_out.Store4(((gm0 + 2u) * g_N + col) << 2, asuint(Activate4(float4(acc2) * (asfloat(g_row.Load(rs_byte2)) * sc) + bi)));
-  if (gm0 + 3u < g_M) g_out.Store4(((gm0 + 3u) * g_N + col) << 2, asuint(Activate4(float4(acc3) * (asfloat(g_row.Load(rs_byte3)) * sc) + bi)));
-  if (gm0 + 4u < g_M) g_out.Store4(((gm0 + 4u) * g_N + col) << 2, asuint(Activate4(float4(acc4) * (asfloat(g_row.Load(rs_byte4)) * sc) + bi)));
-  if (gm0 + 5u < g_M) g_out.Store4(((gm0 + 5u) * g_N + col) << 2, asuint(Activate4(float4(acc5) * (asfloat(g_row.Load(rs_byte5)) * sc) + bi)));
-  if (gm0 + 6u < g_M) g_out.Store4(((gm0 + 6u) * g_N + col) << 2, asuint(Activate4(float4(acc6) * (asfloat(g_row.Load(rs_byte6)) * sc) + bi)));
-  if (gm0 + 7u < g_M) g_out.Store4(((gm0 + 7u) * g_N + col) << 2, asuint(Activate4(float4(acc7) * (asfloat(g_row.Load(rs_byte7)) * sc) + bi)));
+  const float4 v0 = Activate4(float4(acc0) * (asfloat(g_row.Load(rs_byte0)) * sc) + bi);
+  const float4 v1 = Activate4(float4(acc1) * (asfloat(g_row.Load(rs_byte1)) * sc) + bi);
+  const float4 v2 = Activate4(float4(acc2) * (asfloat(g_row.Load(rs_byte2)) * sc) + bi);
+  const float4 v3 = Activate4(float4(acc3) * (asfloat(g_row.Load(rs_byte3)) * sc) + bi);
+  const float4 v4 = Activate4(float4(acc4) * (asfloat(g_row.Load(rs_byte4)) * sc) + bi);
+  const float4 v5 = Activate4(float4(acc5) * (asfloat(g_row.Load(rs_byte5)) * sc) + bi);
+  const float4 v6 = Activate4(float4(acc6) * (asfloat(g_row.Load(rs_byte6)) * sc) + bi);
+  const float4 v7 = Activate4(float4(acc7) * (asfloat(g_row.Load(rs_byte7)) * sc) + bi);
+  if (n_out == g_N) {
+    if (gm0 + 0u < g_M) g_out.Store4(((gm0 + 0u) * g_N + col) << 2, asuint(v0));
+    if (gm0 + 1u < g_M) g_out.Store4(((gm0 + 1u) * g_N + col) << 2, asuint(v1));
+    if (gm0 + 2u < g_M) g_out.Store4(((gm0 + 2u) * g_N + col) << 2, asuint(v2));
+    if (gm0 + 3u < g_M) g_out.Store4(((gm0 + 3u) * g_N + col) << 2, asuint(v3));
+    if (gm0 + 4u < g_M) g_out.Store4(((gm0 + 4u) * g_N + col) << 2, asuint(v4));
+    if (gm0 + 5u < g_M) g_out.Store4(((gm0 + 5u) * g_N + col) << 2, asuint(v5));
+    if (gm0 + 6u < g_M) g_out.Store4(((gm0 + 6u) * g_N + col) << 2, asuint(v6));
+    if (gm0 + 7u < g_M) g_out.Store4(((gm0 + 7u) * g_N + col) << 2, asuint(v7));
+  } else {
+    const float4 rows[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    [unroll]
+    for (uint r = 0u; r < 8u; ++r) {
+      const uint gm = gm0 + r;
+      if (gm < g_M) {
+        const uint row_base = gm * n_out + col;
+        if (col + 0u < n_out) g_out.Store((row_base + 0u) << 2, asuint(rows[r].x));
+        if (col + 1u < n_out) g_out.Store((row_base + 1u) << 2, asuint(rows[r].y));
+        if (col + 2u < n_out) g_out.Store((row_base + 2u) << 2, asuint(rows[r].z));
+        if (col + 3u < n_out) g_out.Store((row_base + 3u) << 2, asuint(rows[r].w));
+      }
+    }
+  }
 }
 
 // ===========================================================================

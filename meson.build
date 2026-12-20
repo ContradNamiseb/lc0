@@ -989,11 +989,15 @@ configure_file(output : 'default_backend.h',
 # Python emitter/verifier bit-for-bit. Declared after all add_project_arguments
 # (meson forbids add_project_arguments after any target).
 qcal_precise_args = []
-if cc.get_id() == 'msvc' or cc.get_id() == 'intel-llvm' or cc.get_id() == 'intel-cl' or cc.get_id() == 'intel-llvm-cl'
+if cc.get_id() == 'intel-llvm-cl'
+  qcal_precise_args = ['/fp:precise', '/Qfma-', '-Wno-overriding-option']
+elif cc.get_id() == 'msvc' or cc.get_id() == 'intel-cl'
   qcal_precise_args = ['/fp:precise', '/Qfma-']
   qcal_precise_args += cc.get_supported_arguments(['-Wno-overriding-option'])
+elif cc.get_id() == 'intel-llvm'
+  qcal_precise_args = ['-ffp-model=precise', '-ffp-contract=off']
 else
-  qcal_precise_args = cc.get_supported_arguments(['-ffp-model=precise', '-ffp-contract=off'])
+  qcal_precise_args = cc.get_supported_arguments(['-fno-fast-math', '-ffp-model=precise', '-ffp-contract=off'])
 endif
 qcal_precise_net_hdr = gen.process('proto/net.proto',
   preserve_path_from : meson.current_source_dir())

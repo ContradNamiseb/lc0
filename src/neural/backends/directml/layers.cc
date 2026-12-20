@@ -2406,7 +2406,7 @@ struct Dp4aGemmConstants {
   uint32_t K4;
   float out_inv_scale;
   uint32_t out_zp;
-  uint32_t pad0;
+  uint32_t N_out;
   uint32_t pad1;
   uint32_t pad2;
 };
@@ -2526,7 +2526,10 @@ void Dp4aGemmLayer::RecordGemmFp32(ID3D12GraphicsCommandList* command_list,
                                    uint32_t M, uint32_t N, uint32_t K,
                                    DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias,
                                    DmlPtr out_fp32) {
-  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
+  if (N == 0u || (N % 4u) != 0u || K == 0u || (K % 32u) != 0u) {
+    throw Exception("Dp4aGemmLayer::RecordGemmFp32 requires N % 4 == 0 and K % 32 == 0");
+  }
+  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, N, 0u, 0u};
   command_list->SetComputeRootSignature(gemm_root_signature_.Get());
   command_list->SetPipelineState(gemm_fp32_pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(Dp4aGemmConstants) / 4,
@@ -2546,7 +2549,10 @@ void Dp4aGemmLayer::RecordGemmActRequant(
     ID3D12GraphicsCommandList* command_list, uint32_t M, uint32_t N, uint32_t K,
     DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias, DmlPtr out_i8,
     float out_inv_scale, uint32_t out_zp) {
-  Dp4aGemmConstants constants{M, N, K >> 2, out_inv_scale, out_zp, 0u, 0u, 0u};
+  if (N == 0u || (N % 4u) != 0u || K == 0u || (K % 32u) != 0u) {
+    throw Exception("Dp4aGemmLayer::RecordGemmActRequant requires N % 4 == 0 and K % 32 == 0");
+  }
+  Dp4aGemmConstants constants{M, N, K >> 2, out_inv_scale, out_zp, N, 0u, 0u};
   command_list->SetComputeRootSignature(gemm_root_signature_.Get());
   command_list->SetPipelineState(gemm_act_requant_pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(Dp4aGemmConstants) / 4,
@@ -2607,7 +2613,12 @@ void Dp4aGemmLayer::RecordDynRowQuantizeNchw(
 void Dp4aGemmLayer::RecordGemmDynRowFp32(
     ID3D12GraphicsCommandList* command_list, uint32_t M, uint32_t N, uint32_t K,
     DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias, DmlPtr row_scales,
-    DmlPtr out_fp32, bool with_act) {  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
+    DmlPtr out_fp32, bool with_act) {
+  if (N == 0u || K == 0u || (K % 32u) != 0u) {
+    throw Exception("Dp4aGemmLayer::RecordGemmDynRowFp32 requires N > 0 and K % 32 == 0");
+  }
+  const uint32_t n_pad = (N + 3u) & ~3u;
+  Dp4aGemmConstants constants{M, n_pad, K >> 2, 0.0f, 0u, N, 0u, 0u};
   command_list->SetComputeRootSignature(dyn_gemm_root_signature_.Get());
   command_list->SetPipelineState(with_act ? gemm_dyn_row_pso_.Get()
                                           : gemm_dyn_row_pure_pso_.Get());
@@ -2618,7 +2629,7 @@ void Dp4aGemmLayer::RecordGemmDynRowFp32(
   command_list->SetComputeRootUnorderedAccessView(3, scale_bias.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(4, out_fp32.GpuVA());
   command_list->SetComputeRootUnorderedAccessView(5, row_scales.GpuVA());
-  command_list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1);
+  command_list->Dispatch((n_pad + 63u) / 64u, (M + 63u) / 64u, 1);
 
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -2628,7 +2639,10 @@ void Dp4aGemmLayer::RecordGemmDynRowFp32(
 void Dp4aGemmLayer::RecordGemmStaticActFp32(
     ID3D12GraphicsCommandList* command_list, uint32_t M, uint32_t N, uint32_t K,
     DmlPtr a_i8, DmlPtr w_i8, DmlPtr scale_bias, DmlPtr out_fp32) {
-  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, 0u, 0u, 0u};
+  if (N == 0u || (N % 4u) != 0u || K == 0u || (K % 32u) != 0u) {
+    throw Exception("Dp4aGemmLayer::RecordGemmStaticActFp32 requires N % 4 == 0 and K % 32 == 0");
+  }
+  Dp4aGemmConstants constants{M, N, K >> 2, 0.0f, 0u, N, 0u, 0u};
   command_list->SetComputeRootSignature(gemm_root_signature_.Get());
   command_list->SetPipelineState(gemm_static_act_pso_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(Dp4aGemmConstants) / 4,
@@ -3331,8 +3345,12 @@ void PackGemmDynRowInt8(const std::vector<int8_t>& w_i8,
                         DmlWeightUploader& uploader, DmlPtr* out_w,
                         DmlPtr* out_sb) {
   const size_t K4 = K / 4;
-  std::vector<uint32_t> packed(K4 * N_out);
-  std::vector<float> sb(N_out * 2);
+  // Pad packed weight and scale_bias columns to a multiple of 4 so
+  // Dp4aGemmDynRowFp32's Load4 accesses stay aligned and in-bounds for
+  // narrow outputs (e.g. ValueHead N=3, MovesLeftHead N=1).
+  const size_t N_pad = (N_out + 3u) & ~size_t{3u};
+  std::vector<uint32_t> packed(K4 * N_pad, 0u);
+  std::vector<float> sb(N_pad * 2, 0.0f);
   for (size_t n = 0; n < N_out; ++n) {
     const int8_t* row = w_i8.data() + n * K;
     for (size_t k4 = 0; k4 < K4; ++k4) {
@@ -3340,7 +3358,7 @@ void PackGemmDynRowInt8(const std::vector<int8_t>& w_i8,
       const uint8_t b1 = static_cast<uint8_t>(row[k4 * 4 + 1]);
       const uint8_t b2 = static_cast<uint8_t>(row[k4 * 4 + 2]);
       const uint8_t b3 = static_cast<uint8_t>(row[k4 * 4 + 3]);
-      packed[k4 * N_out + n] = static_cast<uint32_t>(b0) |
+      packed[k4 * N_pad + n] = static_cast<uint32_t>(b0) |
                                (static_cast<uint32_t>(b1) << 8) |
                                (static_cast<uint32_t>(b2) << 16) |
                                (static_cast<uint32_t>(b3) << 24);
@@ -3512,7 +3530,7 @@ ResidualBlock<DataType>::ResidualBlock(
   const bool can_wino =
       std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
       ctx.supports_sm64() && DxcAvailable() && blk.has_se && se_k > 0 &&
-      !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+      !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 && C <= 192 &&
       (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU) &&
       weights.conv1.winograd_f2 && weights.conv2.winograd_f2 &&
       weights.conv1.has_int8 && weights.conv2.has_int8 &&
@@ -3575,7 +3593,7 @@ ResidualBlock<DataType>::ResidualBlock(
     const bool can_wino =
         count == 1 && std::is_same<DataType, float>::value && ctx.dp4a_int8() &&
         ctx.supports_sm64() && DxcAvailable() && blk.has_se && blk.se_k > 0 &&
-        !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 &&
+        !ctx.conv_nhwc() && C > 0 && (C % 64) == 0 && C <= 192 &&
         (activation == ACTIVATION_MISH || activation == ACTIVATION_RELU) &&
         weights.conv1.winograd_f2 && weights.conv2.winograd_f2 &&
         weights.conv1.has_int8 && weights.conv2.has_int8 &&
@@ -4636,7 +4654,8 @@ EncoderBlock<DataType>::EncoderBlock(
          ffn_activation_ == ACTIVATION_MISH ||
          ffn_activation_ == ACTIVATION_SWISH ||
          ffn_activation_ == ACTIVATION_NONE);
-    if (!fp16_ && ctx_.dp4a_int8() && mha.has_int8 && ffn.has_int8 &&
+    if (!fp16_ && ctx_.dp4a_int8() && ctx_.supports_sm64() && DxcAvailable() &&
+        mha.has_int8 && ffn.has_int8 &&
         ffn_act_supported && embedding_op_size_ > 0 &&
         (embedding_op_size_ % 32 == 0) && mha_q_size_ > 0 &&
         (mha_q_size_ % 32 == 0) && ffn_dense1_size_ > 0 &&
@@ -5879,7 +5898,7 @@ AttentionPolicyHead<DataType>::AttentionPolicyHead(
   if (!fp16 && ctx.dp4a_int8() && ctx.supports_sm64() && DxcAvailable() &&
       weights.has_ip4_pol_int8) {
     const size_t D = static_cast<size_t>(policy_d_model_);
-    if (D > 0 && (D % 4) == 0 && weights.ip4_pol_w_i8.size() == 4 * D &&
+    if (D > 0 && (D % 32) == 0 && weights.ip4_pol_w_i8.size() == 4 * D &&
         weights.ip4_pol_w_scales.size() == 4) {
       PackGemmDynRowInt8(weights.ip4_pol_w_i8, weights.ip4_pol_w_scales,
                          nullptr, 4, D, uploader, &ip4_pol_w_i8_,
@@ -6212,7 +6231,7 @@ ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
     const bool shapes_ok =
         C > 0 && H > 0 && N2 == 3 && K0 == d_model && K1 == 64 * C &&
         K2 == H && (K0 % 32) == 0 && (C % 4) == 0 && (K1 % 32) == 0 &&
-        (H % 4) == 0 && (K2 % 4) == 0 &&
+        (H % 4) == 0 && (K2 % 32) == 0 &&
         weights.ip_val_w_i8.size() == C * K0 &&
         weights.ip_val_w_scales.size() == C &&
         weights.ip1_val_w_i8.size() == H * K1 &&
@@ -6404,7 +6423,7 @@ MovesLeftHead<DataType>::MovesLeftHead(
     const bool shapes_ok =
         Cmov > 0 && H > 0 && K0 == d_model && K1 == 64 * Cmov && K2 == H &&
         (K0 % 32) == 0 && (Cmov % 4) == 0 && (K1 % 32) == 0 && (H % 4) == 0 &&
-        (K2 % 4) == 0 && int8->w0_i8.size() == Cmov * K0 &&
+        (K2 % 32) == 0 && int8->w0_i8.size() == Cmov * K0 &&
         int8->w0_scales.size() == Cmov && int8->w1_i8.size() == H * K1 &&
         int8->w1_scales.size() == H && int8->w2_i8.size() == K2 &&
         int8->w2_scales.size() == 1;

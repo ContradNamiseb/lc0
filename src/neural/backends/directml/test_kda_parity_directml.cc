@@ -1996,6 +1996,171 @@ TEST(DirectMlKdaParity, MatchesReferenceWithInt8FlashAttnD32) {
   }
 }
 
+TEST(DirectMlKdaParity, MatchesReferenceWithInt8ValueAndMlhHeads) {
+  if (!HasBackend("directml") || !DirectMlAvailability().available) {
+    GTEST_SKIP() << "no usable directml device";
+  }
+  auto quantize_layer_i8 = [](pblczero::Weights::Layer* layer,
+                              const std::vector<float>& vals, size_t rows,
+                              size_t cols) {
+    layer->Clear();
+    layer->set_encoding(pblczero::Weights::Layer::INT8);
+    std::string params(rows * cols, '\0');
+    for (size_t r = 0; r < rows; ++r) {
+      float mx = 0.0f;
+      for (size_t c = 0; c < cols; ++c) {
+        mx = std::max(mx, std::fabs(vals[r * cols + c]));
+      }
+      const float sc = std::max(mx, 1e-6f) / 127.0f;
+      layer->add_scales(sc);
+      for (size_t c = 0; c < cols; ++c) {
+        int q = static_cast<int>(std::nearbyint(vals[r * cols + c] / sc));
+        q = std::clamp(q, -127, 127);
+        params[r * cols + c] = static_cast<char>(static_cast<int8_t>(q));
+      }
+    }
+    layer->set_params(std::move(params));
+  };
+  auto add_static_site = [](pblczero::Weights::Int8Calibration* cal,
+                            pblczero::Weights::Int8Site::Kind kind,
+                            uint32_t block, size_t in_ch, float r_val,
+                            float m_val) {
+    auto* site = cal->add_site();
+    site->set_kind(kind);
+    site->set_block(block);
+    FillLayer(site->mutable_r(), std::vector<float>(in_ch, r_val));
+    FillLayer(site->mutable_m(), std::vector<float>(in_ch, m_val));
+  };
+  auto add_dyn_site = [](pblczero::Weights::Int8Calibration* cal,
+                         pblczero::Weights::Int8Site::Kind kind,
+                         uint32_t block) {
+    auto* site = cal->add_site();
+    site->set_kind(kind);
+    site->set_block(block);
+    site->set_flags(1u);
+  };
+
+  NetDims d;
+  d.embedding = 64;
+  d.heads = 2;
+  d.dff = 128;
+  d.pol_emb = 32;
+  d.pol_dmodel = 32;
+  d.val_planes = 32;
+  d.val_channels = 32;
+  d.mlh_hidden = 32;
+  const int mlh = 4;
+  const int input_size = kInputPlanes + 64;
+
+  std::mt19937 rng(9102);
+  pblczero::Net ref_net;
+  auto* rw = ref_net.mutable_weights();
+  auto* nf = ref_net.mutable_format()->mutable_network_format();
+  using NF = pblczero::NetworkFormat;
+  nf->set_input(NF::INPUT_CLASSICAL_112_PLANE);
+  nf->set_network(NF::NETWORK_KDA_HYBRID_WITH_MULTIHEADFORMAT);
+  nf->set_policy(NF::POLICY_ATTENTION);
+  nf->set_value(NF::VALUE_WDL);
+  nf->set_moves_left(NF::MOVES_LEFT_V1);
+  nf->set_input_embedding(NF::INPUT_EMBEDDING_NONE);
+  nf->set_default_activation(NF::DEFAULT_ACTIVATION_RELU);
+  nf->set_ffn_activation(NF::ACTIVATION_RELU_2);
+  nf->set_smolgen_activation(NF::ACTIVATION_SWISH);
+  nf->add_kda_directions(static_cast<NF::KdaDirection>(1));
+
+  FillLayer(rw->mutable_ip_emb_w(),
+            RandomVec(rng, d.embedding * input_size, 0.05f));
+  FillLayer(rw->mutable_ip_emb_b(), RandomVec(rng, d.embedding, 0.05f));
+  rw->set_headcount(d.heads);
+  FillMhaEncoder(&ref_net, rng, d);
+
+  // Policy head.
+  auto* ph = rw->mutable_policy_heads();
+  FillLayer(ph->mutable_ip_pol_w(),
+            RandomVec(rng, d.pol_emb * d.embedding, 0.1f));
+  FillLayer(ph->mutable_ip_pol_b(), RandomVec(rng, d.pol_emb, 0.05f));
+  auto* vanilla = ph->mutable_vanilla();
+  FillLayer(vanilla->mutable_ip2_pol_w(),
+            RandomVec(rng, d.pol_dmodel * d.pol_emb, 0.1f));
+  FillLayer(vanilla->mutable_ip2_pol_b(), RandomVec(rng, d.pol_dmodel, 0.05f));
+  FillLayer(vanilla->mutable_ip3_pol_w(),
+            RandomVec(rng, d.pol_dmodel * d.pol_emb, 0.1f));
+  FillLayer(vanilla->mutable_ip3_pol_b(), RandomVec(rng, d.pol_dmodel, 0.05f));
+  FillLayer(vanilla->mutable_ip4_pol_w(),
+            RandomVec(rng, 4 * d.pol_dmodel, 0.1f));
+
+  // Single-head value & MLH weights (T1 layout so INT8 sites attach).
+  const auto ip_val_w = RandomVec(rng, d.val_planes * d.embedding, 0.1f);
+  const auto ip_val_b = RandomVec(rng, d.val_planes, 0.05f);
+  const auto ip1_val_w = RandomVec(rng, d.val_channels * d.val_planes * 64, 0.05f);
+  const auto ip1_val_b = RandomVec(rng, d.val_channels, 0.05f);
+  const auto ip2_val_w = RandomVec(rng, 3 * d.val_channels, 0.2f);
+  const auto ip2_val_b = RandomVec(rng, 3, 0.05f);
+  FillLayer(rw->mutable_ip_val_w(), ip_val_w);
+  FillLayer(rw->mutable_ip_val_b(), ip_val_b);
+  FillLayer(rw->mutable_ip1_val_w(), ip1_val_w);
+  FillLayer(rw->mutable_ip1_val_b(), ip1_val_b);
+  FillLayer(rw->mutable_ip2_val_w(), ip2_val_w);
+  FillLayer(rw->mutable_ip2_val_b(), ip2_val_b);
+
+  const auto ip_mov_w = RandomVec(rng, mlh * d.embedding, 0.1f);
+  const auto ip_mov_b = RandomVec(rng, mlh, 0.05f);
+  const auto ip1_mov_w = RandomVec(rng, d.mlh_hidden * mlh * 64, 0.05f);
+  const auto ip1_mov_b = RandomVec(rng, d.mlh_hidden, 0.05f);
+  const auto ip2_mov_w = RandomVec(rng, d.mlh_hidden, 0.25f);
+  const auto ip2_mov_b = std::vector<float>{0.5f};
+  FillLayer(rw->mutable_ip_mov_w(), ip_mov_w);
+  FillLayer(rw->mutable_ip_mov_b(), ip_mov_b);
+  FillLayer(rw->mutable_ip1_mov_w(), ip1_mov_w);
+  FillLayer(rw->mutable_ip1_mov_b(), ip1_mov_b);
+  FillLayer(rw->mutable_ip2_mov_w(), ip2_mov_w);
+  FillLayer(rw->mutable_ip2_mov_b(), ip2_mov_b);
+
+  // Build INT8-head variant (exercises ValueHead N2=3 and MovesLeftHead N=1).
+  pblczero::Net i8_net = ref_net;
+  auto* iw = i8_net.mutable_weights();
+  quantize_layer_i8(iw->mutable_ip_val_w(), ip_val_w, d.val_planes, d.embedding);
+  quantize_layer_i8(iw->mutable_ip1_val_w(), ip1_val_w, d.val_channels,
+                    d.val_planes * 64);
+  quantize_layer_i8(iw->mutable_ip2_val_w(), ip2_val_w, 3, d.val_channels);
+  quantize_layer_i8(iw->mutable_ip_mov_w(), ip_mov_w, mlh, d.embedding);
+  quantize_layer_i8(iw->mutable_ip1_mov_w(), ip1_mov_w, d.mlh_hidden, mlh * 64);
+  quantize_layer_i8(iw->mutable_ip2_mov_w(), ip2_mov_w, 1, d.mlh_hidden);
+
+  auto* cal = iw->mutable_int8_calibration();
+  using Site = pblczero::Weights::Int8Site;
+  add_static_site(cal, Site::VALUE_HEAD, 0, d.embedding, 20.0f, 0.0f);
+  add_static_site(cal, Site::VALUE_HEAD, 1, d.val_planes * 64, 20.0f, 0.0f);
+  add_dyn_site(cal, Site::VALUE_HEAD, 2);
+  add_static_site(cal, Site::MLH_HEAD, 0, d.embedding, 20.0f, 0.0f);
+  add_static_site(cal, Site::MLH_HEAD, 1, mlh * 64, 20.0f, 0.0f);
+  add_dyn_site(cal, Site::MLH_HEAD, 2);
+
+  OptionsDict fp32_opts;
+  fp32_opts.Set<bool>("dp4a_int8", false);
+  fp32_opts.Set<bool>("capture", true);
+  OptionsDict dp4a_opts;
+  dp4a_opts.Set<bool>("dp4a_int8", true);
+  dp4a_opts.Set<bool>("capture", true);
+
+  // Batch 17 spans 3 workgroup row stripes (ty=0 rows 0..7, ty=1 rows 8..15,
+  // ty=2 row 16), directly catching any Store4 cross-thread overlap on N=3/N=1.
+  const std::vector<InputPlanes> planes = EncodeDistinctPositions(17);
+  const std::vector<Outputs> ref =
+      RunNetworkBatch("directml", ref_net, planes, &fp32_opts);
+  const std::vector<Outputs> got =
+      RunNetworkBatch("directml", i8_net, planes, &dp4a_opts);
+  ASSERT_EQ(got.size(), 17u);
+  for (int n = 0; n < 17; ++n) {
+    EXPECT_TRUE(std::isfinite(got[n].q)) << "batch item " << n;
+    EXPECT_TRUE(std::isfinite(got[n].d)) << "batch item " << n;
+    EXPECT_TRUE(std::isfinite(got[n].m)) << "batch item " << n;
+    EXPECT_NEAR(got[n].q, ref[n].q, 0.03f) << "batch item " << n;
+    EXPECT_NEAR(got[n].d, ref[n].d, 0.03f) << "batch item " << n;
+    EXPECT_NEAR(got[n].m, ref[n].m, 0.05f) << "batch item " << n;
+  }
+}
+
 TEST(DirectMlKdaParity, MatchesBlasWithFusedActivations) {
   OptionsDict options;
   options.Set<bool>("fuse_act", true);
@@ -3207,6 +3372,7 @@ TEST(DirectMlShaderMirror, EmbeddedHeadersAreVerbatimMirrorsOfHlsl) {
       {"attention_preprocess", "attention_preprocess_shader_source.h"},
       {"dp4a_conv3x3", "dp4a_conv3x3_shader_source.h"},
       {"dp4a_gemm", "dp4a_gemm_shader_source.h"},
+      {"dp4a_winograd_f2", "dp4a_winograd_f2_shader_source.h"},
       {"flash_attn", "flash_attn_shader_source.h"},
       {"int8_flash_attn", "int8_flash_attn_shader_source.h"},
       {"kda_local_conv", "kda_local_conv_shader_source.h"},

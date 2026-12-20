@@ -826,13 +826,17 @@ DirectMlNetwork<DataType>::DirectMlNetwork(const WeightsFile& file,
     scratch_elems = std::max(scratch_elems, need);
   }
   // Stage 6B: Winograd F(2x2,3x3) dynamic trunk scratch, per eval board:
-  // V_q [16,16,C] int8 + row_scales [16,16] fp32 + M [16,16,C] int32,
-  // carved from the scratch arena by ResidualBlock::Eval (fp32 elems).
-  for (const auto& res : weights_.residual) {
-    if (res.conv1.winograd_f2 && res.conv2.winograd_f2) {
-      const uint64_t wc = res.conv1.w_scales.size() / 16u;
-      if (wc > 0) {
-        scratch_elems = std::max(scratch_elems, 320u * wc + 256u + 64u);
+  // V_q [16,16,C] int8 + row_scales [16,16] fp32 + M [16,16,C] int32 =
+  // 320*C + 256 fp32 elems per board (+ 64 margin = 320*C + 320 per board).
+  // scratch_elems is per token (64 tokens/board), so divide by 64 -> 5*C + 5.
+  if (!fp16 && ctx_.dp4a_int8() && ctx_.supports_sm64() && DxcAvailable() &&
+      !ctx_.conv_nhwc()) {
+    for (const auto& res : weights_.residual) {
+      if (res.conv1.winograd_f2 && res.conv2.winograd_f2) {
+        const uint64_t wc = res.conv1.w_scales.size() / 16u;
+        if (wc > 0 && (wc % 64u) == 0u && wc <= 192u) {
+          scratch_elems = std::max(scratch_elems, 5u * wc + 5u);
+        }
       }
     }
   }
