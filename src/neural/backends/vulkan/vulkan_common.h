@@ -46,10 +46,12 @@ constexpr int kNumOutputPolicy = 1858;
 constexpr uint32_t kMaxPushConstantBytes = 128;
 // Bounded default waits; Windows TDR is about 2 seconds.
 constexpr uint64_t kDefaultWaitTimeoutNs = 2'000'000'000ULL;
+// Conservative default arena range cap; Phase 2 passes the device limit.
+constexpr uint64_t kDefaultArenaRange = 1ull << 30;
 
 inline uint64_t DivUp(uint64_t dividend, uint64_t divisor) {
   if (divisor == 0) throw Exception("Division by zero in DivUp.");
-  return dividend / divisor + (dividend % divisor != 0 ? 1 : 0);
+  return (dividend / divisor) + (dividend % divisor != 0 ? 1 : 0);
 }
 
 inline std::string VkResultName(VkResult result) {
@@ -413,11 +415,12 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
       return std::strcmp(layer.layerName, name) == 0;
     });
   };
-  auto has_extension = [&loader](const char* name) {
+  auto has_extension = [&loader](const char* layer_name, const char* name) {
     const std::vector<VkExtensionProperties> extensions =
         EnumerateVulkanArray<VkExtensionProperties>(
-            [&loader](uint32_t* count, VkExtensionProperties* data) {
-              return loader.vkEnumerateInstanceExtensionProperties(nullptr,
+            [&loader, layer_name](uint32_t* count,
+                                  VkExtensionProperties* data) {
+              return loader.vkEnumerateInstanceExtensionProperties(layer_name,
                                                                    count, data);
             });
     return std::any_of(extensions.begin(), extensions.end(),
@@ -432,7 +435,9 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
       throw Exception(
           "Validation layer VK_LAYER_KHRONOS_validation is not available.");
     }
-    if (!has_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+    if (!has_extension(nullptr, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) &&
+        !has_extension("VK_LAYER_KHRONOS_validation",
+                       VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
       throw Exception(
           "Instance extension VK_EXT_debug_utils is not available.");
     }
@@ -525,7 +530,7 @@ inline std::vector<PhysicalDeviceInfo> EnumerateComputeDevices(
     for (auto& family : families) {
       family.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
     }
-    if (family_count) {
+    if (family_count != 0) {
       dispatch.vkGetPhysicalDeviceQueueFamilyProperties2(device, &family_count,
                                                          families.data());
     }
@@ -593,6 +598,13 @@ class Device {
   }
   bool HasRobustness2() const { return has_robustness2_; }
   bool HasMaintenance5() const { return has_maintenance5_; }
+  bool HasSubgroupSizeControl() const { return has_subgroup_size_control_; }
+  bool HasComputeFullSubgroups() const { return has_compute_full_subgroups_; }
+  uint32_t MinSubgroupSize() const { return min_subgroup_size_; }
+  uint32_t MaxSubgroupSize() const { return max_subgroup_size_; }
+  VkShaderStageFlags RequiredSubgroupSizeStages() const {
+    return required_subgroup_size_stages_;
+  }
   void WaitIdle() const { VK_CHECK(dispatch_.vkDeviceWaitIdle(device_.Get())); }
   uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required,
                           VkMemoryPropertyFlags preferred = 0) const;
@@ -608,6 +620,11 @@ class Device {
   VkPhysicalDeviceMemoryProperties memory_properties_{};
   bool has_robustness2_ = false;
   bool has_maintenance5_ = false;
+  bool has_subgroup_size_control_ = false;
+  bool has_compute_full_subgroups_ = false;
+  uint32_t min_subgroup_size_ = 0;
+  uint32_t max_subgroup_size_ = 0;
+  VkShaderStageFlags required_subgroup_size_stages_ = 0;
 };
 
 inline DeviceOwner MakeDeviceOwner(const Device& device) {
@@ -625,6 +642,35 @@ inline Device::Device(const Instance& instance,
       (options.required_subgroup_size & (options.required_subgroup_size - 1)) !=
           0) {
     throw Exception("Required subgroup size must be a power of two.");
+  }
+  VkPhysicalDeviceProperties2 base_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  instance_dispatch_.vkGetPhysicalDeviceProperties2(physical_device,
+                                                    &base_props);
+  const uint32_t api = base_props.properties.apiVersion;
+  if (VK_VERSION_MAJOR(api) < 1 ||
+      (VK_VERSION_MAJOR(api) == 1 && VK_VERSION_MINOR(api) < 3)) {
+    throw Exception("Vulkan device does not support Vulkan 1.3 (reports " +
+                    std::to_string(VK_VERSION_MAJOR(api)) + "." +
+                    std::to_string(VK_VERSION_MINOR(api)) + ").");
+  }
+  uint32_t family_count = 0;
+  instance_dispatch_.vkGetPhysicalDeviceQueueFamilyProperties2(
+      physical_device, &family_count, nullptr);
+  if (queue_family >= family_count) {
+    throw Exception("Invalid Vulkan queue family index: " +
+                    std::to_string(queue_family) + ".");
+  }
+  std::vector<VkQueueFamilyProperties2> families(family_count);
+  for (auto& family : families) {
+    family.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+  }
+  instance_dispatch_.vkGetPhysicalDeviceQueueFamilyProperties2(
+      physical_device, &family_count, families.data());
+  if (queue_family >= family_count ||
+      (families[queue_family].queueFamilyProperties.queueFlags &
+       VK_QUEUE_COMPUTE_BIT) == 0) {
+    throw Exception("Vulkan queue family does not support compute.");
   }
   const std::vector<VkExtensionProperties> extensions =
       EnumerateVulkanArray<VkExtensionProperties>(
@@ -676,6 +722,8 @@ inline Device::Device(const Instance& instance,
     const char* name;
   };
   const bool has_subgroup_size_control = f13.subgroupSizeControl != 0;
+  const bool has_compute_full_subgroups =
+      has_subgroup_size_control && f13.computeFullSubgroups != 0;
   const Requirement requirements[] = {
       {supported.features.robustBufferAccess != 0, "robustBufferAccess"},
       {f12.timelineSemaphore != 0, "timelineSemaphore"},
@@ -717,6 +765,7 @@ inline Device::Device(const Instance& instance,
   f12.timelineSemaphore = VK_TRUE;
   f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   f13.subgroupSizeControl = has_subgroup_size_control ? VK_TRUE : VK_FALSE;
+  f13.computeFullSubgroups = has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
   f13.synchronization2 = VK_TRUE;
   supported.pNext = &f12;
   f12.pNext = &f13;
@@ -772,6 +821,9 @@ inline Device::Device(const Instance& instance,
   device_ = UniqueHandle<VkDevice, DeviceDispatch*, DeviceDeleter>(handle,
                                                                    &dispatch_);
   dispatch_.vkGetDeviceQueue(handle, queue_family, 0, &queue_);
+  if (queue_ == VK_NULL_HANDLE) {
+    throw Exception("Failed to retrieve Vulkan compute queue.");
+  }
   properties_ = props2.properties;
   VkPhysicalDeviceMemoryProperties2 memory_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
@@ -782,6 +834,11 @@ inline Device::Device(const Instance& instance,
   queue_family_ = queue_family;
   has_robustness2_ = enable_robustness2;
   has_maintenance5_ = enable_maintenance5;
+  has_subgroup_size_control_ = has_subgroup_size_control;
+  has_compute_full_subgroups_ = has_compute_full_subgroups;
+  min_subgroup_size_ = subgroup_props.minSubgroupSize;
+  max_subgroup_size_ = subgroup_props.maxSubgroupSize;
+  required_subgroup_size_stages_ = subgroup_props.requiredSubgroupSizeStages;
 }
 
 inline uint32_t Device::FindMemoryType(uint32_t type_bits,
@@ -958,16 +1015,18 @@ class DeviceMemory {
     if (mapped_ != nullptr) {
       throw Exception("Vulkan device memory is already mapped.");
     }
+    void* mapped = nullptr;
     VK_CHECK(owner_.dispatch->vkMapMemory(owner_.device, memory_.Get(), offset,
-                                          size, 0, &mapped_));
-    return mapped_;
+                                          size, 0, &mapped));
+    mapped_ = mapped;
+    return mapped;
   }
   void Unmap() noexcept {
     if (mapped_ != nullptr && owner_.dispatch != nullptr &&
         owner_.dispatch->vkUnmapMemory != nullptr) {
       owner_.dispatch->vkUnmapMemory(owner_.device, memory_.Get());
-      mapped_ = nullptr;
     }
+    mapped_ = nullptr;
   }
   void* Mapped() const { return mapped_; }
   void Flush(VkDeviceSize offset, VkDeviceSize size) const {
@@ -1051,17 +1110,29 @@ class Buffer {
 };
 
 // Host-side bump allocator for one VkBuffer (weights arena, activation arena).
-// Offsets are 64-byte aligned byte offsets passed in push constants.
+// Offsets are 64-byte aligned byte offsets passed in push constants. max_range
+// is capped from VkPhysicalDeviceLimits::maxStorageBufferRange by callers; the
+// default is a conservative 1 GiB host-side cap.
 class BumpAllocator {
  public:
   struct Slice {
     uint64_t offset = 0;
     uint64_t size = 0;
   };
-  explicit BumpAllocator(uint64_t capacity, uint64_t alignment = 64)
-      : capacity_(capacity), alignment_(alignment == 0 ? 64 : alignment) {
+  explicit BumpAllocator(uint64_t capacity, uint64_t alignment = 64,
+                         uint64_t max_range = kDefaultArenaRange)
+      : capacity_(capacity),
+        alignment_(alignment == 0 ? 64 : alignment),
+        max_range_(std::min<uint64_t>(max_range,
+                                      std::numeric_limits<uint32_t>::max())) {
+    if (max_range == 0) {
+      throw Exception("Vulkan arena max range must not be zero.");
+    }
     if (capacity_ > std::numeric_limits<uint32_t>::max()) {
       throw Exception("Vulkan arena capacity exceeds 32-bit offset range.");
+    }
+    if (capacity_ > max_range_) {
+      throw Exception("Vulkan arena capacity exceeds max range.");
     }
     if ((alignment_ & (alignment_ - 1)) != 0) {
       throw Exception("Vulkan arena alignment must be a power of two.");
@@ -1080,10 +1151,11 @@ class BumpAllocator {
     }
     const uint64_t offset = used_ + padding;
     const uint64_t end = offset + bytes;
-    if (offset > std::numeric_limits<uint32_t>::max() ||
+    if (offset > max_range_ || bytes > max_range_ - offset ||
+        offset > std::numeric_limits<uint32_t>::max() ||
         bytes > std::numeric_limits<uint32_t>::max() ||
         end > std::numeric_limits<uint32_t>::max()) {
-      throw Exception("Vulkan arena allocation exceeds 32-bit offset range.");
+      throw Exception("Vulkan arena allocation exceeds allowed range.");
     }
     used_ = end;
     return {offset, bytes};
@@ -1092,10 +1164,12 @@ class BumpAllocator {
   uint64_t Capacity() const { return capacity_; }
   uint64_t Used() const { return used_; }
   uint64_t Alignment() const { return alignment_; }
+  uint64_t MaxRange() const { return max_range_; }
 
  private:
   uint64_t capacity_ = 0;
   uint64_t alignment_ = 64;
+  uint64_t max_range_ = kDefaultArenaRange;
   uint64_t used_ = 0;
 };
 
@@ -1196,8 +1270,9 @@ class PipelineLayout {
                  const std::vector<VkPushConstantRange>& push_constants = {})
       : owner_(MakeDeviceOwner(device)) {
     for (const VkPushConstantRange& range : push_constants) {
-      if (range.offset % 4 != 0 ||
-          range.offset + range.size > kMaxPushConstantBytes) {
+      if (range.size == 0 || range.offset % 4 != 0 || range.size % 4 != 0 ||
+          range.offset > kMaxPushConstantBytes ||
+          range.size > kMaxPushConstantBytes - range.offset) {
         throw Exception("Vulkan push constant range is invalid.");
       }
     }
@@ -1285,11 +1360,38 @@ class Pipeline {
            const ShaderModule& shader, const char* entry_point = "main",
            const std::vector<VkSpecializationMapEntry>& specialization = {},
            const void* specialization_data = nullptr,
-           size_t specialization_size = 0, uint32_t required_subgroup_size = 0)
+           size_t specialization_size = 0, uint32_t required_subgroup_size = 0,
+           bool require_full_subgroups = true)
       : owner_(MakeDeviceOwner(device)) {
-    if (required_subgroup_size != 0 &&
-        (required_subgroup_size & (required_subgroup_size - 1)) != 0) {
-      throw Exception("Required subgroup size must be a power of two.");
+    if (entry_point == nullptr || entry_point[0] == '\0') {
+      throw Exception("Pipeline entry point must not be empty.");
+    }
+    if (specialization_size != 0 && specialization_data == nullptr) {
+      throw Exception("Pipeline specialization data is null.");
+    }
+    if (!specialization.empty() &&
+        (specialization_data == nullptr || specialization_size == 0)) {
+      throw Exception("Pipeline specialization data is missing.");
+    }
+    if (required_subgroup_size != 0) {
+      if ((required_subgroup_size & (required_subgroup_size - 1)) != 0) {
+        throw Exception("Required subgroup size must be a power of two.");
+      }
+      if (!device.HasSubgroupSizeControl()) {
+        throw Exception("Device does not enable subgroupSizeControl feature.");
+      }
+      if (required_subgroup_size < device.MinSubgroupSize() ||
+          required_subgroup_size > device.MaxSubgroupSize() ||
+          (device.RequiredSubgroupSizeStages() & VK_SHADER_STAGE_COMPUTE_BIT) ==
+              0) {
+        throw Exception("Device cannot provide a subgroup size of " +
+                        std::to_string(required_subgroup_size) + ".");
+      }
+      if (require_full_subgroups && !device.HasComputeFullSubgroups()) {
+        throw Exception(
+            "Device does not enable computeFullSubgroups feature required by "
+            "require_full_subgroups.");
+      }
     }
     VkSpecializationInfo specialization_info{};
     specialization_info.mapEntryCount =
@@ -1299,6 +1401,9 @@ class Pipeline {
     specialization_info.dataSize = specialization_size;
     specialization_info.pData = specialization_data;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_info{};
+    // Vulkan structs are zero-initialised and every used field is set below;
+    // stage.stage is assigned VK_SHADER_STAGE_COMPUTE_BIT immediately after.
+    // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
     VkPipelineShaderStageCreateInfo stage{};
     stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1311,8 +1416,12 @@ class Pipeline {
           VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
       subgroup_info.requiredSubgroupSize = required_subgroup_size;
       stage.pNext = &subgroup_info;
-      stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+      if (require_full_subgroups) {
+        stage.flags |=
+            VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+      }
     }
+    // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
     VkComputePipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     info.stage = stage;

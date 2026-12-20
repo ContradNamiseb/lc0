@@ -15,7 +15,8 @@
 # along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 
 # Called from root meson.build via subdir('src/neural/backends/vulkan').
-# Paths are relative to this directory (src/neural/backends/vulkan/).
+# Entries appended to `files` are root-relative because the root executable
+# consumes `files`.
 files += [
   'src/neural/backends/vulkan/vulkan_loader.cc',
 ]

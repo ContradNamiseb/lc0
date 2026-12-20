@@ -121,9 +121,9 @@ bool VulkanLoader::OpenLibrary(const std::string& name, std::string* error) {
 #if defined(_WIN32)
   HMODULE module = LoadLibraryA(name.c_str());
   if (module == nullptr) {
-    *error = "Vulkan loader (" + name +
-             ") not found (GetLastError=" + std::to_string(GetLastError()) +
-             ").";
+    const DWORD err = GetLastError();
+    *error = "Vulkan loader (" + name + ") not found (GetLastError=" +
+             std::to_string(static_cast<unsigned long>(err)) + ").";
     return false;
   }
   library_ = reinterpret_cast<void*>(module);

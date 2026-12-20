@@ -33,7 +33,9 @@ expand_planes_spv = custom_target(
   'expand_planes.spv',
   input: 'expand_planes.comp',
   output: 'expand_planes.spv',
-  command: [glslc, glslc_common, '@INPUT@', '-o', '@OUTPUT@'],
+  depfile: 'expand_planes.spv.d',
+  command: [glslc, glslc_common, '-MD', '-MF', '@DEPFILE@',
+            '@INPUT@', '-o', '@OUTPUT@'],
 )
 vulkan_shader_spv += expand_planes_spv
 
@@ -47,10 +49,13 @@ expand_planes_header = custom_target(
 vulkan_shader_headers += expand_planes_header
 files += expand_planes_header
 
-# Additional kernels follow the same two-step pattern:
+# Additional kernels follow the same two-step pattern using glslc's depfile so
+# edits to #included GLSL headers (e.g. lc0_common.glsl) rebuild dependent
+# modules:
 #   foo_spv = custom_target('foo.spv', input: 'foo.comp',
-#       output: 'foo.spv',
-#       command: [glslc, glslc_common, '@INPUT@', '-o', '@OUTPUT@'])
+#       output: 'foo.spv', depfile: 'foo.spv.d',
+#       command: [glslc, glslc_common, '-MD', '-MF', '@DEPFILE@',
+#                 '@INPUT@', '-o', '@OUTPUT@'])
 #   vulkan_shader_spv += foo_spv
 #   foo_header = custom_target('foo_spv.h', input: foo_spv,
 #       output: 'foo_spv.h',
