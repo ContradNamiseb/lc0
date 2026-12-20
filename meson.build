@@ -1202,6 +1202,7 @@ qcal_precise_lib = static_library('qcal_precise',
   cpp_args: qcal_precise_args,
   include_directories: includes,
   dependencies: deps,
+  pic: get_option('python_bindings'),
   install: false)
 
 if get_option('lc0')
@@ -1343,6 +1344,7 @@ if get_option('python_bindings')
     include_directories: [includes],
     dependencies: [cpython, pybind11_dep] + deps,
     objects: blas_vnni_objects,
+    link_with: qcal_precise_lib,
     cpp_args: ['-fvisibility=hidden'],
     subdir: 'lczero',
     install: true)

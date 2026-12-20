@@ -1044,78 +1044,67 @@ void TryEnableAttnPolInt8(const pblczero::Weights& weights,
                           uint8_t* zp) {
   const auto* emb_site = sites.attn_pol_emb;
   const auto* qk_site = sites.attn_pol_qk;
+  if (emb_site == nullptr && qk_site == nullptr) return;
+  const bool has_ip_pol = LayerHasInt8WithScales(weights.ip_pol_w());
+  const bool has_ip2_pol = LayerHasInt8WithScales(weights.ip2_pol_w());
+  const bool has_ip3_pol = LayerHasInt8WithScales(weights.ip3_pol_w());
+  const bool has_ip4_pol = LayerHasInt8WithScales(weights.ip4_pol_w());
+  // Anchor site validation on ip_pol_w (preferred) or ip2_pol_w.
+  if (!has_ip_pol && !has_ip2_pol) return;
+
   const pblczero::Weights::Int8Site* site =
-      (emb_site != nullptr ? emb_site : qk_site);
-  if (site == nullptr) return;
-  // Require all present weight layers to be INT8; otherwise fall back.
-  bool any_int8 = LayerHasInt8WithScales(weights.ip_pol_w()) ||
-                  LayerHasInt8WithScales(weights.ip2_pol_w()) ||
-                  LayerHasInt8WithScales(weights.ip3_pol_w()) ||
-                  LayerHasInt8WithScales(weights.ip4_pol_w());
-  if (!any_int8) return;
-  auto get_scales = [](const pblczero::Weights::Layer& l) {
-    return l.scales();
-  };
-  // Populate per-layer i8/scales for layers that are INT8; leave others empty.
-  if (LayerHasInt8WithScales(weights.ip_pol_w())) {
-    size_t in_ch = 0;
-    TryExtractMatrixInt8(weights.ip_pol_w(), "ip_pol_w", ip_i8, ip_sc, &in_ch);
-    (void)get_scales;
+      has_ip_pol ? (emb_site != nullptr ? emb_site : qk_site)
+                 : (qk_site != nullptr ? qk_site : emb_site);
+
+  // Extract each INT8 layer once into temporaries so outputs stay empty on
+  // fallback or validation failure.
+  std::vector<int8_t> tmp_ip_i8, tmp_ip2_i8, tmp_ip3_i8, tmp_ip4_i8;
+  BaseWeights::Vec tmp_ip_sc, tmp_ip2_sc, tmp_ip3_sc, tmp_ip4_sc;
+  size_t ip_in_ch = 0;
+  size_t ip2_in_ch = 0;
+  size_t unused_in_ch = 0;
+  if (has_ip_pol) {
+    TryExtractMatrixInt8(weights.ip_pol_w(), "ip_pol_w", &tmp_ip_i8,
+                         &tmp_ip_sc, &ip_in_ch);
   }
-  if (LayerHasInt8WithScales(weights.ip2_pol_w())) {
-    size_t in_ch = 0;
-    std::vector<int8_t> t8;
-    BaseWeights::Vec tsc;
-    TryExtractMatrixInt8(weights.ip2_pol_w(), "ip2_pol_w", &t8, &tsc, &in_ch);
-    *ip2_i8 = std::move(t8);
-    *ip2_sc = std::move(tsc);
+  if (has_ip2_pol) {
+    TryExtractMatrixInt8(weights.ip2_pol_w(), "ip2_pol_w", &tmp_ip2_i8,
+                         &tmp_ip2_sc, &ip2_in_ch);
   }
-  if (LayerHasInt8WithScales(weights.ip3_pol_w())) {
-    size_t in_ch = 0;
-    std::vector<int8_t> t8;
-    BaseWeights::Vec tsc;
-    TryExtractMatrixInt8(weights.ip3_pol_w(), "ip3_pol_w", &t8, &tsc, &in_ch);
-    *ip3_i8 = std::move(t8);
-    *ip3_sc = std::move(tsc);
+  if (has_ip3_pol) {
+    TryExtractMatrixInt8(weights.ip3_pol_w(), "ip3_pol_w", &tmp_ip3_i8,
+                         &tmp_ip3_sc, &unused_in_ch);
   }
-  if (LayerHasInt8WithScales(weights.ip4_pol_w())) {
-    size_t in_ch = 0;
-    std::vector<int8_t> t8;
-    BaseWeights::Vec tsc;
-    TryExtractMatrixInt8(weights.ip4_pol_w(), "ip4_pol_w", &t8, &tsc, &in_ch);
-    *ip4_i8 = std::move(t8);
-    *ip4_sc = std::move(tsc);
+  if (has_ip4_pol) {
+    TryExtractMatrixInt8(weights.ip4_pol_w(), "ip4_pol_w", &tmp_ip4_i8,
+                         &tmp_ip4_sc, &unused_in_ch);
   }
-  size_t in_ch = 0;
-  if (LayerHasInt8WithScales(weights.ip_pol_w())) {
-    TryExtractMatrixInt8(weights.ip_pol_w(), "ip_pol_w", ip_i8, ip_sc, &in_ch);
-  } else if (LayerHasInt8WithScales(weights.ip2_pol_w())) {
-    TryExtractMatrixInt8(weights.ip2_pol_w(), "ip2_pol_w", ip_i8, ip_sc,
-                         &in_ch);
-  } else {
-    return;
-  }
+
+  const size_t in_ch = has_ip_pol ? ip_in_ch : ip2_in_ch;
   if (SiteHasDynamicAct(*site)) {
-    *has_attn = true;
     *dyn = true;
-    return;
-  }
-  std::string reason;
-  float csc = 0.0f;
-  uint8_t czp = 0;
-  if (!TryParseActivationSite(*site, in_ch, &csc, &czp, &reason)) {
-    CERR << "WARNING: Disabling INT8 for " << owner << ".attn_pol (" << reason
-         << "); running layer in FP32.";
-    ip_i8->clear();
-    ip2_i8->clear();
-    ip3_i8->clear();
-    ip4_i8->clear();
-    return;
+  } else {
+    std::string reason;
+    float csc = 0.0f;
+    uint8_t czp = 0;
+    if (!TryParseActivationSite(*site, in_ch, &csc, &czp, &reason)) {
+      CERR << "WARNING: Disabling INT8 for " << owner << ".attn_pol (" << reason
+           << "); running layer in FP32.";
+      return;
+    }
+    *dyn = false;
+    *sc = csc;
+    *zp = czp;
   }
   *has_attn = true;
-  *dyn = false;
-  *sc = csc;
-  *zp = czp;
+  *ip_i8 = std::move(tmp_ip_i8);
+  *ip2_i8 = std::move(tmp_ip2_i8);
+  *ip3_i8 = std::move(tmp_ip3_i8);
+  *ip4_i8 = std::move(tmp_ip4_i8);
+  *ip_sc = std::move(tmp_ip_sc);
+  *ip2_sc = std::move(tmp_ip2_sc);
+  *ip3_sc = std::move(tmp_ip3_sc);
+  *ip4_sc = std::move(tmp_ip4_sc);
 }
 }  // namespace
 

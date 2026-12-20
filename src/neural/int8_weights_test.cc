@@ -483,6 +483,147 @@ TEST(Int8Weights, RejectsBadBiasesAndUnfoldedBatchNorm) {
   EXPECT_THROW(BaseWeights::ConvBlock decoded(block), Exception);
 }
 
+TEST(Int8Weights, AttnPolInt8DoesNotAliasIp2IntoIp) {
+  auto add_site = [](pblczero::Weights* w, Int8Site::Kind kind,
+                     bool dynamic, const std::vector<float>& r = {}) {
+    auto* site = w->mutable_int8_calibration()->add_site();
+    site->set_block(0);
+    site->set_kind(kind);
+    if (dynamic) site->set_flags(0x0001u);
+    if (!r.empty()) SetFloats(site->mutable_r(), r);
+  };
+
+  // All four layers INT8 (dynamic): each keeps its own payload and scales.
+  {
+    pblczero::Weights w;
+    SetInt8(w.mutable_ip_pol_w(), std::string("\x01\x02\x03\x04", 4),
+            {0.25f, 0.5f});
+    SetInt8(w.mutable_ip2_pol_w(), std::string("\x11\x12\x13\x14\x15\x16", 6),
+            {1.0f, 1.5f});
+    SetInt8(w.mutable_ip3_pol_w(),
+            std::string("\x21\x22\x23\x24\x25\x26\x27\x28", 8), {2.0f, 2.5f});
+    SetInt8(w.mutable_ip4_pol_w(), std::string("\x31\x32\x33\x34", 4),
+            {3.0f});
+    add_site(&w, Int8Site::ATTN_POL_EMB, true);
+    add_site(&w, Int8Site::ATTN_POL_QK, true);
+
+    ScopedCerrCapture cerr;
+    const LegacyWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_TRUE(parsed.has_attn_pol_int8);
+    EXPECT_TRUE(parsed.attn_pol_dynamic_act);
+    EXPECT_TRUE(parsed.has_ip4_pol_int8);
+    EXPECT_EQ(parsed.ip_pol_w_i8, (std::vector<int8_t>{1, 2, 3, 4}));
+    EXPECT_EQ(parsed.ip_pol_w_scales, (std::vector<float>{0.25f, 0.5f}));
+    EXPECT_EQ(parsed.ip2_pol_w_i8,
+              (std::vector<int8_t>{0x11, 0x12, 0x13, 0x14, 0x15, 0x16}));
+    EXPECT_EQ(parsed.ip2_pol_w_scales, (std::vector<float>{1.0f, 1.5f}));
+    EXPECT_EQ(parsed.ip3_pol_w_i8, (std::vector<int8_t>{0x21, 0x22, 0x23, 0x24,
+                                                        0x25, 0x26, 0x27, 0x28}));
+    EXPECT_EQ(parsed.ip3_pol_w_scales, (std::vector<float>{2.0f, 2.5f}));
+    EXPECT_EQ(parsed.ip4_pol_w_i8, (std::vector<int8_t>{0x31, 0x32, 0x33, 0x34}));
+    EXPECT_EQ(parsed.ip4_pol_w_scales, (std::vector<float>{3.0f}));
+  }
+
+  // FP32 ip_pol_w + INT8 ip2_pol_w (dynamic): ip_pol_w_i8/scales stay empty.
+  {
+    pblczero::Weights w;
+    SetFloats(w.mutable_ip_pol_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetInt8(w.mutable_ip2_pol_w(), std::string("\x11\x12\x13\x14\x15\x16", 6),
+            {1.0f, 1.5f});
+    SetInt8(w.mutable_ip3_pol_w(),
+            std::string("\x21\x22\x23\x24\x25\x26\x27\x28", 8), {2.0f, 2.5f});
+    SetInt8(w.mutable_ip4_pol_w(), std::string("\x31\x32\x33\x34", 4),
+            {3.0f});
+    add_site(&w, Int8Site::ATTN_POL_EMB, true);
+    add_site(&w, Int8Site::ATTN_POL_QK, true);
+
+    ScopedCerrCapture cerr;
+    const LegacyWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_TRUE(parsed.has_attn_pol_int8);
+    EXPECT_TRUE(parsed.attn_pol_dynamic_act);
+    EXPECT_TRUE(parsed.has_ip4_pol_int8);
+    EXPECT_TRUE(parsed.ip_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip_pol_w_scales.empty());
+    EXPECT_EQ(parsed.ip2_pol_w_i8,
+              (std::vector<int8_t>{0x11, 0x12, 0x13, 0x14, 0x15, 0x16}));
+    EXPECT_EQ(parsed.ip2_pol_w_scales, (std::vector<float>{1.0f, 1.5f}));
+    EXPECT_EQ(parsed.ip3_pol_w_i8, (std::vector<int8_t>{0x21, 0x22, 0x23, 0x24,
+                                                        0x25, 0x26, 0x27, 0x28}));
+    EXPECT_EQ(parsed.ip4_pol_w_i8, (std::vector<int8_t>{0x31, 0x32, 0x33, 0x34}));
+  }
+
+  // FP32 ip_pol_w + INT8 ip2_pol_w (static): anchors on ATTN_POL_QK and
+  // validates against ip2_pol_w's in_ch (=3), not ATTN_POL_EMB (=2).
+  {
+    pblczero::Weights w;
+    SetFloats(w.mutable_ip_pol_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetInt8(w.mutable_ip2_pol_w(), std::string("\x11\x12\x13\x14\x15\x16", 6),
+            {1.0f, 1.5f});
+    add_site(&w, Int8Site::ATTN_POL_EMB, false, {4.0f, 4.0f});
+    add_site(&w, Int8Site::ATTN_POL_QK, false, {8.0f, 8.0f, 8.0f});
+
+    ScopedCerrCapture cerr;
+    const LegacyWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_TRUE(parsed.has_attn_pol_int8);
+    EXPECT_FALSE(parsed.attn_pol_dynamic_act);
+    EXPECT_FLOAT_EQ(parsed.attn_pol_act_scale, 0.125f);
+    EXPECT_EQ(parsed.attn_pol_act_zp, 128);
+    EXPECT_TRUE(parsed.ip_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip_pol_w_scales.empty());
+    EXPECT_EQ(parsed.ip2_pol_w_i8,
+              (std::vector<int8_t>{0x11, 0x12, 0x13, 0x14, 0x15, 0x16}));
+  }
+
+  // Invalid static activation clears both weights and scales.
+  {
+    pblczero::Weights w;
+    SetInt8(w.mutable_ip_pol_w(), std::string("\x01\x02\x03\x04", 4),
+            {0.25f, 0.5f});
+    SetInt8(w.mutable_ip2_pol_w(), std::string("\x11\x12\x13\x14", 4),
+            {1.0f, 1.5f});
+    add_site(&w, Int8Site::ATTN_POL_EMB, false, {4.0f, 5.0f});
+
+    ScopedCerrCapture cerr;
+    const LegacyWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
+    EXPECT_FALSE(parsed.has_attn_pol_int8);
+    EXPECT_TRUE(parsed.ip_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip_pol_w_scales.empty());
+    EXPECT_TRUE(parsed.ip2_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip2_pol_w_scales.empty());
+    EXPECT_TRUE(parsed.ip3_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip3_pol_w_scales.empty());
+    EXPECT_TRUE(parsed.ip4_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip4_pol_w_scales.empty());
+  }
+
+  // Orphan INT8 ip3_pol_w/ip4_pol_w without ip_pol_w/ip2_pol_w leaves all
+  // outputs empty.
+  {
+    pblczero::Weights w;
+    SetFloats(w.mutable_ip_pol_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetFloats(w.mutable_ip2_pol_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetInt8(w.mutable_ip3_pol_w(), std::string("\x21\x22\x23\x24", 4),
+            {2.0f, 2.5f});
+    SetInt8(w.mutable_ip4_pol_w(), std::string("\x31\x32\x33\x34", 4),
+            {3.0f});
+    add_site(&w, Int8Site::ATTN_POL_QK, true);
+
+    ScopedCerrCapture cerr;
+    const LegacyWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_FALSE(parsed.has_attn_pol_int8);
+    EXPECT_FALSE(parsed.has_ip4_pol_int8);
+    EXPECT_TRUE(parsed.ip3_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip3_pol_w_scales.empty());
+    EXPECT_TRUE(parsed.ip4_pol_w_i8.empty());
+    EXPECT_TRUE(parsed.ip4_pol_w_scales.empty());
+  }
+}
+
 }  // namespace
 }  // namespace lczero
 
