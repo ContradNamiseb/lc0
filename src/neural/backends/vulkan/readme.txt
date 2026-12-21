@@ -39,16 +39,18 @@ Supported networks (LINEAR16 / fp16 weights only):
   input 112, residual 192, policy attention head d_model=256; SE C=192, K=32;
   attention QK 64x64 dense per head with promotion logits and policy map.
 - T1 (`NETWORK_ATTENTIONBODY_WITH_HEADFORMAT` + `INPUT_EMBEDDING_PE_MAP` +
-  `POLICY_ATTENTION`, e.g. t1-256x10-distilled-swa-2432500): 10 encoder blocks,
-  8 heads, d_model=256 (head dim 32), DFF=1024, Mish embedding/attention policy,
-  RELU_2 FFN, SWISH smolgen chain (C=256/2048 LayerNorm, eps 1e-3 LN/1e-6
-  encoder), input gating, WDL value head and moves-left head.
+  `POLICY_ATTENTION`, e.g. t1-256x10-distilled-swa-2432500): non-empty encoder
+  stack (reference net has 10 blocks), 8 heads, d_model=256 (head dim 32),
+  DFF=1024, Mish embedding/attention policy, RELU_2 FFN, SWISH smolgen chain
+  (C=256/2048 LayerNorm, eps 1e-3 LN/1e-6 encoder), input gating, WDL value
+  head and moves-left head.
 - Requirements enforced at factory construction: input CLASSICAL_112_PLANE,
-  output WDL (raw 3-logit or WDL softmax as applicable), moves-left V1, default
-  activation RELU (T74) or MISH (T79/T1); attention-policy requires MISH;
-  attention-body requires PE_MAP input embedding, RELU_2 FFN and SWISH smolgen.
-  Value classical, policy non-vanilla heads, missing moves-left, multi_stream,
-  and unsupported formats are rejected. Factory checks happen before GPU work.
+  output WDL (raw 3-logit value head, softmax computed on host), moves-left V1,
+  default activation RELU (T74) or MISH (T79/T1); attention-policy requires
+  MISH; attention-body requires PE_MAP input embedding, RELU_2 FFN and SWISH
+  smolgen. Value classical, non-`"winner"` value heads, policy non-vanilla
+  heads, missing moves-left, multi_stream, and unsupported formats are
+  rejected. Factory checks happen before GPU work.
 
 Options (all options are read unconditionally and type-checked; defaults):
 - `gpu` (int, 0): physical Vulkan device index.
@@ -73,11 +75,14 @@ Options (all options are read unconditionally and type-checked; defaults):
   (empty disables; see Pipeline cache below).
 - `replay_cache` (bool, true) and `debug_dump` (bool, false): accepted and
   read for compatibility; currently no-op in v1.
-- `vulkan-auto` selects `vulkan-fp16` (priority 100/99, below cuda/cudnn/dx12).
+- `vulkan-auto` selects `vulkan-fp16` (priority 100/99: `vulkan-auto` ties
+  `opencl` 100 and is below `sycl-auto` 132 / `sycl` 131 / `sycl-fp16` 130 /
+  `onednn` 110 / `metal` 105; `vulkan-fp16` 99 below those).
 - `vulkan-int8` always rejects with a clear message; INT8/fork INT8 networks
   are rejected (LINEAR16 weights only), including the T1/T74/T79 fork INT8
-  files. The weight validators also reject encoding=5 and non-finite/overflow
-  values (post-fold values must be finite and <= 65504).
+  files. The weight validators also reject encoding=5 and non-finite/overflowing
+  fp16 weights (post-fold fp16 weights must be finite and <= 65504; other
+  validated tensors such as biases/LN values must be finite).
 
 Subgroup auto-select and device limits:
 - Subgroup auto-select and performance defaults:
@@ -120,13 +125,18 @@ Pipeline cache behavior:
   errors mark the context poisoned and propagate (not swallowed as corrupt
   cache).
 - On VulkanNetwork destruction, the context saves the cache with
-  `vkGetPipelineCacheData` (handles `VK_INCOMPLETE` retry loop), under the
-  pipeline mutex, with a 64 MiB output cap, to a temporary file followed by
-  atomic rename (replace). Saving is best-effort `noexcept`: poisoned
-  contexts are skipped, unwritable paths/IO/rename failures warn and leave the
-  destination untouched, and destructors never throw. A unit test in
-  `vk_common_test` covers save/reload, replace, corrupt/oversized files and
-  unwritable paths.
+  `vkGetPipelineCacheData` (under the pipeline mutex; `VK_INCOMPLETE` retries
+  re-query the total size and the 64 MiB cap is enforced on every query),
+  releases the mutex before disk I/O, writes a unique temporary file
+  (`<name>.tmp.<pid>.<counter>` in the target's parent directory) and atomically
+  replaces the destination (`MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on
+  Windows, `rename(2)` on POSIX). Paths without a filename or pointing at a
+  directory are rejected; failures clean up only the temp file, never delete
+  an existing target, warn and leave the destination untouched. Saving is
+  best-effort `noexcept`: poisoned contexts are skipped, unwritable
+  paths/IO/rename failures warn, and destructors never throw. A unit test in
+  `vk_common_test` covers save/reload, replace, corrupt/oversized files,
+  unwritable paths, directory-target rejection and no leftover temp files.
 
 Precision/layout notes:
 - fp16 storage is packed in `uint` words (two halves, low half first);
@@ -135,13 +145,16 @@ Precision/layout notes:
   of 8 (T74: input 112, residual 128, policy 80, value 32, moves 8).
 - Winograd is deferred to post-v1 (no Winograd kernels in v1); 3x3 convs use
   the direct implicit-GEMM `conv3x3_direct` kernel to keep v1 correctness and
-  stability. The shader stores/loads fp16 with `packHalf2x16Clamped` to avoid
-  fp16 overflow to Inf; attention QK clamps logits (+/-131008) and maps NaN to
-  the masked value before clamp; softmax64 and layernorm include NaN/Inf
-  guards. `attn_qk_softmax` and `layernorm` require supported subgroup sizes.
+  stability. fp16 loads use `unpackHalf2x16`; stores use `packHalf2x16Clamped`
+  to avoid overflow to Inf. Attention QK clamps logits (+/-131008) and maps
+  NaN to the masked value before clamp; softmax64 and layernorm include
+  NaN/Inf guards. All 7 subgroup kernels (`conv3x3_direct`, `se_unit`,
+  `gemm_f16_tiled`, `heads_wdl_mlh`, `layernorm`, `attn_qk_softmax`,
+  `softmax64`) require supported subgroup sizes (8/16/32).
 - Extended parity (`vk_extended_check`, 33 cases) gates Q/D <= 2e-2, legal
-  policy softmax <= 1e-2, top1_mismatch==0, finite/wdl_sum/legal; worst
-  raw_pol/M/KL divergence are reported diagnostics only (not gated).
+  policy softmax <= 1e-2, top1_mismatch==0, finite/wdl_sum/legal and
+  `!r.kl_negative` (`kl_neg==0`); worst raw_pol/M/KL divergence are reported
+  diagnostics only (not gated).
 
 Build and tests:
 - Requires C++20, meson/ninja, a Vulkan 1.3 header set (system or
@@ -153,8 +166,9 @@ Build and tests:
   -Dnative_arch=false` (reuse local zlib/etc subproject junctions as needed;
   `meson compile -C build lc0 vk_common_test vk_t74_test vk_t79_test
   vk_t1_test vk_extended_check`). Tests use env `VK_TEST_T74_WEIGHTS`,
-  `VK_TEST_T79_WEIGHTS`, `VK_TEST_T1_WEIGHTS` and the matching fork INT8
-  `VK_TEST_*_FORK_INT8_WEIGHTS` paths; `meson test -C build --suite vulkan
+  `VK_TEST_T79_WEIGHTS`, `VK_TEST_T1_WEIGHTS` and the three fork INT8 paths
+  `VK_TEST_FORK_INT8_WEIGHTS` (T74), `VK_TEST_T79_FORK_INT8_WEIGHTS`,
+  `VK_TEST_T1_FORK_INT8_WEIGHTS`; `meson test -C build --suite vulkan
   --no-rebuild --print-errorlogs` runs the four gtest suites.
 - Validation/CI status: local Windows development ran on Intel Iris Xe with 0
   instance validation layers available; local gates are `spirv-val

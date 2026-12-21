@@ -122,7 +122,8 @@ void main() {
   if (M == 0u || nlog == 0u) return;
   if ((pc.KPAD & 7u) != 0u || (nlog & 7u) != 0u ||
       (pc.NPAD & 7u) != 0u || (pc.DST_COL_OFFSET & 7u) != 0u ||
-      pc.DST_COL_OFFSET + nlog > pc.NPAD) {
+      pc.DST_COL_OFFSET > pc.NPAD ||
+      nlog > pc.NPAD - pc.DST_COL_OFFSET) {
     return;  // host contract guard: refuse unaligned or out-of-range stores
   }
   const uint SG = gl_SubgroupSize;
