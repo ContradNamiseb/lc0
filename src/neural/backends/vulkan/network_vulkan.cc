@@ -47,8 +47,12 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     : capabilities_{file.format().network_format().input(),
                     file.format().network_format().output(),
                     file.format().network_format().moves_left()} {
-  attn_policy_ = (file.format().network_format().policy() ==
-                  pblczero::NetworkFormat::POLICY_ATTENTION);
+  const auto network_format = file.format().network_format();
+  attn_policy_ =
+      network_format.policy() == pblczero::NetworkFormat::POLICY_ATTENTION;
+  attention_body_ =
+      network_format.network() ==
+      pblczero::NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT;
   // Read every option unconditionally with its exact type before any GPU work.
   const int gpu_id = options.GetOrDefault<int>("gpu", 0);
   if (gpu_id < 0) {
@@ -149,7 +153,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     throw Exception("Value head '" + value_head +
                     "' is not supported by the Vulkan backend yet.");
   }
-  if (attn_policy_) {
+  if (attention_body_) {
+    ValidateFoldedT1Weights(weights);
+  } else if (attn_policy_) {
     ValidateFoldedT79Weights(weights);
   } else {
     ValidateFoldedT74Weights(weights);
@@ -187,13 +193,22 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   }
 
   // Preflight every kernel used by the net before allocating buffers.
-  std::vector<KernelId> kernels = {
-      KernelId::kExpandPlanes, KernelId::kConv3x3Direct,
-      KernelId::kSeUnit,       KernelId::kGemmF16Tiled,
-      KernelId::kPolicyMap,    KernelId::kHeadsWdlMlh};
-  if (attn_policy_) {
-    kernels.push_back(KernelId::kPolicyAttnQk);
-    kernels.push_back(KernelId::kPromotionLogits);
+  std::vector<KernelId> kernels;
+  if (attention_body_) {
+    kernels = {KernelId::kExpandPlanes,    KernelId::kInputPreprocessAttn,
+               KernelId::kGemmF16Tiled,    KernelId::kInputGating,
+               KernelId::kLayernorm,       KernelId::kAttnQkSoftmax,
+               KernelId::kAttnAv,          KernelId::kPolicyAttnQk,
+               KernelId::kPromotionLogits, KernelId::kPolicyMap,
+               KernelId::kHeadsWdlMlh};
+  } else {
+    kernels = {KernelId::kExpandPlanes, KernelId::kConv3x3Direct,
+               KernelId::kSeUnit,       KernelId::kGemmF16Tiled,
+               KernelId::kPolicyMap,    KernelId::kHeadsWdlMlh};
+    if (attn_policy_) {
+      kernels.push_back(KernelId::kPolicyAttnQk);
+      kernels.push_back(KernelId::kPromotionLogits);
+    }
   }
   for (KernelId kernel : kernels) {
     context_->ValidateKernel(kernel, required_subgroup_size_);
@@ -207,6 +222,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
 
   T74WeightBlob blob;
   T79WeightBlob t79_blob;
+  T1WeightBlob t1_blob;
   uint64_t weight_bytes = 0;
   const std::vector<std::byte>* weight_data = nullptr;
   int channels = 0;
@@ -215,7 +231,35 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   int hidden = 0;
   uint32_t se_hidden = 0;
   int policy_channels = 0;
-  if (attn_policy_) {
+  int encoder_heads = 0;
+  int encoder_depth = 0;
+  int encoder_dff = 0;
+  int smolgen_compress = 0;
+  int smolgen_hidden = 0;
+  int smolgen_outputs = 0;
+  if (attention_body_) {
+    t1_blob = PrepareT1Weights(weights, max_range, context_->ArenaAlignment());
+    t1_weights_ = t1_blob.tensors;
+    weight_bytes = t1_blob.bytes_used;
+    weight_data = &t1_blob.bytes;
+    channels = static_cast<int>(t1_blob.embedding_channels);
+    value_channels = static_cast<int>(t1_blob.value_channels);
+    moves_channels = static_cast<int>(t1_blob.moves_channels);
+    hidden = static_cast<int>(t1_blob.hidden_channels);
+    encoder_heads = static_cast<int>(t1_blob.encoder_heads);
+    encoder_depth = static_cast<int>(t1_blob.encoder_depth);
+    encoder_dff = static_cast<int>(t1_blob.encoder_dff);
+    smolgen_compress = static_cast<int>(t1_blob.smolgen_compress);
+    smolgen_hidden = static_cast<int>(t1_blob.smolgen_hidden);
+    smolgen_outputs = static_cast<int>(t1_blob.smolgen_outputs);
+    if (channels != 256 || hidden != 128 || value_channels != 32 ||
+        moves_channels != 8 || encoder_heads != 8 || encoder_depth != 32 ||
+        encoder_dff != 1024 || smolgen_compress != 32 ||
+        smolgen_hidden != 256 || smolgen_outputs != 2048 ||
+        t1_weights_.encoder.empty()) {
+      throw Exception("Unsupported Vulkan T1 network dimensions.");
+    }
+  } else if (attn_policy_) {
     t79_blob =
         PrepareT79Weights(weights, max_range, context_->ArenaAlignment());
     t79_weights_ = t79_blob.tensors;
@@ -245,6 +289,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       throw Exception("Unsupported Vulkan T74 network dimensions.");
     }
   }
+  weights_bytes_ = weight_bytes;
   weights_arena_ = std::make_unique<Arena>(
       *context_, weight_bytes,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -262,83 +307,144 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   }
 
   const uint64_t batch = static_cast<uint64_t>(max_batch_size_);
-  const uint64_t x_bytes =
-      CheckedMul(CheckedMul(CheckedMul(batch, 64), 112), sizeof(uint16_t));
-  const uint64_t c_bytes = CheckedMul(
-      CheckedMul(CheckedMul(batch, 64), static_cast<uint64_t>(channels)),
-      sizeof(uint16_t));
+  const uint64_t tokens = CheckedMul(batch, 64);
   BumpAllocator planner(max_range, context_->ArenaAlignment(), max_range);
-  const auto plan = [&planner](uint64_t bytes) {
+  std::vector<Tensor> planned_tensors;
+  const auto plan = [&planner, &planned_tensors](uint64_t bytes) {
     const BumpAllocator::Slice slice = planner.Allocate(bytes);
     if (slice.offset > std::numeric_limits<uint32_t>::max() ||
         slice.size > std::numeric_limits<uint32_t>::max()) {
       throw Exception("Vulkan activation tensor exceeds 32-bit offsets.");
     }
-    return Tensor{static_cast<uint32_t>(slice.offset),
-                  static_cast<uint32_t>(slice.size)};
+    const Tensor tensor{static_cast<uint32_t>(slice.offset),
+                        static_cast<uint32_t>(slice.size)};
+    planned_tensors.push_back(tensor);
+    return tensor;
   };
-  x_ = plan(x_bytes);
-  act_a_ = plan(c_bytes);
-  act_b_ = plan(c_bytes);
-  act_c_ = plan(c_bytes);
-  if (attn_policy_) {
-    const uint64_t dm = static_cast<uint64_t>(t79_blob.policy_d_model);
-    const uint64_t embed_bytes =
-        CheckedMul(CheckedMul(CheckedMul(batch, 64), dm), sizeof(uint16_t));
-    const uint64_t qk_bytes = CheckedMul(
-        CheckedMul(CheckedMul(CheckedMul(batch, 64), 2), dm), sizeof(uint16_t));
-    const uint64_t logits_bytes =
-        CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float));
-    policy_embed_ = plan(embed_bytes);
-    policy_qk_ = plan(qk_bytes);
-    policy_logits_ = plan(logits_bytes);
+  const auto row_bytes = [&tokens](uint64_t rows_per_board, uint64_t channels) {
+    return CheckedMul(CheckedMul(tokens, rows_per_board), channels) *
+           sizeof(uint16_t);
+  };
+  if (attention_body_) {
+    const uint64_t prob_bytes =
+        CheckedMul(CheckedMul(CheckedMul(batch, encoder_heads), 64),
+                   CheckedMul(64, sizeof(uint16_t)));
+    const uint64_t smolgen_bytes =
+        CheckedMul(CheckedMul(batch, static_cast<uint64_t>(smolgen_outputs)),
+                   sizeof(uint16_t));
+    t1_planes_ = plan(CheckedMul(tokens, CheckedMul(112, sizeof(float))));
+    t1_pre_ = plan(row_bytes(1, 176));
+    t1_x_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
+    t1_x1_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
+    t1_work_ = plan(row_bytes(1, static_cast<uint64_t>(encoder_dff)));
+    t1_work2_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
+    t1_qkv_ =
+        plan(row_bytes(1, CheckedMul(3, static_cast<uint64_t>(channels))));
+    t1_prob_ = plan(prob_bytes);
+    t1_smol_bias_ = plan(prob_bytes);
+    t1_smol_a_ = plan(smolgen_bytes);
+    t1_smol_b_ = plan(smolgen_bytes);
+    t1_value_hidden_ = plan(CheckedMul(
+        CheckedMul(batch, static_cast<uint64_t>(hidden)), sizeof(uint16_t)));
+    t1_moves_hidden_ = plan(CheckedMul(
+        CheckedMul(batch, static_cast<uint64_t>(hidden)), sizeof(uint16_t)));
+    policy_embed_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
+    policy_qk_ =
+        plan(row_bytes(1, CheckedMul(2, static_cast<uint64_t>(channels))));
+    policy_logits_ =
+        plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
+  } else {
+    const uint64_t x_bytes = row_bytes(1, 112);
+    const uint64_t c_bytes = row_bytes(1, static_cast<uint64_t>(channels));
+    x_ = plan(x_bytes);
+    act_a_ = plan(c_bytes);
+    act_b_ = plan(c_bytes);
+    act_c_ = plan(c_bytes);
+    if (attn_policy_) {
+      const uint64_t dm = static_cast<uint64_t>(t79_blob.policy_d_model);
+      policy_embed_ = plan(row_bytes(1, dm));
+      policy_qk_ = plan(row_bytes(1, CheckedMul(2, dm)));
+      policy_logits_ =
+          plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
+    }
   }
   const uint64_t activation_capacity = planner.Used();
+  activation_capacity_ = activation_capacity;
   activations_arena_ = std::make_unique<Arena>(
       *context_, activation_capacity,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       Arena::Kind::kDeviceLocal);
-  activations_arena_->Slice(x_);
-  activations_arena_->Slice(act_a_);
-  activations_arena_->Slice(act_b_);
-  activations_arena_->Slice(act_c_);
-  if (attn_policy_) {
-    activations_arena_->Slice(policy_embed_);
-    activations_arena_->Slice(policy_qk_);
-    activations_arena_->Slice(policy_logits_);
+  for (const Tensor& tensor : planned_tensors) {
+    activations_arena_->Slice(tensor);
   }
 
   expand_ = std::make_unique<ExpandPlanesLayer>();
-  input_conv_ = std::make_unique<Conv3x3Layer>(
-      attn_policy_ ? t79_weights_.input_w : weights_.input_w,
-      attn_policy_ ? t79_weights_.input_b : weights_.input_b, 112, channels,
-      default_activation);
+  if (attention_body_) {
+    const float alpha = static_cast<float>(
+        std::pow(2.0 * static_cast<double>(t1_weights_.encoder.size()), -0.25));
+    t1_preprocess_ = std::make_unique<InputPreprocessAttnLayer>(176);
+    t1_embed_ =
+        std::make_unique<GemmLayer>(t1_weights_.ip_emb_w, t1_weights_.ip_emb_b,
+                                    176, channels, default_activation);
+    t1_gating_ = std::make_unique<InputGatingLayer>(channels);
+    t1_encoders_.reserve(t1_weights_.encoder.size());
+    for (const EncoderWeightTensors& encoder_weights : t1_weights_.encoder) {
+      t1_encoders_.push_back(std::make_unique<EncoderBlockLayer>(
+          encoder_weights, t1_weights_.smolgen_global_w, channels,
+          encoder_heads, encoder_depth, encoder_dff, smolgen_compress,
+          smolgen_hidden, smolgen_outputs, ACTIVATION_SWISH, ACTIVATION_RELU_2,
+          1e-6f, alpha));
+    }
+  } else {
+    input_conv_ = std::make_unique<Conv3x3Layer>(
+        attn_policy_ ? t79_weights_.input_w : weights_.input_w,
+        attn_policy_ ? t79_weights_.input_b : weights_.input_b, 112, channels,
+        default_activation);
 
-  const auto& residual_weights =
-      attn_policy_ ? t79_weights_.residual : weights_.residual;
-  blocks_.reserve(residual_weights.size());
-  for (const auto& rw : residual_weights) {
-    Conv3x3Layer conv1(rw.conv1_w, rw.conv1_b, channels, channels,
-                       default_activation);
-    Conv3x3Layer conv2(rw.conv2_w, rw.conv2_b, channels, channels,
-                       ACTIVATION_NONE);
-    SeUnitLayer se(rw.se_w1, rw.se_b1, rw.se_w2, rw.se_b2, channels,
-                   static_cast<int>(se_hidden), default_activation);
-    blocks_.push_back(std::make_unique<ResidualBlockLayer>(
-        std::move(conv1), std::move(conv2), std::move(se)));
+    const auto& residual_weights =
+        attn_policy_ ? t79_weights_.residual : weights_.residual;
+    blocks_.reserve(residual_weights.size());
+    for (const auto& rw : residual_weights) {
+      Conv3x3Layer conv1(rw.conv1_w, rw.conv1_b, channels, channels,
+                         default_activation);
+      Conv3x3Layer conv2(rw.conv2_w, rw.conv2_b, channels, channels,
+                         ACTIVATION_NONE);
+      SeUnitLayer se(rw.se_w1, rw.se_b1, rw.se_w2, rw.se_b2, channels,
+                     static_cast<int>(se_hidden), default_activation);
+      blocks_.push_back(std::make_unique<ResidualBlockLayer>(
+          std::move(conv1), std::move(conv2), std::move(se)));
+    }
   }
 
   if (attn_policy_) {
-    const int dm = static_cast<int>(t79_blob.policy_d_model);
-    GemmLayer embed(t79_weights_.policy_embed_w, t79_weights_.policy_embed_b,
-                    dm, dm, ACTIVATION_SELU);
-    GemmLayer q(t79_weights_.policy_q_w, t79_weights_.policy_q_b, dm, dm,
-                ACTIVATION_NONE, 2 * dm, 0);
-    GemmLayer k(t79_weights_.policy_k_w, t79_weights_.policy_k_b, dm, dm,
-                ACTIVATION_NONE, 2 * dm, dm);
-    PolicyMapLayer map(t79_weights_.policy_idx, 64 * 64 + 8 * 24, true);
+    const int dm = attention_body_
+                       ? static_cast<int>(t1_blob.embedding_channels)
+                       : static_cast<int>(t79_blob.policy_d_model);
+    const Tensor& policy_embed_w = attention_body_
+                                       ? t1_weights_.policy_embed_w
+                                       : t79_weights_.policy_embed_w;
+    const Tensor& policy_embed_b = attention_body_
+                                       ? t1_weights_.policy_embed_b
+                                       : t79_weights_.policy_embed_b;
+    const Tensor& policy_q_w =
+        attention_body_ ? t1_weights_.policy_q_w : t79_weights_.policy_q_w;
+    const Tensor& policy_q_b =
+        attention_body_ ? t1_weights_.policy_q_b : t79_weights_.policy_q_b;
+    const Tensor& policy_k_w =
+        attention_body_ ? t1_weights_.policy_k_w : t79_weights_.policy_k_w;
+    const Tensor& policy_k_b =
+        attention_body_ ? t1_weights_.policy_k_b : t79_weights_.policy_k_b;
+    const Tensor& policy_ppo_w =
+        attention_body_ ? t1_weights_.policy_ppo_w : t79_weights_.policy_ppo_w;
+    const Tensor& policy_idx =
+        attention_body_ ? t1_weights_.policy_idx : t79_weights_.policy_idx;
+    GemmLayer embed(policy_embed_w, policy_embed_b, dm, dm,
+                    attention_body_ ? ACTIVATION_MISH : ACTIVATION_SELU);
+    GemmLayer q(policy_q_w, policy_q_b, dm, dm, ACTIVATION_NONE, 2 * dm, 0);
+    GemmLayer k(policy_k_w, policy_k_b, dm, dm, ACTIVATION_NONE, 2 * dm, dm);
+    PolicyMapLayer map(policy_idx, 64 * 64 + 8 * 24, true);
     attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer>(
-        std::move(embed), std::move(q), std::move(k), t79_weights_.policy_ppo_w,
+        std::move(embed), std::move(q), std::move(k), policy_ppo_w,
         std::move(map), dm);
   } else {
     Conv3x3Layer policy1(weights_.policy1_w, weights_.policy1_b, channels,
@@ -350,30 +456,36 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
         std::move(policy1), std::move(policy2), std::move(policy_map));
   }
 
-  const Tensor& value_w =
-      attn_policy_ ? t79_weights_.value_w : weights_.value_w;
-  const Tensor& value_b =
-      attn_policy_ ? t79_weights_.value_b : weights_.value_b;
-  const Tensor& ip1_val_w =
-      attn_policy_ ? t79_weights_.ip1_val_w : weights_.ip1_val_w;
-  const Tensor& ip1_val_b =
-      attn_policy_ ? t79_weights_.ip1_val_b : weights_.ip1_val_b;
-  const Tensor& ip2_val_w =
-      attn_policy_ ? t79_weights_.ip2_val_w : weights_.ip2_val_w;
-  const Tensor& ip2_val_b =
-      attn_policy_ ? t79_weights_.ip2_val_b : weights_.ip2_val_b;
-  const Tensor& moves_w =
-      attn_policy_ ? t79_weights_.moves_w : weights_.moves_w;
-  const Tensor& moves_b =
-      attn_policy_ ? t79_weights_.moves_b : weights_.moves_b;
-  const Tensor& ip1_mov_w =
-      attn_policy_ ? t79_weights_.ip1_mov_w : weights_.ip1_mov_w;
-  const Tensor& ip1_mov_b =
-      attn_policy_ ? t79_weights_.ip1_mov_b : weights_.ip1_mov_b;
-  const Tensor& ip2_mov_w =
-      attn_policy_ ? t79_weights_.ip2_mov_w : weights_.ip2_mov_w;
-  const Tensor& ip2_mov_b =
-      attn_policy_ ? t79_weights_.ip2_mov_b : weights_.ip2_mov_b;
+  const auto pick_head_tensor = [this](const Tensor& t74, const Tensor& t79,
+                                       const Tensor& t1) -> const Tensor& {
+    if (attention_body_) return t1;
+    if (attn_policy_) return t79;
+    return t74;
+  };
+  const Tensor& value_w = pick_head_tensor(
+      weights_.value_w, t79_weights_.value_w, t1_weights_.value_w);
+  const Tensor& value_b = pick_head_tensor(
+      weights_.value_b, t79_weights_.value_b, t1_weights_.value_b);
+  const Tensor& ip1_val_w = pick_head_tensor(
+      weights_.ip1_val_w, t79_weights_.ip1_val_w, t1_weights_.ip1_val_w);
+  const Tensor& ip1_val_b = pick_head_tensor(
+      weights_.ip1_val_b, t79_weights_.ip1_val_b, t1_weights_.ip1_val_b);
+  const Tensor& ip2_val_w = pick_head_tensor(
+      weights_.ip2_val_w, t79_weights_.ip2_val_w, t1_weights_.ip2_val_w);
+  const Tensor& ip2_val_b = pick_head_tensor(
+      weights_.ip2_val_b, t79_weights_.ip2_val_b, t1_weights_.ip2_val_b);
+  const Tensor& moves_w = pick_head_tensor(
+      weights_.moves_w, t79_weights_.moves_w, t1_weights_.moves_w);
+  const Tensor& moves_b = pick_head_tensor(
+      weights_.moves_b, t79_weights_.moves_b, t1_weights_.moves_b);
+  const Tensor& ip1_mov_w = pick_head_tensor(
+      weights_.ip1_mov_w, t79_weights_.ip1_mov_w, t1_weights_.ip1_mov_w);
+  const Tensor& ip1_mov_b = pick_head_tensor(
+      weights_.ip1_mov_b, t79_weights_.ip1_mov_b, t1_weights_.ip1_mov_b);
+  const Tensor& ip2_mov_w = pick_head_tensor(
+      weights_.ip2_mov_w, t79_weights_.ip2_mov_w, t1_weights_.ip2_mov_w);
+  const Tensor& ip2_mov_b = pick_head_tensor(
+      weights_.ip2_mov_b, t79_weights_.ip2_mov_b, t1_weights_.ip2_mov_b);
 
   GemmLayer value_conv(value_w, value_b, channels, value_channels,
                        default_activation);
@@ -392,13 +504,24 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   heads_ = std::make_unique<HeadsLayer>(ip2_val_w, ip2_val_b, ip2_mov_w,
                                         ip2_mov_b, hidden);
 
-  dispatch_count_ =
-      ExpandPlanesLayer::kDispatchCount + Conv3x3Layer::kDispatchCount +
-      static_cast<uint32_t>(blocks_.size()) *
-          ResidualBlockLayer::kDispatchCount +
-      (attn_policy_ ? PolicyAttentionHeadLayer::kDispatchCount
-                    : PolicyHeadLayer::kDispatchCount) +
-      2 * FcHeadLayer::kDispatchCount + HeadsLayer::kDispatchCount;
+  if (attention_body_) {
+    dispatch_count_ =
+        ExpandPlanesLayer::kDispatchCount +
+        InputPreprocessAttnLayer::kDispatchCount + GemmLayer::kDispatchCount +
+        InputGatingLayer::kDispatchCount +
+        static_cast<uint32_t>(t1_encoders_.size()) *
+            EncoderBlockLayer::kDispatchCount +
+        PolicyAttentionHeadLayer::kDispatchCount +
+        2 * FcHeadLayer::kDispatchCount + HeadsLayer::kDispatchCount;
+  } else {
+    dispatch_count_ =
+        ExpandPlanesLayer::kDispatchCount + Conv3x3Layer::kDispatchCount +
+        static_cast<uint32_t>(blocks_.size()) *
+            ResidualBlockLayer::kDispatchCount +
+        (attn_policy_ ? PolicyAttentionHeadLayer::kDispatchCount
+                      : PolicyHeadLayer::kDispatchCount) +
+        2 * FcHeadLayer::kDispatchCount + HeadsLayer::kDispatchCount;
+  }
 
   for (KernelId kernel : kernels) {
     context_->GetPipeline(kernel, required_subgroup_size_);
@@ -414,6 +537,17 @@ VulkanNetwork::~VulkanNetwork() {
     activations_arena_.release();
     weights_arena_.release();
   }
+}
+
+VulkanMemoryBudget VulkanNetwork::GetMemoryBudget() const {
+  const IoArenaPlan io_plan =
+      PlanIoArena(max_batch_size_, wdl_, context_->MaxArenaRange(),
+                  context_->ArenaAlignment());
+  VulkanMemoryBudget budget;
+  budget.weights_bytes = weights_bytes_;
+  budget.activations_bytes = activation_capacity_;
+  budget.io_bytes = io_plan.capacity;
+  return budget;
 }
 
 int VulkanNetwork::GetPreferredBatchStep() const {
@@ -464,6 +598,35 @@ std::unique_ptr<NetworkComputation> VulkanNetwork::NewComputation() {
 void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
                                 int batch) {
   const LayerArenas arenas{*weights_arena_, *activations_arena_, io->Io()};
+  if (attention_body_) {
+    expand_->Eval(recorder, arenas, batch, io->Masks(), io->InputValues(),
+                  t1_planes_, 0);
+    t1_preprocess_->Eval(recorder, arenas, batch, t1_planes_,
+                         t1_weights_.pos_encoding, t1_pre_);
+    const int tokens =
+        static_cast<int>(CheckedMul(static_cast<uint64_t>(batch), 64));
+    t1_embed_->Eval(recorder, arenas, tokens, t1_pre_, t1_x_, subgroup_size_);
+    t1_gating_->Eval(recorder, arenas, batch, t1_x_, t1_weights_.gate_mult,
+                     t1_weights_.gate_add, t1_x1_);
+    // Each encoder block reads x and leaves the new x in place; run it with
+    // x = t1_x1_ (gated embedding) and scratch x1 = t1_x_. The output of every
+    // block stays in t1_x1_.
+    for (const auto& block : t1_encoders_) {
+      block->Eval(recorder, arenas, batch, t1_x1_, t1_x_, t1_work_, t1_work2_,
+                  t1_qkv_, t1_prob_, t1_smol_bias_, t1_smol_a_, t1_smol_b_,
+                  subgroup_size_);
+    }
+    attn_policy_head_->Eval(recorder, arenas, batch, t1_x1_, policy_embed_,
+                            policy_qk_, policy_logits_, io->Policy(),
+                            subgroup_size_);
+    value_head_->Eval(recorder, arenas, batch, t1_x1_, t1_work2_,
+                      t1_value_hidden_, subgroup_size_);
+    moves_head_->Eval(recorder, arenas, batch, t1_x1_, t1_work2_,
+                      t1_moves_hidden_, subgroup_size_);
+    heads_->Eval(recorder, arenas, batch, t1_value_hidden_, t1_moves_hidden_,
+                 io->Value(), io->Moves(), subgroup_size_);
+    return;
+  }
   Tensor cur = act_a_;
   Tensor alt = act_b_;
   const Tensor third = act_c_;
@@ -676,7 +839,9 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
     throw Exception("Output format " + NF::OutputFormat_Name(nf.output()) +
                     " is not supported by the vulkan backend.");
   }
-  if (nf.network() != NF::NETWORK_SE_WITH_HEADFORMAT) {
+  const bool attention_body =
+      nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT;
+  if (nf.network() != NF::NETWORK_SE_WITH_HEADFORMAT && !attention_body) {
     throw Exception("Network format " +
                     NF::NetworkStructure_Name(nf.network()) +
                     " is not supported by the vulkan backend yet.");
@@ -685,6 +850,9 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
       nf.policy() != NF::POLICY_ATTENTION) {
     throw Exception("Policy format " + NF::PolicyFormat_Name(nf.policy()) +
                     " is not supported by the vulkan backend yet.");
+  }
+  if (attention_body && nf.policy() != NF::POLICY_ATTENTION) {
+    throw Exception("Attention-body networks require POLICY_ATTENTION.");
   }
   if (nf.value() == NF::VALUE_CLASSICAL) {
     throw Exception(
@@ -723,7 +891,19 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
                     NF::InputEmbeddingFormat_Name(nf.input_embedding()) +
                     " is not supported by the vulkan backend.");
   }
-  if (nf.input_embedding() != NF::INPUT_EMBEDDING_NONE) {
+  if (attention_body) {
+    if (nf.input_embedding() != NF::INPUT_EMBEDDING_PE_MAP) {
+      throw Exception(
+          "Attention-body networks require INPUT_EMBEDDING_PE_MAP.");
+    }
+    if (nf.ffn_activation() != NF::ACTIVATION_RELU_2) {
+      throw Exception("Attention-body networks require ACTIVATION_RELU_2 FFN.");
+    }
+    if (nf.smolgen_activation() != NF::ACTIVATION_SWISH) {
+      throw Exception(
+          "Attention-body networks require ACTIVATION_SWISH smolgen.");
+    }
+  } else if (nf.input_embedding() != NF::INPUT_EMBEDDING_NONE) {
     throw Exception(
         "Input embedding is not supported by the vulkan backend yet.");
   }
@@ -732,7 +912,9 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
         "Weight encoding is not supported by the vulkan backend yet (LINEAR16 "
         "networks only).");
   }
-  if (nf.policy() == NF::POLICY_ATTENTION) {
+  if (attention_body) {
+    ValidateT1Weights(file.weights());
+  } else if (nf.policy() == NF::POLICY_ATTENTION) {
     ValidateT79Weights(file.weights());
   } else {
     ValidateT74Weights(file.weights());

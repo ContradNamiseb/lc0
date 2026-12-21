@@ -1,0 +1,67 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// T1 input gating:  y[n][hw][c] = x[n][hw][c] * mult[hw][c] + add[hw][c]
+// (fp16 NHWC, fp32 math).
+//
+// Mirrors CUDA applyInputGating / input_gating_kernel
+// (cuda/common_kernels.cu:1305-1340): CUDA reads the gates channel-major as
+// mult[idxT] with idxT = c*64 + hw; the Vulkan host repacks ip_mult_gate /
+// ip_add_gate ([C][64] fp16) once at load to [64][C] fp16 so the kernel is a
+// plain elementwise pass over the same (hw,c) index. In-place X == Y is safe
+// because every invocation reads its 4 input words before writing them back.
+//
+// Runtime parameters: push { uint NB; uint C; }  (8 bytes)
+// LAYOUT: X, Y: [NB][64][C] fp16 pairs (C multiple of 8);
+//         Mul, Add: [64][C] fp16 pairs.
+// Grid: x = ceil(NB * 64 * C / (8 * 256)) = ceil(NB * C / 32). Local size 256.
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -o built/input_gating.spv
+//          input_gating.comp
+#version 450
+#include "lc0_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+  uint NB;  // batch
+  uint C;   // channels, multiple of 8 (256)
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer X   { uint x_el[]; };     // [NB][64][C] fp16
+layout(std430, set = 0, binding = 1) readonly buffer Mul { uint mult_el[]; };  // [64][C] fp16
+layout(std430, set = 0, binding = 2) readonly buffer Add { uint add_el[]; };   // [64][C] fp16
+layout(std430, set = 0, binding = 3) writeonly buffer Y  { uint y_el[]; };     // [NB][64][C] fp16
+
+void main() {
+  if ((pc.C & 7u) != 0u) return;  // C multiple of 8 is a kernel contract
+  const uint i8 = gl_GlobalInvocationID.x * 8u;  // 8 channels per invocation
+  const uint total = pc.NB * 64u * pc.C;
+  if (i8 >= total) return;
+  const uint base = i8 >> 1;
+  const uint gb = ((i8 % (64u * pc.C)) >> 1);  // same (hw, c) inside one board
+  const vec4 x0 = vec4(unpackHalf2x16(x_el[base]), unpackHalf2x16(x_el[base + 1u]));
+  const vec4 x1 = vec4(unpackHalf2x16(x_el[base + 2u]), unpackHalf2x16(x_el[base + 3u]));
+  const vec4 m0 = vec4(unpackHalf2x16(mult_el[gb]), unpackHalf2x16(mult_el[gb + 1u]));
+  const vec4 m1 = vec4(unpackHalf2x16(mult_el[gb + 2u]), unpackHalf2x16(mult_el[gb + 3u]));
+  const vec4 a0 = vec4(unpackHalf2x16(add_el[gb]), unpackHalf2x16(add_el[gb + 1u]));
+  const vec4 a1 = vec4(unpackHalf2x16(add_el[gb + 2u]), unpackHalf2x16(add_el[gb + 3u]));
+  y_el[base + 0u] = packHalf2x16Clamped(x0.xy * m0.xy + a0.xy);
+  y_el[base + 1u] = packHalf2x16Clamped(x0.zw * m0.zw + a0.zw);
+  y_el[base + 2u] = packHalf2x16Clamped(x1.xy * m1.xy + a1.xy);
+  y_el[base + 3u] = packHalf2x16Clamped(x1.zw * m1.zw + a1.zw);
+}

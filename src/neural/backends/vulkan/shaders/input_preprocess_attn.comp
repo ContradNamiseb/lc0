@@ -1,0 +1,75 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Transformer input preprocessing (T1, INPUT_EMBEDDING_PE_MAP).
+//
+// Builds the NHWC fp16 token tensor [N][64][112 + 64] from the fp32 NCHW planes
+// and the fixed positional-encoding table (kPosEncoding [64][64] fp32:
+// table[hw][ch], src/neural/tables/attention_policy_map.h). Mirrors CUDA
+// preprocess_for_attention_body_kernel (cuda/common_kernels.cu:1216-1241); note
+// the CUDA fp16 vector path only applies to PE_DENSE, so PE_MAP goes through
+// the scalar kernel there. This kernel handles the 112+64 split branch-free.
+//
+// Runtime parameters: push { uint N; uint OPAD; }  (8 bytes)
+// OPAD must be a multiple of 8; T1 uses 112 + 64 = 176.
+// Grid: x = 64 (square), y = N (batch). Local size 64.
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -o built/input_preprocess_attn.spv
+//          input_preprocess_attn.comp
+#version 450
+#include "lc0_common.glsl"
+
+layout(local_size_x = 64) in;  // one workgroup per (n, hw)
+layout(push_constant) uniform PC {
+  uint N;     // positions
+  uint OPAD;  // output channel pitch (multiple of 8); 112 + 64 = 176
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer Planes { uint planes_el[]; };  // fp32 bits, [N][112][64] NCHW
+layout(std430, set = 0, binding = 1) readonly buffer PE     { uint pe_el[]; };      // fp32 bits, [64][64]
+layout(std430, set = 0, binding = 2) writeonly buffer Out   { uint out_el[]; };     // fp16 pairs, [N][64][OPAD]
+
+float chan(const uint n, const uint hw, const uint c) {
+  float x = 0.0f;
+  if (c < 112u) {
+    x = uintBitsToFloat(planes_el[(n * 112u + c) * 64u + hw]);
+  } else if (c < 176u) {
+    x = uintBitsToFloat(pe_el[hw * 64u + (c - 112u)]);
+  }
+  return x;
+}
+
+void main() {
+  if ((pc.OPAD & 7u) != 0u) return;  // workgroup-uniform
+  const uint n = gl_WorkGroupID.y;
+  const uint hw = gl_WorkGroupID.x;
+  if (n >= pc.N || hw >= 64u) return;  // workgroup-uniform
+  const uint nvec = pc.OPAD >> 3;      // vec8 chunks per token
+  for (uint v = gl_LocalInvocationID.x; v < nvec; v += 64u) {
+    const uint c = v * 8u;
+    const uint o0 = packHalf2x16Clamped(vec2(chan(n, hw, c),     chan(n, hw, c + 1u)));
+    const uint o1 = packHalf2x16Clamped(vec2(chan(n, hw, c + 2u), chan(n, hw, c + 3u)));
+    const uint o2 = packHalf2x16Clamped(vec2(chan(n, hw, c + 4u), chan(n, hw, c + 5u)));
+    const uint o3 = packHalf2x16Clamped(vec2(chan(n, hw, c + 6u), chan(n, hw, c + 7u)));
+    const uint base = ((n * 64u + hw) * pc.OPAD) / 2u + v * 4u;
+    out_el[base + 0u] = o0;
+    out_el[base + 1u] = o1;
+    out_el[base + 2u] = o2;
+    out_el[base + 3u] = o3;
+  }
+}

@@ -36,6 +36,8 @@ void ValidateT74Weights(const pblczero::Weights& weights);
 void ValidateFoldedT74Weights(const MultiHeadWeights& weights);
 void ValidateT79Weights(const pblczero::Weights& weights);
 void ValidateFoldedT79Weights(const MultiHeadWeights& weights);
+void ValidateT1Weights(const pblczero::Weights& weights);
+void ValidateFoldedT1Weights(const MultiHeadWeights& weights);
 void ValidateExpectedElements(const std::string& name, int64_t got,
                               int64_t expected);
 
@@ -123,6 +125,80 @@ struct T79WeightBlob {
   uint32_t se_hidden = 0;
 };
 
+struct SmolgenWeightTensors {
+  Tensor compress_w;
+  Tensor dense1_w;
+  Tensor dense1_b;
+  Tensor ln1_gamma;
+  Tensor ln1_beta;
+  Tensor dense2_w;
+  Tensor dense2_b;
+  Tensor ln2_gamma;
+  Tensor ln2_beta;
+};
+
+struct EncoderWeightTensors {
+  Tensor qkv_w;
+  Tensor qkv_b;
+  Tensor dense_w;
+  Tensor dense_b;
+  Tensor ln1_gamma;
+  Tensor ln1_beta;
+  Tensor ffn1_w;
+  Tensor ffn1_b;
+  Tensor ffn2_w;
+  Tensor ffn2_b;
+  Tensor ln2_gamma;
+  Tensor ln2_beta;
+  SmolgenWeightTensors smolgen;
+};
+
+struct T1WeightTensors {
+  Tensor ip_emb_w;
+  Tensor ip_emb_b;
+  Tensor gate_mult;
+  Tensor gate_add;
+  Tensor pos_encoding;
+  std::vector<EncoderWeightTensors> encoder;
+  Tensor smolgen_global_w;
+  Tensor policy_embed_w;
+  Tensor policy_embed_b;
+  Tensor policy_q_w;
+  Tensor policy_q_b;
+  Tensor policy_k_w;
+  Tensor policy_k_b;
+  Tensor policy_ppo_w;
+  Tensor policy_idx;
+  Tensor value_w;
+  Tensor value_b;
+  Tensor ip1_val_w;
+  Tensor ip1_val_b;
+  Tensor ip2_val_w;
+  Tensor ip2_val_b;
+  Tensor moves_w;
+  Tensor moves_b;
+  Tensor ip1_mov_w;
+  Tensor ip1_mov_b;
+  Tensor ip2_mov_w;
+  Tensor ip2_mov_b;
+};
+
+struct T1WeightBlob {
+  T1WeightTensors tensors;
+  std::vector<std::byte> bytes;
+  uint64_t bytes_used = 0;
+  uint32_t embedding_channels = 0;
+  uint32_t encoder_heads = 0;
+  uint32_t encoder_depth = 0;
+  uint32_t encoder_dff = 0;
+  uint32_t smolgen_compress = 0;
+  uint32_t smolgen_hidden = 0;
+  uint32_t smolgen_outputs = 0;
+  uint32_t value_channels = 0;
+  uint32_t moves_channels = 0;
+  uint32_t hidden_channels = 0;
+};
+
 // Repacks/repairs the T74 weights into fp16 packed words and fp32 biases,
 // assigning 64-byte-aligned offsets through a BumpAllocator whose max_range is
 // capped at max_range (strictly < 1 GiB). bytes_used == blob.bytes.size() <=
@@ -131,6 +207,8 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64);
 T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64);
+T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
+                              uint64_t max_range, uint64_t alignment = 64);
 
 }  // namespace vulkan_backend
 }  // namespace lczero

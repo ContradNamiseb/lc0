@@ -51,6 +51,15 @@ const ShaderInfo& GetShaderInfo(KernelId kernel) {
        false},
       {"heads_wdl_mlh", kHeadsWdlMlhSpv, ArrayWords(kHeadsWdlMlhSpv), 128, 2048,
        8, true},
+      {"input_preprocess_attn", kInputPreprocessAttnSpv,
+       ArrayWords(kInputPreprocessAttnSpv), 64, 0, 3, false},
+      {"input_gating", kInputGatingSpv, ArrayWords(kInputGatingSpv), 256, 0, 4,
+       false},
+      {"layernorm", kLayernormSpv, ArrayWords(kLayernormSpv), 128, 0, 6, true},
+      {"attn_qk_softmax", kAttnQkSoftmaxSpv, ArrayWords(kAttnQkSoftmaxSpv), 128,
+       4096, 3, true},
+      {"attn_av", kAttnAvSpv, ArrayWords(kAttnAvSpv), 64, 1024, 3, false},
+      {"softmax64", kSoftmax64Spv, ArrayWords(kSoftmax64Spv), 128, 0, 2, true},
   };
   const uint32_t index = static_cast<uint32_t>(kernel);
   if (index >= static_cast<uint32_t>(KernelId::kCount)) {

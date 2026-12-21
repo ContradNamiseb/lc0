@@ -41,6 +41,12 @@ vulkan_shaders = [
   ['promotion_logits', [], 'kPromotionLogitsSpv'],
   ['policy_map', [], 'kPolicyMapSpv'],
   ['heads_wdl_mlh', [], 'kHeadsWdlMlhSpv'],
+  ['input_preprocess_attn', [], 'kInputPreprocessAttnSpv'],
+  ['input_gating', [], 'kInputGatingSpv'],
+  ['layernorm', [], 'kLayernormSpv'],
+  ['attn_qk_softmax', ['-DD=32'], 'kAttnQkSoftmaxSpv'],
+  ['attn_av', ['-DD=32'], 'kAttnAvSpv'],
+  ['softmax64', [], 'kSoftmax64Spv'],
 ]
 
 foreach shader : vulkan_shaders

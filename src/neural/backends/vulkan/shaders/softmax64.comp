@@ -1,0 +1,65 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Softmax over exactly 64 values per row (utility; the attention softmax is
+// fused into attn_qk_softmax.comp, the WDL softmax is fused into
+// heads_wdl_mlh.comp, and lc0's policy softmax runs on the CPU over legal
+// moves). FP32 in / FP32 out, one subgroup per row, max-subtract, exp, sum,
+// divide. Mirrors CUDA softmax_opt_64_kernel except FP32 in/out and no half
+// clamp / smolgen input2.
+//
+// Runtime parameters: push { uint ROWS; }  (4 bytes)
+// local_size_x = 128: ROWS handled = 128/SG rows per workgroup (4 at SG=32).
+// Requires SG in {8,16,32} so 64 % gl_SubgroupSize == 0.
+// Grid: ceil(ROWS / (128 / SG)).
+//
+// Build: glslc --target-env=vulkan1.3 -O -o built/softmax64.spv softmax64.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint ROWS;      // rows (e.g. batch * heads * 64)
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer X { float x_el[]; };   // [ROWS][64]
+layout(std430, set = 0, binding = 1) writeonly buffer Y { float y_el[]; };  // [ROWS][64]
+
+void main() {
+  const uint SG = gl_SubgroupSize;                // 8, 16 or 32
+  if (!((SG == 8u) || (SG == 16u) || (SG == 32u))) return;  // workgroup-uniform
+  const uint lane = gl_SubgroupInvocationID;
+  const uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / SG) + gl_SubgroupID;
+  if (row >= pc.ROWS) return;                     // subgroup-uniform early exit, no barrier follows
+  const uint nv = 64u / SG;
+  float v[8];
+  float m = -1.0e38f;
+  for (uint k = 0; k < nv; ++k) {
+    v[k] = x_el[row * 64u + lane + k * SG];
+    m = max(m, v[k]);
+  }
+  m = subgroupMax(m);
+  float s = 0.0f;
+  for (uint k = 0; k < nv; ++k) {
+    v[k] = exp(v[k] - m);
+    s += v[k];
+  }
+  s = 1.0f / subgroupAdd(s);
+  for (uint k = 0; k < nv; ++k) y_el[row * 64u + lane + k * SG] = v[k] * s;
+}
