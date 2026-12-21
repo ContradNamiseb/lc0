@@ -30,12 +30,14 @@
 // fc1 hidden outputs and to the scaled/residual result.
 //
 // Work decomposition: one workgroup (MAXSUB subgroups, 128 invocations) per
-// board. All subgroups split the 64 squares of pooling; each subgroup then
-// computes fc1/fc2 for its own channels. Barriers (A) and (B) are workgroup
-// wide and every invocation reaches them (only workgroup-uniform NB guard
-// exits early).
+// board. Subgroups split the 64 squares of pooling; then the whole workgroup
+// computes one fc1 pass (SEK outputs once per board), one fc2 pass (2*C rows
+// spread over all 128 lanes) and applies the scale/bias across all 128 lanes
+// over flat (hw, cv) work items. Barriers (A)-(D) are workgroup wide and every
+// invocation reaches them (only workgroup-uniform NB guard exits early).
 // Requirements: C % 8 == 0, C <= MAXC, SEK % 8 == 0, SEK <= MAXK, SEK <= 64.
-// Shared bytes MAXC=192, MAXK=32, MAXSUB=16: 14336 B (< 32768).
+// Shared bytes MAXC=192, MAXK=32, MAXSUB=16:
+// partial 12288 + avg 768 + hid 128 + scale 768 + bias 768 = 14720 B (< 32768).
 // Runtime push (20 bytes): uint NB, C, SEK, ACT, FLAGS (bit0 add skip).
 //
 // Build: glslc --target-env=vulkan1.3 -O -I . -DMAXC=192 -DMAXK=32 -DMAXSUB=16 -o built/se_unit.spv se_unit.comp
@@ -75,10 +77,13 @@ layout(std430, set = 0, binding = 5) readonly buffer B2 { float b2_el[]; };
 layout(std430, set = 0, binding = 6) writeonly buffer Y { uint y_el[]; };
 
 shared float partial[MAXSUB][MAXC];  // per-subgroup pool partial sums
-shared float hid[MAXSUB][MAXK];      // fc1 outputs of this subgroup
+shared float avgv[MAXC];             // global average pool
+shared float hid[MAXK];              // single fc1 hidden vector per board
+shared float scale[MAXC];            // sigmoid(fc2 scale) per channel
+shared float bias[MAXC];             // fc2 bias per channel
 
-// One fc2 output row j for subgroup sg: b2_el[j] + sum_k hid[sg][k]*w2[j][k]
-float fc2(const uint sg, const uint j) {
+// One fc2 output row j: b2_el[j] + sum_k hid[k]*w2[j][k]
+float fc2(const uint j) {
   float s = b2_el[j];
   for (uint cv = 0; cv < (pc.SEK >> 3); ++cv) {
     const uint base = (j * pc.SEK >> 1) + cv * 4u;
@@ -86,14 +91,14 @@ float fc2(const uint sg, const uint j) {
         vec4(unpackHalf2x16(w2_el[base]), unpackHalf2x16(w2_el[base + 1u]));
     const vec4 w1 = vec4(unpackHalf2x16(w2_el[base + 2u]),
                          unpackHalf2x16(w2_el[base + 3u]));
-    const float h0 = hid[sg][cv * 8u + 0u];
-    const float h1 = hid[sg][cv * 8u + 1u];
-    const float h2 = hid[sg][cv * 8u + 2u];
-    const float h3 = hid[sg][cv * 8u + 3u];
-    const float h4 = hid[sg][cv * 8u + 4u];
-    const float h5 = hid[sg][cv * 8u + 5u];
-    const float h6 = hid[sg][cv * 8u + 6u];
-    const float h7 = hid[sg][cv * 8u + 7u];
+    const float h0 = hid[cv * 8u + 0u];
+    const float h1 = hid[cv * 8u + 1u];
+    const float h2 = hid[cv * 8u + 2u];
+    const float h3 = hid[cv * 8u + 3u];
+    const float h4 = hid[cv * 8u + 4u];
+    const float h5 = hid[cv * 8u + 5u];
+    const float h6 = hid[cv * 8u + 6u];
+    const float h7 = hid[cv * 8u + 7u];
     s += h0 * w0.x + h1 * w0.y + h2 * w0.z + h3 * w0.w;
     s += h4 * w1.x + h5 * w1.y + h6 * w1.z + h7 * w1.w;
   }
@@ -141,8 +146,18 @@ void main() {
   }
   barrier();  // (A) pool partials of all subgroups visible
 
-  // ---- Phase 2: fc1. One lane per output k (loops if SEK > SG).
-  for (uint k = lane; k < pc.SEK; k += SG) {
+  // ---- Phase 2: reduce pool partials into the global average (all lanes).
+  for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
+    float sum = 0.0f;
+    for (uint r = 0; r < nsub; ++r) {
+      sum += partial[r][c];
+    }
+    avgv[c] = sum * (1.0f / 64.0f);
+  }
+  barrier();  // (B) global average visible
+
+  // ---- Phase 3: single fc1 pass per workgroup (one lane per output k).
+  for (uint k = tid; k < pc.SEK; k += gl_WorkGroupSize.x) {
     float h = b1_el[k];
     for (uint cv = 0; cv < cvn; ++cv) {
       const uint base = (k * pc.C >> 1) + cv * 4u;
@@ -151,61 +166,61 @@ void main() {
       const vec4 w1 = vec4(unpackHalf2x16(w1_el[base + 2u]),
                            unpackHalf2x16(w1_el[base + 3u]));
       const uint c = cv * 8u;
-      vec4 a0 = vec4(0.0f, 0.0f, 0.0f, 0.0f);
-      vec4 a1 = vec4(0.0f, 0.0f, 0.0f, 0.0f);
-      for (uint r = 0; r < nsub; ++r) {
-        a0 += vec4(partial[r][c + 0u], partial[r][c + 1u],
-                   partial[r][c + 2u], partial[r][c + 3u]);
-        a1 += vec4(partial[r][c + 4u], partial[r][c + 5u],
-                   partial[r][c + 6u], partial[r][c + 7u]);
-      }
-      a0 *= (1.0f / 64.0f);
-      a1 *= (1.0f / 64.0f);
+      const vec4 a0 = vec4(avgv[c + 0u], avgv[c + 1u], avgv[c + 2u],
+                           avgv[c + 3u]);
+      const vec4 a1 = vec4(avgv[c + 4u], avgv[c + 5u], avgv[c + 6u],
+                           avgv[c + 7u]);
       h += dot(a0, w0) + dot(a1, w1);
     }
-    hid[sg][k] = activate(h, pc.ACT);
+    hid[k] = activate(h, pc.ACT);
   }
-  barrier();  // (B) fc1 outputs visible to the subgroup
+  barrier();  // (C) fc1 outputs visible
 
-  // ---- Phase 3 + 4: fc2 scale/bias for own channels, apply over 64 squares.
-  // Channel chunks are partitioned across the whole workgroup so each output
-  // element is written by exactly one invocation (no cross-subgroup races).
+  // ---- Phase 4: single fc2 pass for scale and bias rows (all lanes).
+  for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
+    scale[c] = 1.0f / (1.0f + exp(-fc2(c)));  // sigmoid on scale only
+    bias[c] = fc2(pc.C + c);
+  }
+  barrier();  // (D) fc2 scale/bias visible
+
+  // ---- Phase 5: apply scale/bias/skip/activation over flat (hw, cv) items.
+  // Items in hw-major order so consecutive lanes read contiguous channels.
   const bool addSkip = (pc.FLAGS & 1u) != 0u;
-  for (uint cv = tid; cv < cvn; cv += gl_WorkGroupSize.x) {
-    float s[8];
-    float b[8];
-#pragma unroll
-    for (uint i = 0; i < 8u; ++i) {
-      const uint c = cv * 8u + i;
-      s[i] = 1.0f / (1.0f + exp(-fc2(sg, c)));  // sigmoid on scale only
-      b[i] = fc2(sg, pc.C + c);
+  const uint total_items = cvn * 64u;
+  for (uint idx = tid; idx < total_items; idx += gl_WorkGroupSize.x) {
+    const uint hw = idx / cvn;
+    const uint cv = idx - hw * cvn;
+    const uint base = ((n * 64u + hw) * pc.C >> 1) + cv * 4u;
+    const uint c = cv * 8u;
+    const vec4 s0 = vec4(scale[c + 0u], scale[c + 1u], scale[c + 2u],
+                         scale[c + 3u]);
+    const vec4 s1 = vec4(scale[c + 4u], scale[c + 5u], scale[c + 6u],
+                         scale[c + 7u]);
+    const vec4 b0 =
+        vec4(bias[c + 0u], bias[c + 1u], bias[c + 2u], bias[c + 3u]);
+    const vec4 b1 =
+        vec4(bias[c + 4u], bias[c + 5u], bias[c + 6u], bias[c + 7u]);
+    const vec4 x0 =
+        vec4(unpackHalf2x16(x_el[base]), unpackHalf2x16(x_el[base + 1u]));
+    const vec4 x1 = vec4(unpackHalf2x16(x_el[base + 2u]),
+                         unpackHalf2x16(x_el[base + 3u]));
+    vec4 t0 = x0 * s0 + b0;
+    vec4 t1 = x1 * s1 + b1;
+    if (addSkip) {  // residual added before the activation
+      t0 += vec4(unpackHalf2x16(skip_el[base]),
+                 unpackHalf2x16(skip_el[base + 1u]));
+      t1 += vec4(unpackHalf2x16(skip_el[base + 2u]),
+                 unpackHalf2x16(skip_el[base + 3u]));
     }
-    for (uint hw = 0; hw < 64u; ++hw) {
-      const uint base = ((n * 64u + hw) * pc.C >> 1) + cv * 4u;
-      const vec4 x0 =
-          vec4(unpackHalf2x16(x_el[base]), unpackHalf2x16(x_el[base + 1u]));
-      const vec4 x1 = vec4(unpackHalf2x16(x_el[base + 2u]),
-                           unpackHalf2x16(x_el[base + 3u]));
-      vec4 t0 = vec4(x0.x * s[0] + b[0], x0.y * s[1] + b[1],
-                     x0.z * s[2] + b[2], x0.w * s[3] + b[3]);
-      vec4 t1 = vec4(x1.x * s[4] + b[4], x1.y * s[5] + b[5],
-                     x1.z * s[6] + b[6], x1.w * s[7] + b[7]);
-      if (addSkip) {  // residual added before the activation
-        t0 += vec4(unpackHalf2x16(skip_el[base]),
-                   unpackHalf2x16(skip_el[base + 1u]));
-        t1 += vec4(unpackHalf2x16(skip_el[base + 2u]),
-                   unpackHalf2x16(skip_el[base + 3u]));
-      }
-      const vec4 y0 =
-          vec4(activate(t0.x, pc.ACT), activate(t0.y, pc.ACT),
-               activate(t0.z, pc.ACT), activate(t0.w, pc.ACT));
-      const vec4 y1 =
-          vec4(activate(t1.x, pc.ACT), activate(t1.y, pc.ACT),
-               activate(t1.z, pc.ACT), activate(t1.w, pc.ACT));
-      y_el[base + 0u] = packHalf2x16Clamped(y0.xy);
-      y_el[base + 1u] = packHalf2x16Clamped(y0.zw);
-      y_el[base + 2u] = packHalf2x16Clamped(y1.xy);
-      y_el[base + 3u] = packHalf2x16Clamped(y1.zw);
-    }
+    const vec4 y0 =
+        vec4(activate(t0.x, pc.ACT), activate(t0.y, pc.ACT),
+             activate(t0.z, pc.ACT), activate(t0.w, pc.ACT));
+    const vec4 y1 =
+        vec4(activate(t1.x, pc.ACT), activate(t1.y, pc.ACT),
+             activate(t1.z, pc.ACT), activate(t1.w, pc.ACT));
+    y_el[base + 0u] = packHalf2x16Clamped(y0.xy);
+    y_el[base + 1u] = packHalf2x16Clamped(y0.zw);
+    y_el[base + 2u] = packHalf2x16Clamped(y1.xy);
+    y_el[base + 3u] = packHalf2x16Clamped(y1.zw);
   }
 }

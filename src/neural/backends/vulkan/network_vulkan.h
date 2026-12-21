@@ -61,6 +61,7 @@ class VulkanNetwork : public Network {
   int GetMiniBatchSize() const override { return opt_batch_size_; }
   int GetThreads() const override { return 1; }
   int GetPreferredBatchStep() const override;
+  uint32_t SubgroupSize() const { return subgroup_size_; }
 
  private:
   friend class VulkanNetworkComputation;
@@ -121,6 +122,7 @@ class VulkanNetwork : public Network {
   int opt_batch_size_ = 0;
   bool wdl_ = false;
   bool moves_left_ = false;
+  std::string pipeline_cache_path_;
   uint32_t subgroup_size_ = 32;
   uint32_t required_subgroup_size_ = 0;
   uint32_t dispatch_count_ = 0;

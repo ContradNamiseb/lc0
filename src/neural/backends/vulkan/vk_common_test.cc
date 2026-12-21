@@ -19,14 +19,20 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "shaders.h"
 #include "vulkan_common.h"
+#include "vulkan_context.h"
 
 namespace lczero {
 namespace vulkan_backend {
@@ -130,6 +136,89 @@ TEST(VulkanLoaderTest, LoadsOrReportsMissingLoader) {
     EXPECT_NE(loader.vkCreateInstance, nullptr);
     EXPECT_GE(loader.ApiVersion(), VK_API_VERSION_1_0);
   }
+}
+
+namespace {
+
+struct TempDirectoryCleanup {
+  std::filesystem::path path;
+  ~TempDirectoryCleanup() {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+};
+
+}  // namespace
+
+TEST(VulkanPipelineCacheTest, SaveReloadCorruptAndUnwritable) {
+  VulkanLoader& loader = VulkanLoader::Get();
+  if (!loader.Loaded()) GTEST_SKIP() << loader.Error();
+  {
+    Instance instance(/*enable_validation=*/false);
+    if (EnumerateComputeDevices(instance).empty()) {
+      GTEST_SKIP() << "No Vulkan 1.3 device.";
+    }
+  }
+  const uint64_t stamp = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("lc0_vulkan_pipeline_cache_test_" + std::to_string(stamp));
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::create_directories(dir, error))
+      << error.message();
+  TempDirectoryCleanup cleanup{dir};
+
+  VulkanContext& context = VulkanContext::Get(0);
+  context.GetPipeline(KernelId::kExpandPlanes, 0);
+
+  const std::filesystem::path cache_path = dir / "pipeline_cache.bin";
+  context.SavePipelineCache(cache_path.string());
+  ASSERT_TRUE(std::filesystem::exists(cache_path));
+  const uint64_t cache_size = std::filesystem::file_size(cache_path);
+  EXPECT_GT(cache_size, 0u);
+  EXPECT_LE(cache_size, kMaxPipelineCacheFileSize);
+  // Saving to an existing destination replaces it.
+  context.SavePipelineCache(cache_path.string());
+  ASSERT_TRUE(std::filesystem::exists(cache_path));
+  EXPECT_EQ(std::filesystem::file_size(cache_path), cache_size);
+  EXPECT_NO_THROW(context.LoadPipelineCache(cache_path.string()));
+  EXPECT_FALSE(context.IsPoisoned());
+  EXPECT_NO_THROW(context.GetPipeline(KernelId::kExpandPlanes, 0));
+
+  const std::filesystem::path corrupt_path = dir / "corrupt.bin";
+  {
+    std::ofstream corrupt(corrupt_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(corrupt.good());
+    const char garbage[] = "not a Vulkan pipeline cache";
+    corrupt.write(garbage, sizeof(garbage) - 1);
+  }
+  EXPECT_NO_THROW(context.LoadPipelineCache(corrupt_path.string()));
+  EXPECT_FALSE(context.IsPoisoned());
+  EXPECT_NO_THROW(context.GetPipeline(KernelId::kExpandPlanes, 0));
+
+  const std::filesystem::path oversized_path = dir / "oversized.bin";
+  {
+    std::ofstream oversized(oversized_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(oversized.good());
+  }
+  std::filesystem::resize_file(oversized_path, kMaxPipelineCacheFileSize + 1,
+                               error);
+  ASSERT_FALSE(error) << error.message();
+  EXPECT_NO_THROW(context.LoadPipelineCache(oversized_path.string()));
+  EXPECT_FALSE(context.IsPoisoned());
+
+  const std::filesystem::path blocker = dir / "blocker";
+  {
+    std::ofstream blocker_file(blocker, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(blocker_file.good());
+  }
+  const std::filesystem::path unwritable = blocker / "cache.bin";
+  EXPECT_NO_THROW(context.SavePipelineCache(unwritable.string()));
+  EXPECT_FALSE(std::filesystem::exists(unwritable));
+  const std::filesystem::path missing_parent = dir / "missing" / "cache.bin";
+  EXPECT_NO_THROW(context.SavePipelineCache(missing_parent.string()));
+  EXPECT_FALSE(std::filesystem::exists(missing_parent));
 }
 
 TEST(VulkanLoaderTest, MissingLibraryFailsCleanly) {

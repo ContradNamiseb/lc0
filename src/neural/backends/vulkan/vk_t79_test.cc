@@ -393,7 +393,7 @@ TEST(T79KernelInfoTest, MatchesShaderMetadata) {
   const ShaderInfo& se = GetShaderInfo(KernelId::kSeUnit);
   EXPECT_STREQ(se.name, "se_unit");
   EXPECT_EQ(se.local_size_x, 128u);
-  EXPECT_EQ(se.shared_bytes, 14336u);
+  EXPECT_EQ(se.shared_bytes, 14720u);
   EXPECT_EQ(se.binding_count, 7u);
   EXPECT_TRUE(se.uses_subgroups);
   EXPECT_EQ(sizeof(PolicyAttnQkPush), 12u);

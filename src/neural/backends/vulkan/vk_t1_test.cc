@@ -2254,6 +2254,32 @@ TEST(T1NetworkTest, OptionsRejectedAndAllRead) {
     EXPECT_NE(network.get(), nullptr);
     EXPECT_NO_THROW(zero_sg.CheckAllOptionsRead("vulkan"));
   }
+  {
+    OptionsDict auto_sg;
+    auto_sg.Set<int>("max_batch", 4);
+    auto_sg.Set<int>("min_batch", 1);
+    auto_sg.Set<int>("opt_batch", 1);
+    auto network = MakeVulkanNetworkFp16(weights, auto_sg);
+    ASSERT_NE(network.get(), nullptr);
+    VulkanNetwork* vk_network = static_cast<VulkanNetwork*>(network.get());
+    EXPECT_TRUE(IsSupportedSubgroupSize(vk_network->SubgroupSize()));
+    VulkanContext& context = VulkanContext::Get(0);
+    const Device& device = context.DeviceInfo();
+    const bool fixed_16 =
+        device.MinSubgroupSize() == 16 && device.MaxSubgroupSize() == 16;
+    const bool pin_16 =
+        device.HasSubgroupSizeControl() &&
+        (device.RequiredSubgroupSizeStages() & VK_SHADER_STAGE_COMPUTE_BIT) !=
+            0 &&
+        device.MinSubgroupSize() <= 16 && 16 <= device.MaxSubgroupSize();
+    const bool subgroups_fit =
+        device.MaxComputeWorkgroupSubgroups() == 0 ||
+        16u * device.MaxComputeWorkgroupSubgroups() >= 128u;
+    if ((fixed_16 || pin_16) && subgroups_fit) {
+      EXPECT_EQ(vk_network->SubgroupSize(), 16u);
+    }
+    EXPECT_NO_THROW(auto_sg.CheckAllOptionsRead("vulkan"));
+  }
   for (int opt = 1; opt <= 7; ++opt) {
     OptionsDict small_opt;
     small_opt.Set<int>("max_batch", 16);
