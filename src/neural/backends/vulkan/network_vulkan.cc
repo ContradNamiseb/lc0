@@ -178,7 +178,13 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     // (required SG=8 is dramatically faster than SG=32 on Iris Xe). Fixed
     // subgroup-size devices succeed on their fixed size and return 0.
     bool resolved = false;
+    const uint32_t max_subgroups =
+        context_->DeviceInfo().MaxComputeWorkgroupSubgroups();
     for (uint32_t candidate : {8u, 16u, 32u}) {
+      if (max_subgroups != 0 &&
+          static_cast<uint64_t>(candidate) * max_subgroups < 128u) {
+        continue;
+      }
       try {
         required_subgroup_size_ = context_->ResolveSubgroupSize(candidate);
         subgroup_size_ = candidate;
@@ -322,8 +328,8 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     return tensor;
   };
   const auto row_bytes = [&tokens](uint64_t rows_per_board, uint64_t channels) {
-    return CheckedMul(CheckedMul(tokens, rows_per_board), channels) *
-           sizeof(uint16_t);
+    return CheckedMul(CheckedMul(CheckedMul(tokens, rows_per_board), channels),
+                      sizeof(uint16_t));
   };
   if (attention_body_) {
     const uint64_t prob_bytes =

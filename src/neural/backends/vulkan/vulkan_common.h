@@ -1425,6 +1425,12 @@ class Pipeline {
             "require_full_subgroups.");
       }
     }
+    const bool fixed_subgroup_device =
+        device.MinSubgroupSize() != 0 &&
+        device.MinSubgroupSize() == device.MaxSubgroupSize();
+    const bool use_fixed_full_subgroups =
+        required_subgroup_size == 0 && require_full_subgroups &&
+        fixed_subgroup_device && device.HasComputeFullSubgroups();
     VkSpecializationInfo specialization_info{};
     specialization_info.mapEntryCount =
         static_cast<uint32_t>(specialization.size());
@@ -1452,6 +1458,11 @@ class Pipeline {
         stage.flags |=
             VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
       }
+    } else if (use_fixed_full_subgroups) {
+      // Fixed-size devices cannot pin a required subgroup size; request full
+      // subgroups explicitly when the shader workgroup is a multiple of the
+      // fixed size and the feature is available.
+      stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
     VkComputePipelineCreateInfo info{};

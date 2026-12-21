@@ -225,18 +225,29 @@ void ExpectCloseVectors(const std::vector<float>& actual,
                            << " limit " << limit << " (worst abs " << max_abs
                            << " at " << worst << ")";
   }
-  EXPECT_LT(max_abs, std::numeric_limits<float>::infinity()) << label;
 }
 
 void DumpBytesIfRequested(const std::string& name, const void* data,
                           size_t bytes) {
   const char* dir = std::getenv("VK_T1_DUMP_DIR");
   if (dir == nullptr || *dir == '\0') return;
+  if (name.empty() || name.find('/') != std::string::npos ||
+      name.find('\\') != std::string::npos ||
+      name.find("..") != std::string::npos) {
+    ADD_FAILURE() << "invalid VK_T1_DUMP_DIR tensor name: " << name;
+    return;
+  }
   const std::string path = std::string(dir) + "/" + name + ".bin";
   std::ofstream file(path, std::ios::binary);
-  if (!file) return;
+  if (!file) {
+    ADD_FAILURE() << "cannot open VK_T1_DUMP_DIR file: " << path;
+    return;
+  }
   file.write(static_cast<const char*>(data),
              static_cast<std::streamsize>(bytes));
+  if (!file) {
+    ADD_FAILURE() << "failed writing VK_T1_DUMP_DIR file: " << path;
+  }
 }
 
 template <typename T>
@@ -394,9 +405,13 @@ TEST(T1InputPreprocessAttnTest, MatchesCpuAtBatches) {
         }
       }
     }
-    DumpVectorIfRequested<float>(
-        "preprocess_in_planes_" + std::to_string(batch), planes);
-    DumpVectorIfRequested<float>("preprocess_out_" + std::to_string(batch),
+    DumpVectorIfRequested<float>("preprocess_in_planes_" +
+                                     std::to_string(batch) + "_sg" +
+                                     std::to_string(runner.SubgroupSize()),
+                                 planes);
+    DumpVectorIfRequested<float>("preprocess_out_" + std::to_string(batch) +
+                                     "_sg" +
+                                     std::to_string(runner.SubgroupSize()),
                                  out);
     ExpectCloseVectors(
         out, expected, 1e-3f, 1e-3f,
@@ -547,12 +562,17 @@ void RunLayernormTest(const LayernormParams& p, uint64_t rng_base,
   WriteVector(arena, t_gamma, gamma);
   WriteVector(arena, t_beta, beta);
   LayerArenas arenas{arena, arena, arena};
-  LayernormLayer layer(
-      t_bias, t_gamma, t_beta, static_cast<int>(c),
-      static_cast<ActivationFunction>(p.act == 0   ? ACTIVATION_NONE
-                                      : p.act == 5 ? ACTIVATION_SWISH
-                                                   : ACTIVATION_NONE),
-      p.has_skip, p.has_bias, p.eps, p.alpha);
+  ActivationFunction act = ACTIVATION_NONE;
+  if (p.act == 0u) {
+    act = ACTIVATION_NONE;
+  } else if (p.act == 5u) {
+    act = ACTIVATION_SWISH;
+  } else {
+    ADD_FAILURE() << "unsupported test activation " << p.act;
+    return;
+  }
+  LayernormLayer layer(t_bias, t_gamma, t_beta, static_cast<int>(c), act,
+                       p.has_skip, p.has_bias, p.eps, p.alpha);
   runner.RunRecorded([&](CommandRecorder& rec) {
     layer.Eval(rec, arenas, static_cast<int>(rows), t_x, t_skip, t_y,
                runner.SubgroupSize());
@@ -564,7 +584,8 @@ void RunLayernormTest(const LayernormParams& p, uint64_t rng_base,
       RunLayernormCpu(x, skip, bias, gamma, beta, p);
   DumpVectorIfRequested<float>("layernorm_out_rows" + std::to_string(rows) +
                                    "_c" + std::to_string(c) + "_act" +
-                                   std::to_string(p.act),
+                                   std::to_string(p.act) + "_sg" +
+                                   std::to_string(runner.SubgroupSize()),
                                out);
   ExpectCloseVectors(out, expected, 3e-3f, 2e-3f,
                      ("layernorm rows=" + std::to_string(rows) + " c=" +
@@ -591,6 +612,7 @@ TEST(T1LayernormTest, MatchesCpuAtBatches) {
         static_cast<uint32_t>(batch), 2048, 5, false, true, 1e-3f, 1.0f};
     RunLayernormTest(smol2048, 0x1a05ULL + batch * 7);
   }
+  uint32_t tested = 0;
   for (uint32_t sg : {8u, 16u, 32u}) {
     VulkanContext& context = VulkanContext::Get(0);
     try {
@@ -600,7 +622,19 @@ TEST(T1LayernormTest, MatchesCpuAtBatches) {
     }
     LayernormParams smol256{1, 256, 5, false, true, 1e-3f, 1.0f};
     RunLayernormTest(smol256, 0x1a06ULL + sg, sg);
+    LayernormParams encoder{64,
+                            256,
+                            0,
+                            true,
+                            true,
+                            1e-6f,
+                            static_cast<float>(std::pow(20.0, -0.25))};
+    RunLayernormTest(encoder, 0x1a16ULL + sg, sg);
+    LayernormParams smol2048{1, 2048, 5, false, true, 1e-3f, 1.0f};
+    RunLayernormTest(smol2048, 0x1a26ULL + sg, sg);
+    tested++;
   }
+  EXPECT_GT(tested, 0u);
 }
 
 TEST(T1LayernormTest, VarianceInfGuardKeepsOutputFinite) {
@@ -647,6 +681,11 @@ TEST(T1LayernormTest, VarianceInfGuardKeepsOutputFinite) {
   }
 }
 
+float SafeLogitCpu(float x) {
+  if (std::isnan(x)) return -131008.0f;
+  return std::clamp(x, -131008.0f, 131008.0f);
+}
+
 void RunAttnQkSoftmaxBatch(int batch, bool with_bias,
                            uint32_t requested_sg = 0) {
   const uint32_t heads = 8;
@@ -681,10 +720,6 @@ void RunAttnQkSoftmaxBatch(int batch, bool with_bias,
   const std::vector<float> bias = DecodeHalves(bias_h);
   const float scale = 1.0f / std::sqrt(static_cast<float>(depth));
   std::vector<float> expected(prob_count);
-  const auto safe_logit = [](float x) {
-    if (!(x == x)) return -131008.0f;
-    return std::clamp(x, -131008.0f, 131008.0f);
-  };
   for (int n = 0; n < batch; ++n) {
     for (uint32_t h = 0; h < heads; ++h) {
       const size_t bhn = static_cast<size_t>(n) * heads + h;
@@ -700,7 +735,7 @@ void RunAttnQkSoftmaxBatch(int batch, bool with_bias,
           if (with_bias) {
             a += bias[(bhn * 64 + s) * 64 + j];
           }
-          a = safe_logit(a);
+          a = SafeLogitCpu(a);
           logits[j] = a;
           mx = std::max(mx, a);
         }
@@ -715,9 +750,10 @@ void RunAttnQkSoftmaxBatch(int batch, bool with_bias,
       }
     }
   }
-  DumpVectorIfRequested<float>(
-      "attn_qk_p_" + std::to_string(batch) + (with_bias ? "_bias" : "_nobias"),
-      out);
+  DumpVectorIfRequested<float>("attn_qk_p_" + std::to_string(batch) +
+                                   (with_bias ? "_bias" : "_nobias") + "_sg" +
+                                   std::to_string(runner.SubgroupSize()),
+                               out);
   ExpectCloseVectors(out, expected, 4e-3f, 2e-3f,
                      ("attn_qk_softmax batch=" + std::to_string(batch) +
                       " bias=" + (with_bias ? "1" : "0") +
@@ -839,46 +875,67 @@ TEST(T1AttnAvTest, MatchesCpuAtBatches) {
         }
       }
     }
-    DumpVectorIfRequested<float>("attn_av_out_" + std::to_string(batch), out);
+    DumpVectorIfRequested<float>("attn_av_out_" + std::to_string(batch) +
+                                     "_sg" +
+                                     std::to_string(runner.SubgroupSize()),
+                                 out);
     ExpectCloseVectors(out, expected, 4e-3f, 2e-3f,
                        ("attn_av batch=" + std::to_string(batch)).c_str());
   }
 }
 
+void RunSoftmax64Rows(int rows, uint32_t requested_sg, uint64_t rng_base) {
+  uint64_t rng = rng_base;
+  std::vector<float> x(static_cast<size_t>(rows) * 64);
+  for (float& v : x) v = RandFloat(&rng, -4.0f, 4.0f);
+  const uint64_t bytes = x.size() * sizeof(float);
+  GpuRunner runner(PlanCapacity({bytes, bytes}), requested_sg);
+  Arena& arena = runner.Data();
+  Tensor t_x = runner.Allocate(bytes);
+  Tensor t_y = runner.Allocate(bytes);
+  WriteVector(arena, t_x, x);
+  LayerArenas arenas{arena, arena, arena};
+  Softmax64Layer layer;
+  runner.RunRecorded([&](CommandRecorder& rec) {
+    layer.Eval(rec, arenas, rows, t_x, t_y, runner.SubgroupSize());
+  });
+  const std::vector<float> out = ReadVector<float>(arena, t_y);
+  std::vector<float> expected(x.size());
+  for (int r = 0; r < rows; ++r) {
+    const float* row = &x[static_cast<size_t>(r) * 64];
+    float mx = row[0];
+    for (int j = 1; j < 64; ++j) mx = std::max(mx, row[j]);
+    float sum = 0.0f;
+    for (int j = 0; j < 64; ++j) {
+      expected[static_cast<size_t>(r) * 64 + j] = std::exp(row[j] - mx);
+      sum += expected[static_cast<size_t>(r) * 64 + j];
+    }
+    for (int j = 0; j < 64; ++j) {
+      expected[static_cast<size_t>(r) * 64 + j] /= sum;
+    }
+  }
+  ExpectCloseVectors(out, expected, 1e-5f, 1e-5f,
+                     ("softmax64 rows=" + std::to_string(rows) +
+                      " sg=" + std::to_string(runner.SubgroupSize()))
+                         .c_str());
+}
+
 TEST(T1Softmax64Test, MatchesCpuAtRows) {
   for (int rows : {1, 3, 7, 16, 256}) {
-    uint64_t rng = 0x1a0aULL + rows;
-    std::vector<float> x(static_cast<size_t>(rows) * 64);
-    for (float& v : x) v = RandFloat(&rng, -4.0f, 4.0f);
-    const uint64_t bytes = x.size() * sizeof(float);
-    GpuRunner runner(PlanCapacity({bytes, bytes}));
-    Arena& arena = runner.Data();
-    Tensor t_x = runner.Allocate(bytes);
-    Tensor t_y = runner.Allocate(bytes);
-    WriteVector(arena, t_x, x);
-    LayerArenas arenas{arena, arena, arena};
-    Softmax64Layer layer;
-    runner.RunRecorded([&](CommandRecorder& rec) {
-      layer.Eval(rec, arenas, rows, t_x, t_y, runner.SubgroupSize());
-    });
-    const std::vector<float> out = ReadVector<float>(arena, t_y);
-    std::vector<float> expected(x.size());
-    for (int r = 0; r < rows; ++r) {
-      const float* row = &x[static_cast<size_t>(r) * 64];
-      float mx = row[0];
-      for (int j = 1; j < 64; ++j) mx = std::max(mx, row[j]);
-      float sum = 0.0f;
-      for (int j = 0; j < 64; ++j) {
-        expected[static_cast<size_t>(r) * 64 + j] = std::exp(row[j] - mx);
-        sum += expected[static_cast<size_t>(r) * 64 + j];
-      }
-      for (int j = 0; j < 64; ++j) {
-        expected[static_cast<size_t>(r) * 64 + j] /= sum;
-      }
-    }
-    ExpectCloseVectors(out, expected, 1e-5f, 1e-5f,
-                       ("softmax64 rows=" + std::to_string(rows)).c_str());
+    RunSoftmax64Rows(rows, 0, 0x1a0aULL + rows);
   }
+  uint32_t tested = 0;
+  for (uint32_t sg : {8u, 16u, 32u}) {
+    VulkanContext& context = VulkanContext::Get(0);
+    try {
+      context.ResolveSubgroupSize(sg);
+    } catch (const Exception&) {
+      continue;
+    }
+    RunSoftmax64Rows(16, sg, 0x1a1aULL + sg);
+    tested++;
+  }
+  EXPECT_GT(tested, 0u);
 }
 
 // ---- Smolgen chain and encoder block unit tests ----
@@ -1045,7 +1102,10 @@ TEST(T1SmolgenChainTest, MatchesCpuAtBatches) {
     const std::vector<float> expected =
         MatmulCpu(ln2_ref, global_w, {}, batch * head_count,
                   output_channels / head_count, global_outputs, false, 0);
-    DumpVectorIfRequested<float>("smolgen_bias_" + std::to_string(batch), out);
+    DumpVectorIfRequested<float>("smolgen_bias_" + std::to_string(batch) +
+                                     "_sg" +
+                                     std::to_string(runner.SubgroupSize()),
+                                 out);
     ExpectCloseVectors(
         out, expected, 6e-3f, 3e-3f,
         ("smolgen chain batch=" + std::to_string(batch)).c_str());
@@ -1144,6 +1204,7 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
   auto hbytes = [](size_t n) { return n * sizeof(uint16_t); };
   const uint64_t w_compress = hbytes(w.smol_compress_w.size());
   const uint64_t w_dense1 = hbytes(w.smol_dense1_w.size());
+  const uint64_t w_dense2 = hbytes(w.smol_dense2_w.size());
   const uint64_t w_global = hbytes(w.smol_global_w.size());
   const uint64_t w_qkv = hbytes(w.qkv_w.size());
   const uint64_t w_dense = hbytes(w.dense_w.size());
@@ -1157,7 +1218,7 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
                     fbytes(smol_hidden),
                     fbytes(smol_hidden),
                     fbytes(smol_hidden),
-                    w_dense1,
+                    w_dense2,
                     fbytes(smol_outputs),
                     fbytes(smol_outputs),
                     fbytes(smol_outputs),
@@ -1191,7 +1252,7 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
   tw.smolgen.dense1_b = runner.Allocate(fbytes(smol_hidden));
   tw.smolgen.ln1_gamma = runner.Allocate(fbytes(smol_hidden));
   tw.smolgen.ln1_beta = runner.Allocate(fbytes(smol_hidden));
-  tw.smolgen.dense2_w = runner.Allocate(w_dense1);
+  tw.smolgen.dense2_w = runner.Allocate(w_dense2);
   tw.smolgen.dense2_b = runner.Allocate(fbytes(smol_outputs));
   tw.smolgen.ln2_gamma = runner.Allocate(fbytes(smol_outputs));
   tw.smolgen.ln2_beta = runner.Allocate(fbytes(smol_outputs));
@@ -1255,7 +1316,8 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
                t_bias, t_smol_a, t_smol_b, runner.SubgroupSize());
   });
   const std::vector<float> out = DecodeHalves(ReadHalves(arena, t_x));
-  DumpVectorIfRequested<float>("encoder_block_out", out);
+  DumpVectorIfRequested<float>(
+      "encoder_block_out_sg" + std::to_string(runner.SubgroupSize()), out);
 
   // CPU reference.
   const std::vector<float> compressed = MatmulCpu(
@@ -1294,7 +1356,7 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
                    h * depth];
           float a =
               DotCpu(qrow, krow, depth) * scale + bias[(bhn * 64 + s) * 64 + j];
-          a = std::clamp(a, -131008.0f, 131008.0f);
+          a = SafeLogitCpu(a);
           logits[j] = a;
           mx = std::max(mx, a);
         }
@@ -1847,12 +1909,15 @@ TEST(T1ValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
 TEST(T1FormatTest, RejectsUnsupportedFormats) {
   const auto expect_format_error = [](WeightsFile net,
                                       const std::string& needle) {
-    const OptionsDict options;
+    OptionsDict options;
+    options.Set<int>("gpu", 999);
     try {
       MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
       FAIL() << "Expected format rejection: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
+          << e.what();
+      EXPECT_EQ(std::string(e.what()).find("Invalid GPU Id"), std::string::npos)
           << e.what();
     }
   };
@@ -1977,6 +2042,46 @@ TEST(T1NetworkTest, ForkInt8Rejected) {
   const WeightsFile weights = LoadWeightsFromFile(path);
   EXPECT_EQ(weights.format().network_format().policy(),
             pblczero::NetworkFormat::POLICY_ATTENTION);
+  const auto is_int8 = [](const pblczero::Weights::Layer& layer) {
+    return static_cast<int>(layer.encoding()) == 5;
+  };
+  const pblczero::Weights& raw = weights.weights();
+  bool has_encoding5 = is_int8(raw.ip_emb_w()) || is_int8(raw.ip_emb_b()) ||
+                       is_int8(raw.ip_mult_gate()) ||
+                       is_int8(raw.ip_add_gate()) || is_int8(raw.smolgen_w()) ||
+                       is_int8(raw.ip_pol_w()) || is_int8(raw.ip_pol_b()) ||
+                       is_int8(raw.ip2_pol_w()) || is_int8(raw.ip2_pol_b()) ||
+                       is_int8(raw.ip3_pol_w()) || is_int8(raw.ip3_pol_b()) ||
+                       is_int8(raw.ip4_pol_w()) || is_int8(raw.ip_val_w()) ||
+                       is_int8(raw.ip_val_b()) || is_int8(raw.ip1_val_w()) ||
+                       is_int8(raw.ip1_val_b()) || is_int8(raw.ip2_val_w()) ||
+                       is_int8(raw.ip2_val_b()) || is_int8(raw.ip_mov_w()) ||
+                       is_int8(raw.ip_mov_b()) || is_int8(raw.ip1_mov_w()) ||
+                       is_int8(raw.ip1_mov_b()) || is_int8(raw.ip2_mov_w()) ||
+                       is_int8(raw.ip2_mov_b());
+  for (const auto& enc : raw.encoder()) {
+    const auto& mha = enc.mha();
+    has_encoding5 = has_encoding5 || is_int8(mha.q_w()) || is_int8(mha.q_b()) ||
+                    is_int8(mha.k_w()) || is_int8(mha.k_b()) ||
+                    is_int8(mha.v_w()) || is_int8(mha.v_b()) ||
+                    is_int8(mha.dense_w()) || is_int8(mha.dense_b()) ||
+                    is_int8(enc.ln1_gammas()) || is_int8(enc.ln1_betas()) ||
+                    is_int8(enc.ln2_gammas()) || is_int8(enc.ln2_betas());
+    const auto& ffn = enc.ffn();
+    has_encoding5 = has_encoding5 || is_int8(ffn.dense1_w()) ||
+                    is_int8(ffn.dense1_b()) || is_int8(ffn.dense2_w()) ||
+                    is_int8(ffn.dense2_b());
+    if (mha.has_smolgen()) {
+      const auto& smol = mha.smolgen();
+      has_encoding5 = has_encoding5 || is_int8(smol.compress()) ||
+                      is_int8(smol.dense1_w()) || is_int8(smol.dense1_b()) ||
+                      is_int8(smol.ln1_gammas()) || is_int8(smol.ln1_betas()) ||
+                      is_int8(smol.dense2_w()) || is_int8(smol.dense2_b()) ||
+                      is_int8(smol.ln2_gammas()) || is_int8(smol.ln2_betas());
+    }
+  }
+  EXPECT_TRUE(has_encoding5)
+      << "Fork T1 INT8 file has no encoding=5 layer to reject";
   bool raw_rejected = false;
   try {
     ValidateT1Weights(weights.weights());

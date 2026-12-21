@@ -33,8 +33,7 @@
 // pairs; host requires local_size_x=128 and SG in {8,16,32}; grid.x =
 // ceil(NB / (128/SG)).
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
-//          -o built/heads_wdl_mlh.spv heads_wdl_mlh.comp
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute -o built/heads_wdl_mlh.spv heads_wdl_mlh.comp
 #version 450
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable

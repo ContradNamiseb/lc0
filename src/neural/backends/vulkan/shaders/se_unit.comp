@@ -38,8 +38,7 @@
 // Shared bytes MAXC=192, MAXK=32, MAXSUB=16: 14336 B (< 32768).
 // Runtime push (20 bytes): uint NB, C, SEK, ACT, FLAGS (bit0 add skip).
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -DMAXC=192 -DMAXK=32 \
-//          -DMAXSUB=16 -o built/se_unit.spv se_unit.comp
+// Build: glslc --target-env=vulkan1.3 -O -I . -DMAXC=192 -DMAXK=32 -DMAXSUB=16 -o built/se_unit.spv se_unit.comp
 #version 450
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable

@@ -31,8 +31,7 @@
 // (16 bytes). TOTAL is a multiple of 8; NROW must be a multiple of 8 for
 // modes 1/3. Host binds valid buffers for all 4 bindings (unused B/CB alias A).
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
-//          -o built/residual_act.spv residual_act.comp
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute -o built/residual_act.spv residual_act.comp
 #version 450
 #include "lc0_common.glsl"
 

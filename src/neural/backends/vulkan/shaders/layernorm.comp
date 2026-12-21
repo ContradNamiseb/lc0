@@ -94,7 +94,9 @@ V8 load_v(const uint rowBase, const uint cv) {
 }
 
 void main() {
-  if ((pc.C & 7u) != 0u) return;  // workgroup-uniform contract guard
+  if (pc.C == 0u || (pc.C & 7u) != 0u) {
+    return;  // workgroup-uniform contract guard
+  }
   const uint SG = gl_SubgroupSize;
   const uint lane = gl_SubgroupInvocationID;
   const uint nsub = gl_WorkGroupSize.x / SG;
@@ -124,7 +126,6 @@ void main() {
   const bool stats_ok = (mean >= -1.0e30f) && (mean <= 1.0e30f) &&
                         (raw_var >= 0.0f) && (raw_var <= 1.0e30f);
   const float den = stats_ok ? 1.0f / sqrt(raw_var + pc.EPS) : 0.0f;
-  const float center = stats_ok ? mean : 0.0f;
 
   // Pass 3: normalise, affine, store as fp16 pairs.
   for (uint cv = lane; cv < cvn; cv += SG) {
@@ -134,8 +135,8 @@ void main() {
     const vec4 g1 = vec4(g_el[c + 4u], g_el[c + 5u], g_el[c + 6u], g_el[c + 7u]);
     const vec4 b0 = vec4(b_el[c], b_el[c + 1u], b_el[c + 2u], b_el[c + 3u]);
     const vec4 b1 = vec4(b_el[c + 4u], b_el[c + 5u], b_el[c + 6u], b_el[c + 7u]);
-    const vec4 o0 = b0 + g0 * ((v.a - center) * den);
-    const vec4 o1 = b1 + g1 * ((v.b - center) * den);
+    const vec4 o0 = stats_ok ? b0 + g0 * ((v.a - mean) * den) : b0;
+    const vec4 o1 = stats_ok ? b1 + g1 * ((v.b - mean) * den) : b1;
     const uint outBase = rowBase + cv * 4u;
     y_el[outBase + 0u] = packHalf2x16Clamped(o0.xy);
     y_el[outBase + 1u] = packHalf2x16Clamped(o0.zw);

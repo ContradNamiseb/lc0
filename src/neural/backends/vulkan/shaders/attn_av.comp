@@ -116,7 +116,9 @@ void main() {
         }
       }
     }
-    barrier();                                    // (2) everybody finished reading the tile
+    if (t0 + RT < 64u) {
+      barrier();                                  // (2) finished reading before reuse
+    }
   }
 
   if (live) {

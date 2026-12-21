@@ -337,8 +337,15 @@ void LayernormLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   if (has_bias_) RequireBytes(bias_, channel_bytes, "layernorm bias");
   RequireBytes(gamma_, channel_bytes, "layernorm gamma");
   RequireBytes(beta_, channel_bytes, "layernorm beta");
-  if (output.offset == input.offset ||
-      (has_skip_ && output.offset == skip.offset)) {
+  const auto overlaps = [](Tensor a, Tensor b) {
+    const uint64_t a_end =
+        static_cast<uint64_t>(a.offset) + static_cast<uint64_t>(a.bytes);
+    const uint64_t b_end =
+        static_cast<uint64_t>(b.offset) + static_cast<uint64_t>(b.bytes);
+    return static_cast<uint64_t>(a.offset) < b_end &&
+           static_cast<uint64_t>(b.offset) < a_end;
+  };
+  if (overlaps(output, input) || (has_skip_ && overlaps(output, skip))) {
     throw Exception("Vulkan layernorm output must not alias input/skip.");
   }
   const uint32_t nsub = 128u / subgroup_size;

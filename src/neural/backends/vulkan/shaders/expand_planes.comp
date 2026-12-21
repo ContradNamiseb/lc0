@@ -34,8 +34,7 @@
 // Grid: LAYOUT 0 -> ceil(N*112*64 / (2*256)) = ceil(N*14);
 //       LAYOUT 1 -> ceil(N*64*(CPAD/2) / 256).
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
-//          -o built/expand_planes.spv expand_planes.comp
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute -o built/expand_planes.spv expand_planes.comp
 #version 450
 #include "lc0_common.glsl"
 
