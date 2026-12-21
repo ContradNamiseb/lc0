@@ -39,8 +39,9 @@
 //   generated); partials are combined once at the end (REDUCE_MODE 1: one
 //   shared-memory transpose round = 18432 B; 0: subgroupAdd, 0 shared bytes;
 //   this build uses REDUCE_MODE=0).
-//   Grid: x = ceil(M/TM), y = ceil(NLOG / ((128/SG)*TN)); with required SG=32,
-//   TN=8 -> 32 columns per workgroup. ROWS_PER_W: 0 = one W for all rows; else
+//   Grid: x = ceil(M/TM), y = ceil(NLOG / ((128/SG)*TN)); with SG=32,
+//   TN=8 -> 32 columns per workgroup (with SG=8 -> 128 columns). ROWS_PER_W:
+//   0 = one W for all rows; else
 //   W is [M/ROWS_PER_W][NLOG][KPAD].
 //   TM/TN are compile-time structural defines (this build: TM=2, TN=8).
 //

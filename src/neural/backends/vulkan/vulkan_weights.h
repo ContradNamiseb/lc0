@@ -34,6 +34,8 @@ namespace vulkan_backend {
 // LINEAR16 net. Throws lczero::Exception with a specific message.
 void ValidateT74Weights(const pblczero::Weights& weights);
 void ValidateFoldedT74Weights(const MultiHeadWeights& weights);
+void ValidateT79Weights(const pblczero::Weights& weights);
+void ValidateFoldedT79Weights(const MultiHeadWeights& weights);
 void ValidateExpectedElements(const std::string& name, int64_t got,
                               int64_t expected);
 
@@ -83,11 +85,51 @@ struct T74WeightBlob {
   uint32_t se_hidden = 0;
 };
 
+struct T79WeightTensors {
+  Tensor input_w;
+  Tensor input_b;
+  std::vector<ResidualWeightTensors> residual;
+  Tensor policy_embed_w;
+  Tensor policy_embed_b;
+  Tensor policy_q_w;
+  Tensor policy_q_b;
+  Tensor policy_k_w;
+  Tensor policy_k_b;
+  Tensor policy_ppo_w;
+  Tensor policy_idx;
+  Tensor value_w;
+  Tensor value_b;
+  Tensor ip1_val_w;
+  Tensor ip1_val_b;
+  Tensor ip2_val_w;
+  Tensor ip2_val_b;
+  Tensor moves_w;
+  Tensor moves_b;
+  Tensor ip1_mov_w;
+  Tensor ip1_mov_b;
+  Tensor ip2_mov_w;
+  Tensor ip2_mov_b;
+};
+
+struct T79WeightBlob {
+  T79WeightTensors tensors;
+  std::vector<std::byte> bytes;
+  uint64_t bytes_used = 0;
+  uint32_t residual_channels = 0;
+  uint32_t policy_d_model = 0;
+  uint32_t value_channels = 0;
+  uint32_t moves_channels = 0;
+  uint32_t hidden_channels = 0;
+  uint32_t se_hidden = 0;
+};
+
 // Repacks/repairs the T74 weights into fp16 packed words and fp32 biases,
 // assigning 64-byte-aligned offsets through a BumpAllocator whose max_range is
 // capped at max_range (strictly < 1 GiB). bytes_used == blob.bytes.size() <=
 // max_range.
 T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
+                                uint64_t max_range, uint64_t alignment = 64);
+T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64);
 
 }  // namespace vulkan_backend

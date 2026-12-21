@@ -23,6 +23,8 @@
 #include "expand_planes_spv.h"
 #include "gemm_f16_tiled_spv.h"
 #include "heads_wdl_mlh_spv.h"
+#include "policy_attn_qk_spv.h"
 #include "policy_map_spv.h"
+#include "promotion_logits_spv.h"
 #include "residual_act_spv.h"
 #include "se_unit_spv.h"

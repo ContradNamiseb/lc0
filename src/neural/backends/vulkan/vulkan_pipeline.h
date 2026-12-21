@@ -33,6 +33,8 @@ enum class KernelId : uint32_t {
   kSeUnit,
   kGemmF16Tiled,
   kResidualAct,
+  kPolicyAttnQk,
+  kPromotionLogits,
   kPolicyMap,
   kHeadsWdlMlh,
   kCount,

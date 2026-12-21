@@ -37,6 +37,8 @@ vulkan_shaders = [
   ['se_unit', ['-DMAXC=192', '-DMAXK=32', '-DMAXSUB=16'], 'kSeUnitSpv'],
   ['gemm_f16_tiled', ['-DTM=2', '-DTN=8', '-DREDUCE_MODE=0'], 'kGemmF16TiledSpv'],
   ['residual_act', [], 'kResidualActSpv'],
+  ['policy_attn_qk', [], 'kPolicyAttnQkSpv'],
+  ['promotion_logits', [], 'kPromotionLogitsSpv'],
   ['policy_map', [], 'kPolicyMapSpv'],
   ['heads_wdl_mlh', [], 'kHeadsWdlMlhSpv'],
 ]

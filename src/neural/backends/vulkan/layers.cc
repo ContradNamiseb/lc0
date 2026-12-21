@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 
 #include "neural/tables/activation_function.h"
@@ -149,13 +150,15 @@ void SeUnitLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 }
 
 GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
-                     ActivationFunction activation)
+                     ActivationFunction activation, int output_pitch)
     : weights_(weights),
       bias_(bias),
       k_dim_(k_dim),
       n_dim_(n_dim),
+      output_pitch_(output_pitch == 0 ? n_dim : output_pitch),
       activation_(ActivationId(activation)) {
-  if (k_dim_ <= 0 || (k_dim_ % 8) != 0 || n_dim_ <= 0 || (n_dim_ % 8) != 0) {
+  if (k_dim_ <= 0 || (k_dim_ % 8) != 0 || n_dim_ <= 0 || (n_dim_ % 8) != 0 ||
+      output_pitch_ < n_dim_ || (output_pitch_ % 8) != 0) {
     throw Exception("Vulkan GEMM dimensions must be positive multiples of 8.");
   }
 }
@@ -170,7 +173,7 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   const GemmF16TiledPush push{static_cast<uint32_t>(m),
                               static_cast<uint32_t>(k_dim_),
                               static_cast<uint32_t>(n_dim_),
-                              static_cast<uint32_t>(n_dim_),
+                              static_cast<uint32_t>(output_pitch_),
                               activation_,
                               1u,
                               0u,
@@ -182,8 +185,8 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   recorder.Dispatch(KernelId::kGemmF16Tiled, grid_x, grid_y, 1, push, bindings);
 }
 
-PolicyMapLayer::PolicyMapLayer(Tensor index, int used_size)
-    : index_(index), used_size_(used_size) {
+PolicyMapLayer::PolicyMapLayer(Tensor index, int used_size, bool input_f32)
+    : index_(index), used_size_(used_size), input_f32_(input_f32) {
   if (used_size_ <= 0 || (used_size_ % 8) != 0) {
     throw Exception("Vulkan policy map USED must be a positive multiple of 8.");
   }
@@ -195,13 +198,92 @@ void PolicyMapLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   const uint64_t total =
       CheckedMul(static_cast<uint64_t>(n), static_cast<uint64_t>(used_size_));
   const uint32_t grid = static_cast<uint32_t>(DivUp(total, 256));
-  const PolicyMapPush push{static_cast<uint32_t>(n),
-                           static_cast<uint32_t>(used_size_), 0u,
-                           static_cast<uint32_t>(kNumOutputPolicy)};
+  const PolicyMapPush push{
+      static_cast<uint32_t>(n), static_cast<uint32_t>(used_size_),
+      input_f32_ ? 1u : 0u, static_cast<uint32_t>(kNumOutputPolicy)};
   const std::array<BufferSlice, 3> bindings = {arenas.activations.Slice(input),
                                                arenas.weights.Slice(index_),
                                                arenas.io.Slice(output)};
   recorder.Dispatch(KernelId::kPolicyMap, grid, 1, 1, push, bindings);
+}
+
+PolicyAttnQkLayer::PolicyAttnQkLayer(int dm) : dm_(dm) {
+  if (dm_ <= 0 || (dm_ % 8) != 0) {
+    throw Exception("Vulkan policy attention DM must be a multiple of 8.");
+  }
+}
+
+void PolicyAttnQkLayer::Eval(CommandRecorder& recorder,
+                             const LayerArenas& arenas, int n, Tensor qk,
+                             Tensor logits, float scale) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const std::array<BufferSlice, 2> bindings = {
+      arenas.activations.Slice(qk), arenas.activations.Slice(logits)};
+  const PolicyAttnQkPush push{static_cast<uint32_t>(n),
+                              static_cast<uint32_t>(dm_), scale};
+  recorder.Dispatch(KernelId::kPolicyAttnQk, static_cast<uint32_t>(n), 64, 1,
+                    push, bindings);
+}
+
+PromotionLogitsLayer::PromotionLogitsLayer(int dm) : dm_(dm) {
+  if (dm_ <= 0 || (dm_ % 8) != 0) {
+    throw Exception("Vulkan promotion DM must be a multiple of 8.");
+  }
+}
+
+void PromotionLogitsLayer::Eval(CommandRecorder& recorder,
+                                const LayerArenas& arenas, int n, Tensor qk,
+                                Tensor ppo, Tensor logits) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const std::array<BufferSlice, 3> bindings = {arenas.activations.Slice(logits),
+                                               arenas.activations.Slice(qk),
+                                               arenas.weights.Slice(ppo)};
+  const PromotionLogitsPush push{static_cast<uint32_t>(n),
+                                 static_cast<uint32_t>(dm_)};
+  recorder.Dispatch(KernelId::kPromotionLogits, static_cast<uint32_t>(n), 1, 1,
+                    push, bindings);
+}
+
+PolicyAttentionHeadLayer::PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q,
+                                                   GemmLayer k, Tensor ppo,
+                                                   PolicyMapLayer map, int dm)
+    : embed_(embed),
+      q_(q),
+      k_(k),
+      ppo_(ppo),
+      map_(map),
+      qk_layer_(dm),
+      promo_layer_(dm),
+      dm_(dm) {
+  if (dm_ <= 0 || (dm_ % 8) != 0) {
+    throw Exception("Vulkan policy attention DM must be a multiple of 8.");
+  }
+}
+
+void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
+                                    const LayerArenas& arenas, int n,
+                                    Tensor input, Tensor embed, Tensor qk,
+                                    Tensor logits, Tensor output,
+                                    uint32_t subgroup_size) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const uint64_t rows = CheckedMul(static_cast<uint64_t>(n), 64);
+  const uint64_t k_offset = CheckedMul(static_cast<uint64_t>(dm_), 2);
+  if (k_offset >= qk.bytes) {
+    throw Exception("Vulkan policy QK tensor is too small.");
+  }
+  const Tensor q_slice{qk.offset, qk.bytes};
+  const Tensor k_slice{static_cast<uint32_t>(qk.offset + k_offset),
+                       static_cast<uint32_t>(qk.bytes - k_offset)};
+  embed_.Eval(recorder, arenas, static_cast<int>(rows), input, embed,
+              subgroup_size);
+  q_.Eval(recorder, arenas, static_cast<int>(rows), embed, q_slice,
+          subgroup_size);
+  k_.Eval(recorder, arenas, static_cast<int>(rows), embed, k_slice,
+          subgroup_size);
+  qk_layer_.Eval(recorder, arenas, n, qk, logits,
+                 1.0f / std::sqrt(static_cast<float>(dm_)));
+  promo_layer_.Eval(recorder, arenas, n, qk, ppo_, logits);
+  map_.Eval(recorder, arenas, n, logits, output);
 }
 
 HeadsLayer::HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm,

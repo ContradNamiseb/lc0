@@ -1,0 +1,90 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Policy-head promotion logits: fills output[n][64*64 + y*24 + x] for y in 0..7, x in 0..23
+// (192 values), in place inside the [N][4288] attention-policy buffer.
+//
+// Mirrors CUDA promotion_logits_kernel / ComputePromotionLogits
+// (upstream 33195d50:src/neural/backends/cuda/common_kernels.cu:1140-1214):
+//   * K rows 56..63 of the 64 key tokens are used (the 8 rank-7..8 promotion rows);
+//   * PPO = ip4_pol_w is a 4 x d_model matrix; the 32 dot products
+//       off[w][c] = dot(K[56+w], PPO[c])   (w in 0..7, c in 0..3)
+//     are computed once per board in shared memory;
+//   * output[64*64 + y*24 + x] = scaled_logit[(48+y)*64 + (56+w)] + off[w][c] + off[w][3],
+//     with w = x/3, c = x%3 (x/3 selects the promotion destination row, x%3 the piece/castle
+//     specific offset; off[w][3] is the knight-promotion term added to all three).
+// Scaled QK logits must already be in logits[0..4095] (policy_attn_qk.comp dispatched
+// first with a pipeline barrier).
+//
+// Input layout: K is read from the fused QK buffer [NB][64][2*DM] fp16 (K at channel DM);
+// PPO is [4][DM] fp16 (lc0-native ip4_pol_w).  Output is fp32 [NB][4288] in place.
+// One workgroup (64 invocations) per board.  Barrier placement: phase 1 (32 invocations
+// compute off[32]) -> barrier() -> phase 2 (all 64 write the 192 tail logits).
+//
+// Runtime parameters (push, 8 bytes): uint N; uint DM;   (DM multiple of 8)
+// Grid: x = N.  Requires: all invocations of a workgroup reach barrier() (the n>=N guard
+// is workgroup-uniform; a dead workgroup returns before any barrier access).
+//
+// Build: glslc --target-env=vulkan1.3 -O -o built/promotion_logits.spv promotion_logits.comp
+#version 450
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+  uint N;
+  uint DM;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer Logits { float logits_el[]; };    // [N][4288] in/out
+layout(std430, set = 0, binding = 1) readonly buffer K   { uint k_el[]; };    // [N][64][2*DM] fp16
+layout(std430, set = 0, binding = 2) readonly buffer PPO { uint ppo_el[]; };  // [4][DM] fp16
+
+shared float off[32];
+const uint kPolicyVecSize = 64u * 64u + 8u * 24u;     // 4288
+
+void main() {
+  const uint n = gl_WorkGroupID.x;
+  if (n >= pc.N) return;                              // workgroup-uniform
+  const uint tid = gl_LocalInvocationIndex;           // 0..63
+  const uint tokPitch = pc.DM;
+  const uint kBase = n * 64u * tokPitch + (pc.DM >> 1);   // K channel offset
+
+  if (tid < 32u) {
+    const uint keys_row = tid >> 2;                   // w = 0..7 -> key row 56+w
+    const uint ppo_row = tid & 3u;                    // c = 0..3
+    const uint kb = kBase + (56u + keys_row) * tokPitch;
+    const uint pb = ppo_row * (pc.DM >> 1);
+    float acc = 0.0f;
+    for (uint d8 = 0; d8 < (pc.DM >> 3); ++d8) {
+      const vec4 k0 = vec4(unpackHalf2x16(k_el[kb + d8 * 4u]), unpackHalf2x16(k_el[kb + d8 * 4u + 1u]));
+      const vec4 k1 = vec4(unpackHalf2x16(k_el[kb + d8 * 4u + 2u]), unpackHalf2x16(k_el[kb + d8 * 4u + 3u]));
+      const vec4 p0 = vec4(unpackHalf2x16(ppo_el[pb + d8 * 4u]), unpackHalf2x16(ppo_el[pb + d8 * 4u + 1u]));
+      const vec4 p1 = vec4(unpackHalf2x16(ppo_el[pb + d8 * 4u + 2u]), unpackHalf2x16(ppo_el[pb + d8 * 4u + 3u]));
+      acc += dot(k0, p0) + dot(k1, p1);
+    }
+    off[tid] = acc;
+  }
+  barrier();                                          // (1) all 32 promotion offsets visible
+
+  for (uint idx = tid; idx < 192u; idx += 64u) {
+    const uint y = idx / 24u;
+    const uint x = idx - y * 24u;
+    const uint w = x / 3u;
+    const uint c = x - w * 3u;
+    const float base_logit = logits_el[n * kPolicyVecSize + (48u + y) * 64u + (56u + w)];
+    logits_el[n * kPolicyVecSize + 4096u + idx] = base_logit + off[w * 4u + c] + off[w * 4u + 3u];
+  }
+}

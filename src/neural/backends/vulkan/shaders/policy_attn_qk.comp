@@ -1,0 +1,73 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Policy-head attention scores: logits[n][s][j] = (Q[n][s] . K[n][j]) * scale,
+// written into the first 64*64 floats of the [N][4288] attention-policy buffer.
+//
+// Mirrors CUDA AttentionPolicyHead::Eval QK^T GEMM
+// (upstream 33195d50:src/neural/backends/cuda/layers.cc:2137-2155): a single-head 64x64
+// attention over the policy d_model (256 for T1, 192 for T79), scale = 1/sqrt(d_model).
+// There is NO softmax here: AttentionPolicyHead outputs raw logits [N][64][64] + promotion
+// logits [N][8][24] (layers.cc:2147-2163) and PolicyMapLayer maps them to 1858 moves; the
+// search softmaxes legal moves on the CPU. No mask (see attn_qk_softmax.comp note).
+//
+// Input layout: host concatenates ip2_pol_w (wq) and ip3_pol_w (wk) into one fused weight
+// [2*DM][embedding] (or two GEMMs writing Q and K directly into the same row layout):
+//   QK = [NB][64][2*DM] fp16: Q at channels [0, DM), K at [DM, 2*DM). tokPitch = DM uint words.
+//   PPO = ip4_pol_w [4][DM] fp16 (promotion offsets; used by promotion_logits.comp).
+// One workgroup (64 invocations) per (n, query row s); invocation j computes one key dot
+// in ascending d8 order; Q row is broadcast from L1 across the 64 invocations; each K row
+// load is one 16-byte vector (8 fp16).  Output logits fp32 [NB][4288].
+//
+// Runtime parameters (push, 12 bytes): uint NB; uint DM; float SCALE;  (DM multiple of 8)
+// Grid: x = ceil(NB) (workgroup per batch), y = 64 (query row).
+//
+// Build: glslc --target-env=vulkan1.3 -O -o built/policy_attn_qk.spv policy_attn_qk.comp
+#version 450
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+  uint NB;
+  uint DM;        // policy d_model (256 for T1, 192 for T79)
+  float SCALE;    // 1 / sqrt(DM)
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer QK     { uint qk_el[]; };    // [NB][64][2*DM] fp16
+layout(std430, set = 0, binding = 1) writeonly buffer Logits { float logits_el[]; }; // [NB][4288]
+
+const uint kPolicyVecSize = 64u * 64u + 8u * 24u; // 4288
+
+void main() {
+  const uint n = gl_WorkGroupID.x;
+  const uint s = gl_WorkGroupID.y;
+  const uint j = gl_LocalInvocationID.x;          // 0..63 key index
+  if (n >= pc.NB || s >= 64u || j >= 64u) return;
+  const uint tokPitch = pc.DM;                    // (2*DM) fp16 = DM words per token
+  const uint qb = (n * 64u + s) * tokPitch;
+  const uint kb = (n * 64u + j) * tokPitch + (pc.DM >> 1);   // K at channel DM
+  float acc = 0.0f;
+  for (uint d8 = 0; d8 < (pc.DM >> 3); ++d8) {
+    const uint qo = qb + d8 * 4u;
+    const uint ko = kb + d8 * 4u;
+    const vec4 q0 = vec4(unpackHalf2x16(qk_el[qo]), unpackHalf2x16(qk_el[qo + 1u]));
+    const vec4 q1 = vec4(unpackHalf2x16(qk_el[qo + 2u]), unpackHalf2x16(qk_el[qo + 3u]));
+    const vec4 k0 = vec4(unpackHalf2x16(qk_el[ko]), unpackHalf2x16(qk_el[ko + 1u]));
+    const vec4 k1 = vec4(unpackHalf2x16(qk_el[ko + 2u]), unpackHalf2x16(qk_el[ko + 3u]));
+    acc += dot(q0, k0) + dot(q1, k1);
+  }
+  logits_el[n * kPolicyVecSize + s * 64u + j] = acc * pc.SCALE;
+}
