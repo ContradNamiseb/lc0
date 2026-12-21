@@ -349,7 +349,7 @@ TEST(T1KernelInfoTest, MatchesShaderMetadata) {
   const ShaderInfo& av = GetShaderInfo(KernelId::kAttnAv);
   EXPECT_STREQ(av.name, "attn_av");
   EXPECT_EQ(av.local_size_x, 64u);
-  EXPECT_EQ(av.shared_bytes, 8192u);
+  EXPECT_EQ(av.shared_bytes, 4096u);
   EXPECT_EQ(av.binding_count, 3u);
   EXPECT_FALSE(av.uses_subgroups);
   const ShaderInfo& sm = GetShaderInfo(KernelId::kSoftmax64);
@@ -686,10 +686,8 @@ float SafeLogitCpu(float x) {
   return std::clamp(x, -131008.0f, 131008.0f);
 }
 
-void RunAttnQkSoftmaxBatch(int batch, bool with_bias,
-                           uint32_t requested_sg = 0) {
-  const uint32_t heads = 8;
-  const uint32_t depth = 32;
+void RunAttnQkSoftmaxBatch(int batch, bool with_bias, uint32_t requested_sg = 0,
+                           uint32_t heads = 8, uint32_t depth = 32) {
   const uint32_t hd = heads * depth;
   uint64_t rng = 0x1a07ULL + batch * 11 + (with_bias ? 1 : 0);
   const size_t qkv_count = static_cast<size_t>(batch) * 64 * 3 * hd;
@@ -769,6 +767,12 @@ TEST(T1AttnQkSoftmaxTest, MatchesCpuAtBatches) {
   RunAttnQkSoftmaxBatch(3, false);
 }
 
+TEST(T1AttnQkSoftmaxTest, DepthAboveSixtyFourMatchesCpu) {
+  RunAttnQkSoftmaxBatch(1, true, 0, 2, 256);
+  RunAttnQkSoftmaxBatch(1, true, 0, 2, 72);
+  RunAttnQkSoftmaxBatch(1, false, 0, 2, 72);
+}
+
 TEST(T1AttnQkSoftmaxTest, ExplicitSubgroupSizes) {
   VulkanContext& context = VulkanContext::Get(0);
   int tested = 0;
@@ -824,64 +828,74 @@ TEST(T1AttnQkSoftmaxTest, NanLogitBecomesMaskedEntry) {
   }
 }
 
-TEST(T1AttnAvTest, MatchesCpuAtBatches) {
-  const uint32_t heads = 8;
-  const uint32_t depth = 32;
+void RunAttnAvBatch(int batch, uint32_t heads, uint32_t depth) {
   const uint32_t hd = heads * depth;
-  for (int batch : {1, 3, 7, 16, 256}) {
-    uint64_t rng = 0x1a09ULL + batch * 13;
-    const size_t qkv_count = static_cast<size_t>(batch) * 64 * 3 * hd;
-    const size_t prob_count = static_cast<size_t>(batch) * heads * 64 * 64;
-    const size_t out_count = static_cast<size_t>(batch) * 64 * hd;
-    std::vector<uint16_t> qkv_h(qkv_count);
-    std::vector<uint16_t> prob_h(prob_count);
-    for (uint16_t& h : qkv_h) h = RandHalfBits(&rng, -1.0f, 1.0f);
-    for (uint16_t& h : prob_h) h = RandHalfBits(&rng, 0.0f, 1.0f);
-    const uint64_t qkv_bytes = qkv_count * 2;
-    const uint64_t prob_bytes = prob_count * 2;
-    const uint64_t out_bytes = out_count * 2;
-    GpuRunner runner(PlanCapacity({prob_bytes, qkv_bytes, out_bytes}));
-    Arena& arena = runner.Data();
-    Tensor t_p = runner.Allocate(prob_bytes);
-    Tensor t_qkv = runner.Allocate(qkv_bytes);
-    Tensor t_o = runner.Allocate(out_bytes);
-    WriteVector(arena, t_p, PackHalves(prob_h));
-    WriteVector(arena, t_qkv, PackHalves(qkv_h));
-    std::array<BufferSlice, 3> bindings = {arena.Slice(t_p), arena.Slice(t_qkv),
-                                           arena.Slice(t_o)};
-    AttnAvPush push{static_cast<uint32_t>(batch), heads, hd, depth};
-    runner.Run(KernelId::kAttnAv, static_cast<uint32_t>(batch * heads), 1, 1,
-               &push, sizeof(push), bindings);
-    const std::vector<float> out = DecodeHalves(ReadHalves(arena, t_o));
-    const std::vector<float> qkv = DecodeHalves(qkv_h);
-    const std::vector<float> prob = DecodeHalves(prob_h);
-    std::vector<float> expected(out_count, 0.0f);
-    for (int n = 0; n < batch; ++n) {
-      for (uint32_t h = 0; h < heads; ++h) {
-        const size_t bhn = static_cast<size_t>(n) * heads + h;
-        for (uint32_t s = 0; s < 64; ++s) {
-          float acc[32] = {};
-          for (uint32_t j = 0; j < 64; ++j) {
-            const float p = prob[(bhn * 64 + s) * 64 + j];
-            const float* vrow =
-                &qkv[(static_cast<size_t>(n) * 64 + j) * 3 * hd + 2 * hd +
-                     h * depth];
-            for (uint32_t d = 0; d < depth; ++d) acc[d] += p * vrow[d];
-          }
-          for (uint32_t d = 0; d < depth; ++d) {
-            expected[(static_cast<size_t>(n) * 64 + s) * hd + h * depth + d] =
-                Fp16Round(acc[d]);
-          }
+  uint64_t rng = 0x1a09ULL + batch * 13 + heads * 1000 + depth * 17;
+  const size_t qkv_count = static_cast<size_t>(batch) * 64 * 3 * hd;
+  const size_t prob_count = static_cast<size_t>(batch) * heads * 64 * 64;
+  const size_t out_count = static_cast<size_t>(batch) * 64 * hd;
+  std::vector<uint16_t> qkv_h(qkv_count);
+  std::vector<uint16_t> prob_h(prob_count);
+  for (uint16_t& h : qkv_h) h = RandHalfBits(&rng, -1.0f, 1.0f);
+  for (uint16_t& h : prob_h) h = RandHalfBits(&rng, 0.0f, 1.0f);
+  const uint64_t qkv_bytes = qkv_count * 2;
+  const uint64_t prob_bytes = prob_count * 2;
+  const uint64_t out_bytes = out_count * 2;
+  GpuRunner runner(PlanCapacity({prob_bytes, qkv_bytes, out_bytes}));
+  Arena& arena = runner.Data();
+  Tensor t_p = runner.Allocate(prob_bytes);
+  Tensor t_qkv = runner.Allocate(qkv_bytes);
+  Tensor t_o = runner.Allocate(out_bytes);
+  WriteVector(arena, t_p, PackHalves(prob_h));
+  WriteVector(arena, t_qkv, PackHalves(qkv_h));
+  std::array<BufferSlice, 3> bindings = {arena.Slice(t_p), arena.Slice(t_qkv),
+                                         arena.Slice(t_o)};
+  AttnAvPush push{static_cast<uint32_t>(batch), heads, hd, depth};
+  const uint32_t grid_y = (depth + 31u) / 32u;
+  runner.Run(KernelId::kAttnAv, static_cast<uint32_t>(batch * heads), grid_y, 1,
+             &push, sizeof(push), bindings);
+  const std::vector<float> out = DecodeHalves(ReadHalves(arena, t_o));
+  const std::vector<float> qkv = DecodeHalves(qkv_h);
+  const std::vector<float> prob = DecodeHalves(prob_h);
+  std::vector<float> expected(out_count, 0.0f);
+  for (int n = 0; n < batch; ++n) {
+    for (uint32_t h = 0; h < heads; ++h) {
+      const size_t bhn = static_cast<size_t>(n) * heads + h;
+      for (uint32_t s = 0; s < 64; ++s) {
+        std::vector<float> acc(depth, 0.0f);
+        for (uint32_t j = 0; j < 64; ++j) {
+          const float p = prob[(bhn * 64 + s) * 64 + j];
+          const float* vrow = &qkv[(static_cast<size_t>(n) * 64 + j) * 3 * hd +
+                                   2 * hd + h * depth];
+          for (uint32_t d = 0; d < depth; ++d) acc[d] += p * vrow[d];
+        }
+        for (uint32_t d = 0; d < depth; ++d) {
+          expected[(static_cast<size_t>(n) * 64 + s) * hd + h * depth + d] =
+              Fp16Round(acc[d]);
         }
       }
     }
-    DumpVectorIfRequested<float>("attn_av_out_" + std::to_string(batch) +
-                                     "_sg" +
-                                     std::to_string(runner.SubgroupSize()),
-                                 out);
-    ExpectCloseVectors(out, expected, 4e-3f, 2e-3f,
-                       ("attn_av batch=" + std::to_string(batch)).c_str());
   }
+  DumpVectorIfRequested<float>("attn_av_out_" + std::to_string(batch) + "_h" +
+                                   std::to_string(heads) + "_d" +
+                                   std::to_string(depth) + "_sg" +
+                                   std::to_string(runner.SubgroupSize()),
+                               out);
+  ExpectCloseVectors(out, expected, 4e-3f, 2e-3f,
+                     ("attn_av batch=" + std::to_string(batch) +
+                      " depth=" + std::to_string(depth))
+                         .c_str());
+}
+
+TEST(T1AttnAvTest, MatchesCpuAtBatches) {
+  for (int batch : {1, 3, 7, 16, 256}) {
+    RunAttnAvBatch(batch, 8, 32);
+  }
+}
+
+TEST(T1AttnAvTest, DepthAboveSixtyFourMatchesCpu) {
+  RunAttnAvBatch(1, 2, 256);
+  RunAttnAvBatch(1, 2, 72);
 }
 
 void RunSoftmax64Rows(int rows, uint32_t requested_sg, uint64_t rng_base) {
@@ -1651,7 +1665,7 @@ pblczero::Weights MakeGenericT1Weights(int depth) {
 }
 
 TEST(GenericT1NetworkTest, NonDefaultDimensionsComputeFinite) {
-  for (int depth : {16, 32, 64}) {
+  for (int depth : {16, 32, 64, 128}) {
     pblczero::Weights raw = MakeGenericT1Weights(depth);
     EXPECT_NO_THROW(ValidateT1Weights(raw));
     MultiHeadWeights folded(raw);
@@ -1724,8 +1738,13 @@ TEST(T1LayerValidationTest, RejectsInvalidLayerArguments) {
                Exception);
   EXPECT_NO_THROW(AttnQkSoftmaxLayer(8, 16, 128, true));
   EXPECT_NO_THROW(AttnAvLayer(8, 16, 128));
+  EXPECT_NO_THROW(AttnQkSoftmaxLayer(2, 256, 512, false));
+  EXPECT_NO_THROW(AttnAvLayer(2, 256, 512));
+  EXPECT_NO_THROW(AttnQkSoftmaxLayer(2, 72, 144, true));
+  EXPECT_NO_THROW(AttnAvLayer(2, 72, 144));
   EXPECT_THROW(AttnQkSoftmaxLayer(8, 12, 96, true), Exception);
-  EXPECT_THROW(AttnAvLayer(8, 72, 576), Exception);
+  EXPECT_THROW(AttnQkSoftmaxLayer(2, 1032, 2064, false), Exception);
+  EXPECT_THROW(AttnAvLayer(2, 1032, 2064), Exception);
   EXPECT_THROW(GemmLayer(dummy, dummy, 250, 256, ACTIVATION_NONE), Exception);
 }
 

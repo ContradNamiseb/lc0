@@ -24,61 +24,58 @@
 // O is written as [NB*64][HD] fp16 with head slices merged at channel offset
 // h*D (same layout as CUDA's buffer2 output), ready for the mha_dense GEMM.
 //
-// One workgroup of 64 invocations per (batch, head): invocation s owns query
-// row s. The whole V head [64][D] is cooperatively staged in shared memory
-// (64 * (MAXD/2) uint = 8192 B at MAXD=64), then every query row accumulates
-// over all 64 keys in registers. D is a runtime multiple of 8 in [8, MAXD]
-// (MAXD=64). D=32 takes a fully unrolled fixed-width register path; other
-// depths use a generic loop.
+// One workgroup of 64 invocations per (batch, head, 32-dim head-depth tile):
+// invocation s owns query row s. The V tile [64][TILE_D] is staged in shared
+// memory (up to 4096 B), then each query row accumulates over all 64 keys in
+// registers. Tiling the output depth keeps register pressure fixed at 32
+// accumulators and supports arbitrary runtime D (multiple of 8) by launching
+// grid y = ceil(D / 32). When tile_d == 32 the fully unrolled fast path is
+// used; a tail tile (8/16/24) uses the generic loop.
 //
-// Runtime parameters (push, 16 bytes): uint NB, H, HD, D. Grid: x = NB*H.
+// Runtime parameters (push, 16 bytes): uint NB, H, HD, D.
+// Grid: x = NB*H, y = ceil(D / 32).
 //
 // Build: glslc --target-env=vulkan1.3 -O -I . -o built/attn_av.spv
 //          attn_av.comp
 #version 450
 #include "lc0_common.glsl"
 
-#ifndef MAXD
-#define MAXD 64
-#endif
-#if (MAXD % 8) != 0 || MAXD < 8
-#error "MAXD must be a positive multiple of 8"
-#endif
-
-layout(local_size_x = 64) in;  // one workgroup per (batch, head)
+layout(local_size_x = 64) in;  // one workgroup per (batch, head, depth tile)
 layout(push_constant) uniform PC {
   uint NB;        // batch
   uint H;         // heads
   uint HD;        // d_model = H * D
-  uint D;         // head depth, multiple of 8 in [8, MAXD]
+  uint D;         // head depth, multiple of 8
 } pc;
 
 layout(std430, set = 0, binding = 0) readonly buffer P { uint p_el[]; }; // [NB*H][64][64] fp16
 layout(std430, set = 0, binding = 1) readonly buffer V { uint v_el[]; }; // [NB][64][3*HD] fp16 (V at +2*HD)
 layout(std430, set = 0, binding = 2) writeonly buffer O { uint o_el[]; }; // [NB*64][HD] fp16, heads merged
 
-shared uint vt[64][MAXD / 2];  // V[D/2 fp16 words] per key row
+shared uint vt[64][16];  // [64][TILE_D/2] fp16 words, 4096 B
 
 void main() {
   const uint bhn = gl_WorkGroupID.x;              // (batch, head) pair
+  const uint d0 = gl_WorkGroupID.y * 32u;         // output-depth tile start
   const uint D = pc.D;
-  if (D == 0u || D > uint(MAXD) || (D & 7u) != 0u) return;
+  if (D == 0u || (D & 7u) != 0u || d0 >= D) return;
+  const uint tile_d = min(32u, D - d0);
   const bool live = bhn < pc.NB * pc.H;
   const uint local = gl_LocalInvocationIndex;      // 0..63
   const uint n = live ? bhn / pc.H : 0u;
   const uint h = live ? bhn - n * pc.H : 0u;
   const uint tokPitch = (3u * pc.HD) >> 1;
   const uint vBase = (2u * pc.HD) >> 1;            // channel offset of V inside a token
+  const uint vHead = (h * D + d0) >> 1u;
 
-  // Stage the full V head in shared memory (coalesced uint word loads).
-  const uint wpr = D >> 1u;                        // uint words per V row
+  // Stage the full V depth tile in shared memory (coalesced uint word loads).
+  const uint wpr = tile_d >> 1u;                   // uint words per V row
   const uint total_words = 64u * wpr;
   for (uint i = local; i < total_words; i += 64u) {
     const uint row = i / wpr;
     const uint w = i - row * wpr;
     vt[row][w] = live
-                     ? v_el[(n * 64u + row) * tokPitch + vBase +
-                            ((h * D) >> 1u) + w]
+                     ? v_el[(n * 64u + row) * tokPitch + vBase + vHead + w]
                      : 0u;
   }
   barrier();
@@ -86,11 +83,10 @@ void main() {
 
   const uint s = local;                            // query row owned here
   const uint pbase = (bhn * 64u + s) * 32u;        // P row is 64 fp16 = 32 uint
-  const uint outBase = ((n * 64u + s) * pc.HD + h * D) >> 1u;
+  const uint outBase = ((n * 64u + s) * pc.HD + h * D + d0) >> 1u;
 
-  if (D == 32u) {
-    // Fully unrolled D=32 register accumulation (same math as the tiled
-    // predecessor, with all V rows already resident in shared memory).
+  if (tile_d == 32u) {
+    // Fully unrolled 32-dim register accumulation.
     float acc[32];
 #pragma unroll
     for (uint d = 0; d < 32u; ++d) acc[d] = 0.0f;
@@ -127,13 +123,13 @@ void main() {
     return;
   }
 
-  // Generic runtime-depth path (D a multiple of 8 in [8, MAXD]).
-  float acc[MAXD];
-  for (uint d = 0; d < D; ++d) acc[d] = 0.0f;
+  // Generic tail-depth path (tile_d multiple of 8 in [8, 24]).
+  float acc[32];
+  for (uint d = 0; d < tile_d; ++d) acc[d] = 0.0f;
   for (uint j = 0; j < 64u; ++j) {
     const vec2 p01 = unpackHalf2x16(p_el[pbase + (j >> 1u)]);
     const float pv = ((j & 1u) != 0u) ? p01.y : p01.x;
-    for (uint d8 = 0; d8 < (D >> 3); ++d8) {
+    for (uint d8 = 0; d8 < (tile_d >> 3); ++d8) {
       const uint w = d8 * 4u;
       const vec4 va0 =
           vec4(unpackHalf2x16(vt[j][w]), unpackHalf2x16(vt[j][w + 1u]));
@@ -149,7 +145,7 @@ void main() {
       acc[d8 * 8u + 7u] += pv * va1.w;
     }
   }
-  for (uint d4 = 0; d4 < (D >> 1u); ++d4) {
+  for (uint d4 = 0; d4 < (tile_d >> 1u); ++d4) {
     o_el[outBase + d4] =
         packHalf2x16Clamped(vec2(acc[d4 * 2u], acc[d4 * 2u + 1u]));
   }

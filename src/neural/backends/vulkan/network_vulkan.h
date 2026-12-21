@@ -93,6 +93,11 @@ class VulkanNetwork final : public Network {
   Tensor policy_embed_;
   Tensor policy_qk_;
   Tensor policy_logits_;
+  Tensor policy_encoder_x1_;
+  Tensor policy_encoder_work_;
+  Tensor policy_encoder_work2_;
+  Tensor policy_encoder_qkv_;
+  Tensor policy_encoder_prob_;
   Tensor t1_planes_;
   Tensor t1_pre_;
   Tensor t1_x_;
@@ -121,6 +126,7 @@ class VulkanNetwork final : public Network {
   std::vector<std::unique_ptr<EncoderBlockLayer>> t1_encoders_;
   std::unique_ptr<PolicyHeadLayer> policy_head_;
   std::unique_ptr<PolicyAttentionHeadLayer> attn_policy_head_;
+  std::vector<std::unique_ptr<PolicyEncoderBlockLayer>> policy_encoders_;
   std::unique_ptr<FcHeadLayer> value_head_;
   std::unique_ptr<FcHeadLayer> moves_head_;
   std::unique_ptr<HeadsLayer> heads_;
