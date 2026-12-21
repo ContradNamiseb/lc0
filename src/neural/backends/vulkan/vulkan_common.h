@@ -624,6 +624,9 @@ class Device {
   VkShaderStageFlags RequiredSubgroupSizeStages() const {
     return required_subgroup_size_stages_;
   }
+  uint32_t MaxComputeWorkgroupSubgroups() const {
+    return max_compute_workgroup_subgroups_;
+  }
   void WaitIdle() const { VK_CHECK(dispatch_.vkDeviceWaitIdle(device_.Get())); }
   uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required,
                           VkMemoryPropertyFlags preferred = 0) const;
@@ -643,6 +646,7 @@ class Device {
   bool has_compute_full_subgroups_ = false;
   uint32_t min_subgroup_size_ = 0;
   uint32_t max_subgroup_size_ = 0;
+  uint32_t max_compute_workgroup_subgroups_ = 0;
   VkShaderStageFlags required_subgroup_size_stages_ = 0;
 };
 
@@ -857,6 +861,8 @@ inline Device::Device(const Instance& instance,
   has_compute_full_subgroups_ = has_compute_full_subgroups;
   min_subgroup_size_ = subgroup_props.minSubgroupSize;
   max_subgroup_size_ = subgroup_props.maxSubgroupSize;
+  max_compute_workgroup_subgroups_ =
+      subgroup_props.maxComputeWorkgroupSubgroups;
   required_subgroup_size_stages_ = subgroup_props.requiredSubgroupSizeStages;
 }
 
@@ -1369,10 +1375,10 @@ class PipelineCache {
     return *this;
   }
   VkPipelineCache Get() const { return cache_.Get(); }
-  void Merge(const PipelineCache& other) const {
+  VkResult Merge(const PipelineCache& other) const {
     VkPipelineCache source = other.Get();
-    VK_CHECK(owner_.dispatch->vkMergePipelineCaches(owner_.device, cache_.Get(),
-                                                    1, &source));
+    return owner_.dispatch->vkMergePipelineCaches(owner_.device, cache_.Get(),
+                                                  1, &source);
   }
 
  private:

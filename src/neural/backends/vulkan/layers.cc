@@ -150,15 +150,19 @@ void SeUnitLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 }
 
 GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
-                     ActivationFunction activation, int output_pitch)
+                     ActivationFunction activation, int output_pitch,
+                     int dst_col_offset)
     : weights_(weights),
       bias_(bias),
       k_dim_(k_dim),
       n_dim_(n_dim),
       output_pitch_(output_pitch == 0 ? n_dim : output_pitch),
+      dst_col_offset_(dst_col_offset),
       activation_(ActivationId(activation)) {
   if (k_dim_ <= 0 || (k_dim_ % 8) != 0 || n_dim_ <= 0 || (n_dim_ % 8) != 0 ||
-      output_pitch_ < n_dim_ || (output_pitch_ % 8) != 0) {
+      output_pitch_ < n_dim_ || (output_pitch_ % 8) != 0 ||
+      dst_col_offset_ < 0 || (dst_col_offset_ % 8) != 0 ||
+      dst_col_offset_ > output_pitch_ - n_dim_) {
     throw Exception("Vulkan GEMM dimensions must be positive multiples of 8.");
   }
 }
@@ -177,6 +181,7 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                               activation_,
                               1u,
                               0u,
+                              static_cast<uint32_t>(dst_col_offset_),
                               1.0f};
   const std::array<BufferSlice, 5> bindings = {
       arenas.activations.Slice(input), arenas.weights.Slice(weights_),
@@ -267,19 +272,13 @@ void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
                                     uint32_t subgroup_size) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint64_t rows = CheckedMul(static_cast<uint64_t>(n), 64);
-  const uint64_t k_offset = CheckedMul(static_cast<uint64_t>(dm_), 2);
-  if (k_offset >= qk.bytes) {
-    throw Exception("Vulkan policy QK tensor is too small.");
-  }
-  const Tensor q_slice{qk.offset, qk.bytes};
-  const Tensor k_slice{static_cast<uint32_t>(qk.offset + k_offset),
-                       static_cast<uint32_t>(qk.bytes - k_offset)};
   embed_.Eval(recorder, arenas, static_cast<int>(rows), input, embed,
               subgroup_size);
-  q_.Eval(recorder, arenas, static_cast<int>(rows), embed, q_slice,
-          subgroup_size);
-  k_.Eval(recorder, arenas, static_cast<int>(rows), embed, k_slice,
-          subgroup_size);
+  // Both GEMMs bind the whole QK buffer (64-byte aligned arena slice); K is
+  // written at column DM via the GEMM push-constant destination offset so no
+  // binding ever starts at an unaligned in-buffer offset.
+  q_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
+  k_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
   qk_layer_.Eval(recorder, arenas, n, qk, logits,
                  1.0f / std::sqrt(static_cast<float>(dm_)));
   promo_layer_.Eval(recorder, arenas, n, qk, ppo_, logits);

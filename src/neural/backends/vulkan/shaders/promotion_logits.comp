@@ -26,7 +26,7 @@
 //       off[w][c] = dot(K[56+w], PPO[c])   (w in 0..7, c in 0..3)
 //     are computed once per board in shared memory;
 //   * output[64*64 + y*24 + x] = scaled_logit[(48+y)*64 + (56+w)] + off[w][c] + off[w][3],
-//     with w = x/3, c = x%3 (x/3 selects the promotion destination row, x%3 the piece/castle
+//     with w = x/3, c = x%3 (x/3 selects the promotion destination row, x%3 the promotion-piece
 //     specific offset; off[w][3] is the knight-promotion term added to all three).
 // Scaled QK logits must already be in logits[0..4095] (policy_attn_qk.comp dispatched
 // first with a pipeline barrier).

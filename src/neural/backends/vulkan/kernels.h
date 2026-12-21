@@ -41,9 +41,10 @@ struct GemmF16TiledPush {
   uint32_t act;
   uint32_t flags;
   uint32_t rows_per_w;
+  uint32_t dst_col_offset;
   float out_scale;
 };
-static_assert(sizeof(GemmF16TiledPush) == 32);
+static_assert(sizeof(GemmF16TiledPush) == 36);
 
 struct Conv3x3DirectPush {
   uint32_t nb;

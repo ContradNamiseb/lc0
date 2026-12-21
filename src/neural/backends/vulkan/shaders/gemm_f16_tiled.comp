@@ -45,9 +45,13 @@
 //   W is [M/ROWS_PER_W][NLOG][KPAD].
 //   TM/TN are compile-time structural defines (this build: TM=2, TN=8).
 //
-// Runtime parameters (push, 32 bytes):
-//   uint M, KPAD, NLOG, NPAD, ACT, FLAGS, ROWS_PER_W; float OUT_SCALE;
+// Runtime parameters (push, 36 bytes):
+//   uint M, KPAD, NLOG, NPAD, ACT, FLAGS, ROWS_PER_W, DST_COL_OFFSET;
+//   float OUT_SCALE;
 //   FLAGS bit0 bias, bit1 skip (fp16 pairs), bit2 fp32 output.
+//   DST_COL_OFFSET (multiple of 8) shifts all C columns within an NPAD-wide
+//   row (host validates DST_COL_OFFSET + NLOG <= NPAD), so one buffer can hold
+//   e.g. Q and K side by side without an unaligned binding offset.
 //
 // Build: glslc --target-env=vulkan1.3 -O -I . -DTM=2 -DTN=8 -DREDUCE_MODE=0
 //          -o built/gemm_f16_tiled.spv gemm_f16_tiled.comp
@@ -81,6 +85,7 @@ layout(push_constant) uniform PC {
   uint ACT;
   uint FLAGS;
   uint ROWS_PER_W;
+  uint DST_COL_OFFSET;
   float OUT_SCALE;
 } pc;
 
@@ -268,16 +273,18 @@ void main() {
     EPI(6u, v6)
     EPI(7u, v7)
     if ((flags & 4u) != 0u) {
-      c_el[row * pc.NPAD + nc0 + 0u] = floatBitsToUint(v0);
-      c_el[row * pc.NPAD + nc0 + 1u] = floatBitsToUint(v1);
-      c_el[row * pc.NPAD + nc0 + 2u] = floatBitsToUint(v2);
-      c_el[row * pc.NPAD + nc0 + 3u] = floatBitsToUint(v3);
-      c_el[row * pc.NPAD + nc0 + 4u] = floatBitsToUint(v4);
-      c_el[row * pc.NPAD + nc0 + 5u] = floatBitsToUint(v5);
-      c_el[row * pc.NPAD + nc0 + 6u] = floatBitsToUint(v6);
-      c_el[row * pc.NPAD + nc0 + 7u] = floatBitsToUint(v7);
+      const uint dst_col = pc.DST_COL_OFFSET + nc0;
+      c_el[row * pc.NPAD + dst_col + 0u] = floatBitsToUint(v0);
+      c_el[row * pc.NPAD + dst_col + 1u] = floatBitsToUint(v1);
+      c_el[row * pc.NPAD + dst_col + 2u] = floatBitsToUint(v2);
+      c_el[row * pc.NPAD + dst_col + 3u] = floatBitsToUint(v3);
+      c_el[row * pc.NPAD + dst_col + 4u] = floatBitsToUint(v4);
+      c_el[row * pc.NPAD + dst_col + 5u] = floatBitsToUint(v5);
+      c_el[row * pc.NPAD + dst_col + 6u] = floatBitsToUint(v6);
+      c_el[row * pc.NPAD + dst_col + 7u] = floatBitsToUint(v7);
     } else {
-      const uint dst = row * (pc.NPAD >> 1) + (nc0 >> 1);
+      const uint dst = row * (pc.NPAD >> 1) +
+                       ((pc.DST_COL_OFFSET + nc0) >> 1);
       c_el[dst + 0u] = packHalf2x16Clamped(vec2(v0, v1));
       c_el[dst + 1u] = packHalf2x16Clamped(vec2(v2, v3));
       c_el[dst + 2u] = packHalf2x16Clamped(vec2(v4, v5));
