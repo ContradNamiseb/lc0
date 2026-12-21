@@ -27,11 +27,17 @@
 namespace lczero {
 namespace vulkan_backend {
 
+// Shader/host shared limits for generalized network shapes.
+inline constexpr uint32_t kMaxSeChannels = 1024;
+inline constexpr uint32_t kMaxSeHidden = 128;
+inline constexpr uint32_t kMaxWinogradFusedSeHidden = 64;
+inline constexpr uint32_t kMaxAttentionDepth = 64;
+
 // Strict A3/A4 weight validation on the raw protobuf message, before any
 // MultiHeadWeights folding or GPU allocation. Rejects INT8 (raw encoding 5),
 // unknown encodings, malformed dims/sizes, NaN/Inf weights/biases/scales,
-// zero/negative BN stddivs, and shapes that do not match the supported T74
-// LINEAR16 net. Throws lczero::Exception with a specific message.
+// zero/negative BN stddivs, and shapes incompatible with the requested network
+// family. Throws lczero::Exception with a specific message.
 void ValidateT74Weights(const pblczero::Weights& weights);
 void ValidateFoldedT74Weights(const MultiHeadWeights& weights);
 void ValidateT79Weights(const pblczero::Weights& weights);
@@ -84,7 +90,8 @@ struct T74WeightBlob {
   uint32_t residual_channels = 0;
   uint32_t value_channels = 0;
   uint32_t moves_channels = 0;
-  uint32_t hidden_channels = 0;
+  uint32_t hidden_value_channels = 0;
+  uint32_t hidden_moves_channels = 0;
   uint32_t se_hidden = 0;
 };
 
@@ -121,10 +128,12 @@ struct T79WeightBlob {
   std::vector<std::byte> bytes;
   uint64_t bytes_used = 0;
   uint32_t residual_channels = 0;
+  uint32_t policy_embedding_channels = 0;
   uint32_t policy_d_model = 0;
   uint32_t value_channels = 0;
   uint32_t moves_channels = 0;
-  uint32_t hidden_channels = 0;
+  uint32_t hidden_value_channels = 0;
+  uint32_t hidden_moves_channels = 0;
   uint32_t se_hidden = 0;
 };
 
@@ -195,13 +204,17 @@ struct T1WeightBlob {
   uint32_t embedding_channels = 0;
   uint32_t encoder_heads = 0;
   uint32_t encoder_depth = 0;
+  uint32_t encoder_d_model = 0;
   uint32_t encoder_dff = 0;
   uint32_t smolgen_compress = 0;
   uint32_t smolgen_hidden = 0;
   uint32_t smolgen_outputs = 0;
+  uint32_t policy_embedding_channels = 0;
+  uint32_t policy_d_model = 0;
   uint32_t value_channels = 0;
   uint32_t moves_channels = 0;
-  uint32_t hidden_channels = 0;
+  uint32_t hidden_value_channels = 0;
+  uint32_t hidden_moves_channels = 0;
 };
 
 // Repacks/repairs the T74 weights into fp16 packed words and fp32 biases,

@@ -112,10 +112,11 @@ static_assert(sizeof(PolicyMapPush) == 16);
 
 struct HeadsWdlMlhPush {
   uint32_t nb;
-  uint32_t k;
+  uint32_t kv;
+  uint32_t km;
   uint32_t wdl_softmax;
 };
-static_assert(sizeof(HeadsWdlMlhPush) == 12);
+static_assert(sizeof(HeadsWdlMlhPush) == 16);
 
 struct InputPreprocessAttnPush {
   uint32_t n;
@@ -144,17 +145,19 @@ struct AttnQkSoftmaxPush {
   uint32_t nb;
   uint32_t h;
   uint32_t hd;
+  uint32_t d;
   uint32_t flags;
   float scale;
 };
-static_assert(sizeof(AttnQkSoftmaxPush) == 20);
+static_assert(sizeof(AttnQkSoftmaxPush) == 24);
 
 struct AttnAvPush {
   uint32_t nb;
   uint32_t h;
   uint32_t hd;
+  uint32_t d;
 };
-static_assert(sizeof(AttnAvPush) == 12);
+static_assert(sizeof(AttnAvPush) == 16);
 
 struct Softmax64Push {
   uint32_t rows;

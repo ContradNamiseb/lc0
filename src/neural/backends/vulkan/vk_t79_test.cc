@@ -393,7 +393,7 @@ TEST(T79KernelInfoTest, MatchesShaderMetadata) {
   const ShaderInfo& se = GetShaderInfo(KernelId::kSeUnit);
   EXPECT_STREQ(se.name, "se_unit");
   EXPECT_EQ(se.local_size_x, 128u);
-  EXPECT_EQ(se.shared_bytes, 14720u);
+  EXPECT_EQ(se.shared_bytes, 12800u);
   EXPECT_EQ(se.binding_count, 7u);
   EXPECT_TRUE(se.uses_subgroups);
   EXPECT_EQ(sizeof(PolicyAttnQkPush), 12u);
@@ -946,7 +946,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
       ValidateT79Weights(weights);
       FAIL() << "T79 C=128 should be rejected";
     } catch (const Exception& e) {
-      EXPECT_NE(std::string(e.what()).find("T79 requires C=192"),
+      EXPECT_NE(std::string(e.what()).find("residual[0].conv1.weights"),
                 std::string::npos)
           << e.what();
     }
@@ -964,8 +964,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
       ValidateT79Weights(weights);
       FAIL() << "T79 value channels 16 should be rejected";
     } catch (const Exception& e) {
-      EXPECT_NE(std::string(e.what()).find("T79 requires 32 value channels"),
-                std::string::npos)
+      EXPECT_NE(std::string(e.what()).find("ip1_val_w"), std::string::npos)
           << e.what();
     }
   }
@@ -976,9 +975,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
       ValidateT79Weights(weights);
       FAIL() << "T79 moves-left channels 4 should be rejected";
     } catch (const Exception& e) {
-      EXPECT_NE(
-          std::string(e.what()).find("T79 requires 8 moves-left channels"),
-          std::string::npos)
+      EXPECT_NE(std::string(e.what()).find("moves_left"), std::string::npos)
           << e.what();
     }
   }
@@ -989,9 +986,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
       ValidateT79Weights(weights);
       FAIL() << "T79 DM=128 should be rejected";
     } catch (const Exception& e) {
-      EXPECT_NE(
-          std::string(e.what()).find("T79 requires DM/embedding size 192"),
-          std::string::npos)
+      EXPECT_NE(std::string(e.what()).find("ip_pol_w"), std::string::npos)
           << e.what();
     }
   }
@@ -1196,6 +1191,160 @@ TEST(T79FormatTest, RejectsAttentionWithReluActivation) {
     EXPECT_NE(std::string(e.what()).find("DEFAULT_ACTIVATION_MISH"),
               std::string::npos)
         << e.what();
+  }
+}
+
+std::vector<float> PatternT79Values(size_t count, uint64_t seed, float scale,
+                                    float offset = 0.0f) {
+  std::vector<float> values(count);
+  uint64_t state = seed;
+  for (size_t i = 0; i < count; ++i) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    const int r = static_cast<int>((state >> 33) % 2001ULL) - 1000;
+    values[i] = offset + scale * (static_cast<float>(r) / 1000.0f);
+  }
+  return values;
+}
+
+void SetT79LayerPattern(pblczero::Weights::Layer* layer, size_t count,
+                        uint64_t seed, float scale, float offset = 0.0f) {
+  SetLayerF32(layer, PatternT79Values(count, seed, scale, offset));
+}
+
+void SetT79ConvBlockPattern(pblczero::Weights::ConvBlock* block,
+                            int out_channels, int in_channels, int taps,
+                            uint64_t seed, float scale = 0.02f) {
+  SetT79LayerPattern(block->mutable_weights(),
+                     static_cast<size_t>(out_channels) * in_channels * taps,
+                     seed, scale);
+  SetT79LayerPattern(block->mutable_biases(), out_channels, seed + 1, 0.02f);
+}
+
+pblczero::Weights MakeGenericT79Weights(int channels, int se_hidden) {
+  constexpr int policy_embedding = 72;
+  constexpr int policy_d_model = 48;
+  constexpr int value_channels = 16;
+  constexpr int hidden_value = 64;
+  constexpr int moves_channels = 16;
+  constexpr int hidden_moves = 80;
+  pblczero::Weights weights;
+  SetT79ConvBlockPattern(weights.mutable_input(), channels, 112, 9, 0x7901ULL);
+  for (int b = 0; b < 2; ++b) {
+    auto* residual = weights.add_residual();
+    const uint64_t base = 0x7910ULL + b * 100ULL;
+    SetT79ConvBlockPattern(residual->mutable_conv1(), channels, channels, 9,
+                           base);
+    SetT79ConvBlockPattern(residual->mutable_conv2(), channels, channels, 9,
+                           base + 10);
+    auto* se = residual->mutable_se();
+    SetT79LayerPattern(se->mutable_w1(),
+                       static_cast<size_t>(se_hidden) * channels, base + 20,
+                       0.02f);
+    SetT79LayerPattern(se->mutable_b1(), se_hidden, base + 21, 0.02f);
+    SetT79LayerPattern(se->mutable_w2(),
+                       static_cast<size_t>(2) * channels * se_hidden, base + 22,
+                       0.02f);
+    SetT79LayerPattern(se->mutable_b2(), static_cast<size_t>(2) * channels,
+                       base + 23, 0.02f);
+  }
+  SetT79LayerPattern(weights.mutable_ip_pol_w(),
+                     static_cast<size_t>(policy_embedding) * channels,
+                     0x7a01ULL, 0.02f);
+  SetT79LayerPattern(weights.mutable_ip_pol_b(), policy_embedding, 0x7a02ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip2_pol_w(),
+                     static_cast<size_t>(policy_d_model) * policy_embedding,
+                     0x7a03ULL, 0.02f);
+  SetT79LayerPattern(weights.mutable_ip2_pol_b(), policy_d_model, 0x7a04ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip3_pol_w(),
+                     static_cast<size_t>(policy_d_model) * policy_embedding,
+                     0x7a05ULL, 0.02f);
+  SetT79LayerPattern(weights.mutable_ip3_pol_b(), policy_d_model, 0x7a06ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip4_pol_w(), 4 * policy_d_model, 0x7a07ULL,
+                     0.02f);
+  SetT79ConvBlockPattern(weights.mutable_value(), value_channels, channels, 1,
+                         0x7b01ULL);
+  SetT79LayerPattern(weights.mutable_ip1_val_w(),
+                     static_cast<size_t>(hidden_value) * value_channels * 64,
+                     0x7b02ULL, 0.02f);
+  SetT79LayerPattern(weights.mutable_ip1_val_b(), hidden_value, 0x7b03ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip2_val_w(), 3 * hidden_value, 0x7b04ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip2_val_b(), 3, 0x7b05ULL, 0.02f);
+  SetT79ConvBlockPattern(weights.mutable_moves_left(), moves_channels, channels,
+                         1, 0x7c01ULL);
+  SetT79LayerPattern(weights.mutable_ip1_mov_w(),
+                     static_cast<size_t>(hidden_moves) * moves_channels * 64,
+                     0x7c02ULL, 0.02f);
+  SetT79LayerPattern(weights.mutable_ip1_mov_b(), hidden_moves, 0x7c03ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip2_mov_w(), hidden_moves, 0x7c04ULL,
+                     0.02f);
+  SetT79LayerPattern(weights.mutable_ip2_mov_b(), 1, 0x7c05ULL, 0.02f);
+  return weights;
+}
+
+TEST(GenericT79NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
+  struct Config {
+    int channels;
+    int se_hidden;
+  };
+  const Config configs[] = {{64, 16}, {160, 24}, {192, 40}};
+  for (const Config& cfg : configs) {
+    pblczero::Weights raw = MakeGenericT79Weights(cfg.channels, cfg.se_hidden);
+    EXPECT_NO_THROW(ValidateT79Weights(raw));
+    MultiHeadWeights folded(raw);
+    EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
+    const T79WeightBlob blob =
+        PrepareT79Weights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
+    EXPECT_EQ(blob.residual_channels, static_cast<uint32_t>(cfg.channels));
+    EXPECT_EQ(blob.se_hidden, static_cast<uint32_t>(cfg.se_hidden));
+    EXPECT_EQ(blob.policy_embedding_channels, 72u);
+    EXPECT_EQ(blob.policy_d_model, 48u);
+    EXPECT_EQ(blob.value_channels, 16u);
+    EXPECT_EQ(blob.moves_channels, 16u);
+    EXPECT_EQ(blob.hidden_value_channels, 64u);
+    EXPECT_EQ(blob.hidden_moves_channels, 80u);
+    WeightsFile net = MakeValidT79FormatNet();
+    *net.mutable_weights() = raw;
+    OptionsDict vk_options;
+    vk_options.Set<int>("max_batch", 2);
+    vk_options.Set<int>("min_batch", 1);
+    vk_options.Set<int>("opt_batch", 1);
+    vk_options.Set<bool>("debug_checks", true);
+    auto vk = NetworkFactory::Get()->Create(
+        "vulkan-fp16", std::optional<WeightsFile>(net), vk_options);
+    ASSERT_NE(vk.get(), nullptr);
+    auto comp = vk->NewComputation();
+    for (int sample = 0; sample < 2; ++sample) {
+      InputPlanes planes(kInputPlanes);
+      uint64_t state = 0x9101ULL + sample * 97ULL;
+      for (auto& plane : planes) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        plane.mask = (state >> 7) & 0x00000000000000ffULL;
+        plane.value = (sample == 0) ? 1.0f : 0.5f;
+      }
+      comp->AddInput(std::move(planes));
+    }
+    comp->ComputeBlocking();
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(std::isfinite(comp->GetQVal(i)));
+      ASSERT_TRUE(std::isfinite(comp->GetDVal(i)));
+      ASSERT_TRUE(std::isfinite(comp->GetMVal(i)));
+      const double q = comp->GetQVal(i);
+      const double d = comp->GetDVal(i);
+      const double w = (1.0 - d + q) / 2.0;
+      const double l = (1.0 - d - q) / 2.0;
+      EXPECT_GE(w, -1e-3);
+      EXPECT_GE(l, -1e-3);
+      EXPECT_NEAR(w + d + l, 1.0, 1e-5);
+      for (int m = 0; m < kNumOutputPolicy; ++m) {
+        ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
+      }
+    }
   }
 }
 

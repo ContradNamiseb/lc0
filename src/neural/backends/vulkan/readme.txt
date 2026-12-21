@@ -39,24 +39,52 @@ vulkan backend for lc0 (fp16 storage, FP32 accumulation/math). File map:
 12. readme.txt -> this file.
 
 Supported networks (LINEAR16 / fp16 weights only):
-- T74 (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_CONVOLUTION`, e.g. 744021):
-  input 112, residual 128, policy 80, value 32, moves 8; SE C=128, K=32.
-- T79 (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_ATTENTION`, e.g. 791556/T79):
-  input 112, residual 192, policy attention head d_model=256; SE C=192, K=32;
-  attention QK 64x64 dense per head with promotion logits and policy map.
-- T1 (`NETWORK_ATTENTIONBODY_WITH_HEADFORMAT` + `INPUT_EMBEDDING_PE_MAP` +
-  `POLICY_ATTENTION`, e.g. t1-256x10-distilled-swa-2432500): non-empty encoder
-  stack (reference net has 10 blocks), 8 heads, d_model=256 (head dim 32),
-  DFF=1024, Mish embedding/attention policy, RELU_2 FFN, SWISH smolgen chain
-  (C=256/2048 LayerNorm, eps 1e-3 LN/1e-6 encoder), input gating, WDL value
-  head and moves-left head.
+- The backend derives every layer width, head count, depth, DFF, hidden and
+  policy dimension from the supplied weights; it is not tied to one concrete
+  net per family. All standard lc0 shapes are supported as long as widths are
+  positive multiples of 8 (fp16 pair/vector kernel contract) within the shader
+  limits below.
+- T74 family (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_CONVOLUTION`, e.g. 744021:
+  C=128, SE K=32, conv policy 80, value 32, moves 8, hidden 128): arbitrary
+  residual width C (multiple of 8, <= 1024), arbitrary residual block count,
+  SE hidden K (multiple of 8, <= 128), conv-policy output channels (multiple
+  of 8, >= 73; e.g. 80), value/moves channels (multiples of 8) and independent
+  value/moves FC hidden sizes (multiples of 8).
+- T79 family (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_ATTENTION`, e.g.
+  791556/T79: C=192, attention policy embedding/DM=192): the same generalized
+  SE residual tower, attention policy head with independent policy embedding
+  size and attention d_model (each positive multiple of 8), promotion logits
+  (ip4_pol_w [4][d_model]) and policy map; generalized value/moves heads.
+- T1 family (`NETWORK_ATTENTIONBODY_WITH_HEADFORMAT` + `INPUT_EMBEDDING_PE_MAP`
+  + `POLICY_ATTENTION`, e.g. t1-256x10-distilled-swa-2432500): arbitrary
+  embedding width (multiple of 8), arbitrary non-empty encoder stack with
+  headcount dividing d_model into head depths that are multiples of 8 in
+  [8, 64] (reference: 8 heads, d_model=256, head depth 32), arbitrary DFF
+  (multiple of 8), smolgen compress/hidden/outputs (multiples of 8, with
+  outputs divisible by heads and outputs/heads a multiple of 8), Mish
+  embedding/attention policy, RELU_2 FFN, SWISH smolgen chain, input gating,
+  attention policy head with independent embedding/d_model multiples of 8,
+  and independent value/moves channels and FC hidden sizes (multiples of 8).
+- Fast paths adapt automatically: native-FP16 SLM GEMMs and fused attention
+  (head depth 32 + SG16) are used where their shape contracts hold; Winograd
+  F(4x4,3x3) uses the fused output+SE transform for C=128/192 with K<=64 and
+  falls back to the generic Winograd transform + dynamic SE unit for other
+  C/K (e.g. C=64/96/160, K up to 128); head depth != 32 automatically uses the
+  runtime-depth unfused attention kernels; non-native-FP16 devices use the
+  direct convolution path and tiled GEMM fallback.
 - Requirements enforced at factory construction: input CLASSICAL_112_PLANE,
   output WDL (raw 3-logit value head, softmax computed on host), moves-left V1,
   default activation RELU (T74) or MISH (T79/T1); attention-policy requires
   MISH; attention-body requires PE_MAP input embedding, RELU_2 FFN and SWISH
   smolgen. Value classical, non-`"winner"` value heads, policy non-vanilla
-  heads, missing moves-left, multi_stream, and unsupported formats are
-  rejected. Factory checks happen before GPU work.
+  heads, policy encoder stacks, missing moves-left, multi_stream, INT8/unknown
+  weight encodings, malformed/partial batch-norm tensors, non-finite or
+  post-fold out-of-FP16-range weights, and unsupported formats are rejected.
+  Factory checks happen before GPU work.
+- Shader limits (surfaced as clean validation errors): SE C <= 1024, SE K <=
+  128; attention head depth in [8, 64] and multiple of 8; all GEMM/conv widths
+  and hidden sizes positive multiples of 8; conv-policy channels >= 73;
+  encoder block dimensions uniform across the stack.
 
 Options (all options are read unconditionally and type-checked; defaults):
 - `gpu` (int, 0): physical Vulkan device index.
@@ -160,22 +188,31 @@ Precision/layout notes:
   attention QK/PV), with finite-sanitizing clamps before every store/flush so
   extreme inputs saturate finitely instead of producing Inf/NaN. Softmax,
   bias/scale, WDL and moves-left math stay FP32.
-- Tensors are NHWC fp16 tokens `[N][64][C]` with `C` padded to a multiple
-  of 8 (T74: input 112, residual 128, policy 80, value 32, moves 8).
-- 3x3 convolutions use diagonally-rescaled Winograd F(4x4,3x3) (36-slice
-  batched SLM GEMM + fused input/output/SE transforms) for T74/T79 when
-  native FP16 is available; otherwise the direct implicit-GEMM
-  `conv3x3_direct` kernel is used. fp16 stores use `packHalf2x16Clamped`
+- Tensors are NHWC fp16 tokens `[N][64][C]` with `C` a multiple of 8
+  (input planes 112; residual width, policy channels, value/moves channels,
+  and attention/embedding/hidden widths derived from the network).
+- 3x3 convolutions and the convolution policy head use diagonally-rescaled
+  Winograd F(4x4,3x3) (36-slice batched SLM GEMM + fused input/output/SE
+  transforms) for T74/T79 when native FP16 is available; otherwise the direct
+  implicit-GEMM `conv3x3_direct` kernel is used. C=128/192 with SE K<=64 uses
+  the fused output+SE transform; other widths use the generic Winograd output
+  transform + dynamic SE unit (`se_unit.comp`, transposed packed weights) and
+  Winograd input transform. Winograd buffers are sized for the widest of the
+  112-channel input transform, residual width, and conv-policy width.
+  fp16 stores use `packHalf2x16Clamped`
   (finite clamp, NaN -> 0); `sanitize_finite` guards FP16 accumulator flushes.
   Attention QK clamps logits (+/-131008) and maps NaN to the masked value
   before clamp; softmax64 and layernorm include NaN/Inf guards. Subgroup
   kernels (21 of 26 shaders, including SLM GEMM, Winograd, fused attention,
-  FP16 layernorm/policy QK) require supported subgroup sizes (8/16/32).
+  FP16 layernorm/policy QK, and the dynamic SE unit) require supported
+  subgroup sizes (8/16/32).
 - Performance: native-FP16 paths select SLM GEMMs (`gemm_f16_slm`,
   `_small`, `gemm_f16_tinym`), fused Q+K policy projection,
-  `policy_attn_qk_f16`, single-pass `layernorm_f16`, fused `attn_fused`
-  (zero [NB*H][64][64] DRAM buffer) and single-fc1/fc2 `se_unit`; replay cache
-  and 2-slot pipelining remove per-batch descriptor/command-record overhead.
+  `policy_attn_qk_f16`, single-pass `layernorm_f16`, fused `attn_fused` when
+  head depth is 32 (zero [NB*H][64][64] DRAM buffer), and fused/dynamic SE
+  unit kernels; replay cache and 2-slot pipelining remove per-batch
+  descriptor/command-record overhead. `attn_qk_softmax`/`attn_av` take runtime
+  head depth (multiple of 8 <= 64) for non-32-depth attention nets.
 - Extended parity (`vk_extended_check`, 33 cases) gates Q/D <= 2e-2, legal
   policy softmax <= 1e-2, top1_mismatch==0, finite/wdl_sum/legal and
   `!r.kl_negative` (`kl_neg==0`); worst raw_pol/M/KL divergence are reported
@@ -205,4 +242,12 @@ Build and tests:
   lines (CI/lavapipe/validation layers were not executed in this local
   session), plus a Windows build/`spirv-val` job. `vk_extended_check` runs
   eigen vs Vulkan parity on 14 FENs at B=1 and batches B=2,7,32,256 plus
-  default-options B=1/2 (33 lines).
+  default-options B=1/2 (33 lines). The gtest suites also build synthetic
+  non-default-dimension nets for all three families (e.g. T74 C=64/96/128 with
+  SE K=16/64/72, T79 C=64/160/192 with SE K=16/24/40 and policy d_model 48,
+  T1 head depths 16/32/64 with embedding 96 != d_model, policy embedding 48 /
+  d_model 24, independent value/moves hidden sizes) and the generic SE unit
+  kernel covers non-transposed/transposed layouts at arbitrary C/K;
+  representative synthetic variants (T74 C=96/C128+K64, T79 C=160, T1 head
+  depth 16/32) were additionally cross-checked against eigen parity on 14 FENs
+  at B=256.
