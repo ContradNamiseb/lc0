@@ -1287,6 +1287,19 @@ if get_option('gtest')
         dependencies: deps + vk_t74_test_deps
       ), args: '--gtest_output=xml:vk_t79_test.xml', timeout: 600,
       suite: 'vulkan')
+
+    test('VkT1',
+      executable('vk_t1_test',
+                 'src/neural/backends/vulkan/vk_t1_test.cc',
+                 'src/neural/network_legacy.cc',
+                 'src/utils/weights_adapter.cc',
+                 common_files,
+                 vulkan_backend_files,
+                 vulkan_shader_headers,
+        include_directories: includes,
+        dependencies: deps + vk_t74_test_deps
+      ), args: '--gtest_output=xml:vk_t1_test.xml', timeout: 600,
+      suite: 'vulkan')
   endif
 endif
 

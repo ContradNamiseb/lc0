@@ -90,6 +90,7 @@ struct BatchResult {
   double max_m = 0.0;
   double max_raw_policy = 0.0;
   double max_softmax_policy = 0.0;
+  double max_kl = 0.0;
   int top1_mismatches = 0;
   int samples = 0;
   int samples_with_legal = 0;
@@ -100,6 +101,7 @@ struct BatchResult {
   int worst_raw_move = 0;
   double worst_raw_vk = 0.0;
   double worst_raw_ref = 0.0;
+  int worst_kl_sample = 0;
   bool finite = true;
   bool wdl_sum_ok = true;
   bool illegal_ok = true;
@@ -209,6 +211,7 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
     const std::vector<double> vk_probs = softmax(vk_logits);
     const std::vector<double> ref_probs = softmax(ref_logits);
     double prob_sum = 0.0;
+    double kl = 0.0;
     size_t vk_best = 0;
     size_t ref_best = 0;
     for (size_t k = 0; k < vk_probs.size(); ++k) {
@@ -218,8 +221,18 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
       prob_sum += vk_probs[k];
       result.max_softmax_policy = std::max(
           result.max_softmax_policy, std::abs(vk_probs[k] - ref_probs[k]));
+      if (ref_probs[k] > 0.0) {
+        const double q = std::max(vk_probs[k], 1e-300);
+        kl += ref_probs[k] * std::log(ref_probs[k] / q);
+      }
       if (vk_probs[k] > vk_probs[vk_best]) vk_best = k;
       if (ref_probs[k] > ref_probs[ref_best]) ref_best = k;
+    }
+    if (!std::isfinite(kl) || kl < 0.0) {
+      result.finite = false;
+    } else if (kl > result.max_kl) {
+      result.max_kl = kl;
+      result.worst_kl_sample = i;
     }
     if (!std::isfinite(prob_sum) || std::abs(prob_sum - 1.0) > 1e-6) {
       result.illegal_ok = false;
@@ -296,11 +309,12 @@ int main(int argc, char** argv) {
         std::cout << prefix << "fen=" << fen_index << " batch=1"
                   << " q=" << r.max_q << " d=" << r.max_d << " m=" << r.max_m
                   << " raw_pol=" << r.max_raw_policy
-                  << " soft_pol=" << r.max_softmax_policy
+                  << " soft_pol=" << r.max_softmax_policy << " kl=" << r.max_kl
                   << " top1_mismatch=" << r.top1_mismatches
                   << " raw_at=(s=" << r.worst_raw_sample
                   << ",m=" << r.worst_raw_move << ",vk=" << r.worst_raw_vk
                   << ",ref=" << r.worst_raw_ref << ")"
+                  << " kl_at=(s=" << r.worst_kl_sample << ")"
                   << " m_at=(s=" << r.worst_m_sample << ",vk=" << r.worst_m_vk
                   << ",ref=" << r.worst_m_ref << ")"
                   << " finite=" << (r.finite ? 1 : 0)
@@ -312,11 +326,12 @@ int main(int argc, char** argv) {
                   << " legal_samples=" << r.samples_with_legal
                   << " q=" << r.max_q << " d=" << r.max_d << " m=" << r.max_m
                   << " raw_pol=" << r.max_raw_policy
-                  << " soft_pol=" << r.max_softmax_policy
+                  << " soft_pol=" << r.max_softmax_policy << " kl=" << r.max_kl
                   << " top1_mismatch=" << r.top1_mismatches
                   << " raw_at=(s=" << r.worst_raw_sample
                   << ",m=" << r.worst_raw_move << ",vk=" << r.worst_raw_vk
                   << ",ref=" << r.worst_raw_ref << ")"
+                  << " kl_at=(s=" << r.worst_kl_sample << ")"
                   << " m_at=(s=" << r.worst_m_sample << ",vk=" << r.worst_m_vk
                   << ",ref=" << r.worst_m_ref << ")"
                   << " finite=" << (r.finite ? 1 : 0)
