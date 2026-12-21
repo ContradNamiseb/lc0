@@ -48,6 +48,11 @@ struct Limits {
   uint32_t max_compute_workgroup_subgroups = 0;
   bool has_subgroup_size_control = false;
   bool has_compute_full_subgroups = false;
+  bool has_shader_float16 = false;
+  bool has_storage_buffer_16bit = false;
+  bool has_integer_dot_product = false;
+  uint32_t timestamp_valid_bits = 0;
+  float timestamp_period = 0.0f;
   VkShaderStageFlags required_subgroup_size_stages = 0;
 };
 
@@ -60,6 +65,8 @@ class VulkanContext {
 
   VulkanContext(const VulkanContext&) = delete;
   VulkanContext& operator=(const VulkanContext&) = delete;
+  VulkanContext(VulkanContext&&) = delete;
+  VulkanContext& operator=(VulkanContext&&) = delete;
 
   int GpuId() const { return gpu_id_; }
   VkDevice DeviceHandle() const { return device_.Get(); }
@@ -77,6 +84,12 @@ class VulkanContext {
   uint64_t MaxArenaRange() const { return limits_.max_arena_range; }
   uint64_t ArenaAlignment() const { return limits_.arena_alignment; }
   uint32_t SubgroupSize() const { return limits_.subgroup_size; }
+  bool HasNativeFp16() const {
+    return limits_.has_shader_float16 && limits_.has_storage_buffer_16bit;
+  }
+  bool HasIntegerDotProduct() const { return limits_.has_integer_dot_product; }
+  uint32_t TimestampValidBits() const { return limits_.timestamp_valid_bits; }
+  float TimestampPeriod() const { return limits_.timestamp_period; }
 
   // Returns the VkPipelineShaderStageRequiredSubgroupSizeCreateInfo value
   // (requested size when subgroupSizeControl is available and supports it,
@@ -93,7 +106,9 @@ class VulkanContext {
   void SavePipelineCache(const std::string& path) noexcept;
 
   std::mutex& QueueMutex() { return queue_mutex_; }
-  void MarkPoisoned() { poisoned_.store(true, std::memory_order_release); }
+  void MarkPoisoned() const {
+    poisoned_.store(true, std::memory_order_release);
+  }
   bool IsPoisoned() const { return poisoned_.load(std::memory_order_acquire); }
   void EnsureNotPoisoned() const;
 
@@ -126,7 +141,7 @@ class VulkanContext {
   std::unordered_map<PipelineKey, std::unique_ptr<Pipeline>, PipelineKeyHash>
       pipelines_;
   std::mutex queue_mutex_;
-  std::atomic<bool> poisoned_{false};
+  mutable std::atomic<bool> poisoned_{false};
 };
 
 }  // namespace vulkan_backend

@@ -25,6 +25,7 @@
 // clang-format on
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -170,8 +171,8 @@ class UniqueHandle {
     }
     parent_ = Parent{};
   }
-  Handle Get() const { return handle_; }
-  Parent GetParent() const { return parent_; }
+  Handle Get() const noexcept { return handle_; }
+  Parent GetParent() const noexcept { return parent_; }
 
  private:
   Handle handle_ = VK_NULL_HANDLE;
@@ -313,6 +314,14 @@ struct SemaphoreDeleter {
     }
   }
 };
+struct QueryPoolDeleter {
+  static void Destroy(const DeviceOwner& owner, VkQueryPool handle) noexcept {
+    if (owner.dispatch != nullptr &&
+        owner.dispatch->vkDestroyQueryPool != nullptr) {
+      owner.dispatch->vkDestroyQueryPool(owner.device, handle, nullptr);
+    }
+  }
+};
 
 inline std::atomic<int>& ValidationErrorCount() {
   static std::atomic<int> count{0};
@@ -412,13 +421,13 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
   VulkanLoader& loader = VulkanLoader::Get();
   if (!loader.Loaded()) throw Exception(loader.Error());
   const uint32_t loader_version = loader.ApiVersion();
-  if (VK_VERSION_MAJOR(loader_version) < 1 ||
-      (VK_VERSION_MAJOR(loader_version) == 1 &&
-       VK_VERSION_MINOR(loader_version) < 3)) {
+  if (VK_API_VERSION_MAJOR(loader_version) < 1 ||
+      (VK_API_VERSION_MAJOR(loader_version) == 1 &&
+       VK_API_VERSION_MINOR(loader_version) < 3)) {
     throw Exception(
         "Vulkan loader does not support Vulkan 1.3 (loader version " +
-        std::to_string(VK_VERSION_MAJOR(loader_version)) + "." +
-        std::to_string(VK_VERSION_MINOR(loader_version)) + ").");
+        std::to_string(VK_API_VERSION_MAJOR(loader_version)) + "." +
+        std::to_string(VK_API_VERSION_MINOR(loader_version)) + ").");
   }
   auto has_layer = [&loader](const char* name) {
     const std::vector<VkLayerProperties> layers =
@@ -462,9 +471,9 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
   VkApplicationInfo app_info{};
   app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   app_info.pApplicationName = app_name;
-  app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+  app_info.applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
   app_info.pEngineName = "lc0";
-  app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+  app_info.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
   app_info.apiVersion = VK_API_VERSION_1_3;
   VkInstanceCreateInfo create_info{};
   create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -495,7 +504,7 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
 struct PhysicalDeviceInfo {
   VkPhysicalDevice physical_device = VK_NULL_HANDLE;
   VkPhysicalDeviceProperties properties{};
-  uint32_t queue_family = UINT32_MAX;
+  uint32_t queue_family = std::numeric_limits<uint32_t>::max();
 };
 
 inline int DeviceTypeRank(VkPhysicalDeviceType type) {
@@ -534,8 +543,8 @@ inline std::vector<PhysicalDeviceInfo> EnumerateComputeDevices(
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     dispatch.vkGetPhysicalDeviceProperties2(device, &props2);
     const uint32_t api = props2.properties.apiVersion;
-    if (VK_VERSION_MAJOR(api) < 1 ||
-        (VK_VERSION_MAJOR(api) == 1 && VK_VERSION_MINOR(api) < 3)) {
+    if (VK_API_VERSION_MAJOR(api) < 1 ||
+        (VK_API_VERSION_MAJOR(api) == 1 && VK_API_VERSION_MINOR(api) < 3)) {
       continue;
     }
     uint32_t family_count = 0;
@@ -549,7 +558,8 @@ inline std::vector<PhysicalDeviceInfo> EnumerateComputeDevices(
       dispatch.vkGetPhysicalDeviceQueueFamilyProperties2(device, &family_count,
                                                          families.data());
     }
-    uint32_t queue_family = UINT32_MAX;
+    constexpr uint32_t invalid_family = std::numeric_limits<uint32_t>::max();
+    uint32_t queue_family = invalid_family;
     for (uint32_t i = 0; i < family_count; ++i) {
       if ((families[i].queueFamilyProperties.queueFlags &
            VK_QUEUE_COMPUTE_BIT) != 0) {
@@ -557,7 +567,7 @@ inline std::vector<PhysicalDeviceInfo> EnumerateComputeDevices(
         break;
       }
     }
-    if (queue_family == UINT32_MAX) continue;
+    if (queue_family == invalid_family) continue;
     PhysicalDeviceInfo info;
     info.physical_device = device;
     info.properties = props2.properties;
@@ -614,6 +624,14 @@ class Device {
   }
   bool HasRobustness2() const { return has_robustness2_; }
   bool HasMaintenance5() const { return has_maintenance5_; }
+  bool HasShaderFloat16() const { return has_shader_float16_; }
+  bool HasStorageBuffer16BitAccess() const { return has_storage_buffer_16bit_; }
+  bool HasNativeFp16() const {
+    return has_shader_float16_ && has_storage_buffer_16bit_;
+  }
+  bool HasIntegerDotProduct() const { return has_integer_dot_product_; }
+  uint32_t TimestampValidBits() const { return timestamp_valid_bits_; }
+  float TimestampPeriod() const { return properties_.limits.timestampPeriod; }
   VkDeviceSize NonCoherentAtomSize() const {
     return properties_.limits.nonCoherentAtomSize;
   }
@@ -632,7 +650,6 @@ class Device {
                           VkMemoryPropertyFlags preferred = 0) const;
 
  private:
-  InstanceDispatch instance_dispatch_;
   DeviceDispatch dispatch_;
   UniqueHandle<VkDevice, DeviceDispatch*, DeviceDeleter> device_;
   VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
@@ -642,8 +659,12 @@ class Device {
   VkPhysicalDeviceMemoryProperties memory_properties_{};
   bool has_robustness2_ = false;
   bool has_maintenance5_ = false;
+  bool has_shader_float16_ = false;
+  bool has_storage_buffer_16bit_ = false;
+  bool has_integer_dot_product_ = false;
   bool has_subgroup_size_control_ = false;
   bool has_compute_full_subgroups_ = false;
+  uint32_t timestamp_valid_bits_ = 0;
   uint32_t min_subgroup_size_ = 0;
   uint32_t max_subgroup_size_ = 0;
   uint32_t max_compute_workgroup_subgroups_ = 0;
@@ -656,8 +677,8 @@ inline DeviceOwner MakeDeviceOwner(const Device& device) {
 
 inline Device::Device(const Instance& instance,
                       VkPhysicalDevice physical_device, uint32_t queue_family,
-                      const Options& options)
-    : instance_dispatch_(instance.Dispatch()) {
+                      const Options& options) {
+  const InstanceDispatch& instance_dispatch = instance.Dispatch();
   if (instance.Get() == VK_NULL_HANDLE || physical_device == VK_NULL_HANDLE) {
     throw Exception("Cannot create Vulkan device from invalid handles.");
   }
@@ -668,17 +689,17 @@ inline Device::Device(const Instance& instance,
   }
   VkPhysicalDeviceProperties2 base_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-  instance_dispatch_.vkGetPhysicalDeviceProperties2(physical_device,
-                                                    &base_props);
+  instance_dispatch.vkGetPhysicalDeviceProperties2(physical_device,
+                                                   &base_props);
   const uint32_t api = base_props.properties.apiVersion;
-  if (VK_VERSION_MAJOR(api) < 1 ||
-      (VK_VERSION_MAJOR(api) == 1 && VK_VERSION_MINOR(api) < 3)) {
+  if (VK_API_VERSION_MAJOR(api) < 1 ||
+      (VK_API_VERSION_MAJOR(api) == 1 && VK_API_VERSION_MINOR(api) < 3)) {
     throw Exception("Vulkan device does not support Vulkan 1.3 (reports " +
-                    std::to_string(VK_VERSION_MAJOR(api)) + "." +
-                    std::to_string(VK_VERSION_MINOR(api)) + ").");
+                    std::to_string(VK_API_VERSION_MAJOR(api)) + "." +
+                    std::to_string(VK_API_VERSION_MINOR(api)) + ").");
   }
   uint32_t family_count = 0;
-  instance_dispatch_.vkGetPhysicalDeviceQueueFamilyProperties2(
+  instance_dispatch.vkGetPhysicalDeviceQueueFamilyProperties2(
       physical_device, &family_count, nullptr);
   if (queue_family >= family_count) {
     throw Exception("Invalid Vulkan queue family index: " +
@@ -688,18 +709,20 @@ inline Device::Device(const Instance& instance,
   for (auto& family : families) {
     family.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
   }
-  instance_dispatch_.vkGetPhysicalDeviceQueueFamilyProperties2(
+  instance_dispatch.vkGetPhysicalDeviceQueueFamilyProperties2(
       physical_device, &family_count, families.data());
   if (queue_family >= family_count ||
       (families[queue_family].queueFamilyProperties.queueFlags &
        VK_QUEUE_COMPUTE_BIT) == 0) {
     throw Exception("Vulkan queue family does not support compute.");
   }
+  const uint32_t timestamp_valid_bits =
+      families[queue_family].queueFamilyProperties.timestampValidBits;
   const std::vector<VkExtensionProperties> extensions =
       EnumerateVulkanArray<VkExtensionProperties>(
-          [this, physical_device](uint32_t* count,
-                                  VkExtensionProperties* data) {
-            return instance_dispatch_.vkEnumerateDeviceExtensionProperties(
+          [&instance_dispatch, physical_device](uint32_t* count,
+                                                VkExtensionProperties* data) {
+            return instance_dispatch.vkEnumerateDeviceExtensionProperties(
                 physical_device, nullptr, count, data);
           });
   auto has_extension = [&](const char* name) {
@@ -715,6 +738,8 @@ inline Device::Device(const Instance& instance,
 
   VkPhysicalDeviceFeatures2 supported{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  VkPhysicalDeviceVulkan11Features f11{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
   VkPhysicalDeviceVulkan12Features f12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceVulkan13Features f13{
@@ -723,7 +748,8 @@ inline Device::Device(const Instance& instance,
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
   VkPhysicalDeviceMaintenance5FeaturesKHR f_maint5{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-  supported.pNext = &f12;
+  supported.pNext = &f11;
+  f11.pNext = &f12;
   f12.pNext = &f13;
   if (ext_robustness2) {
     f13.pNext = &f_robust;
@@ -731,14 +757,14 @@ inline Device::Device(const Instance& instance,
   } else if (ext_maintenance5) {
     f13.pNext = &f_maint5;
   }
-  instance_dispatch_.vkGetPhysicalDeviceFeatures2(physical_device, &supported);
+  instance_dispatch.vkGetPhysicalDeviceFeatures2(physical_device, &supported);
 
   VkPhysicalDeviceSubgroupSizeControlProperties subgroup_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
   VkPhysicalDeviceProperties2 props2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   props2.pNext = &subgroup_props;
-  instance_dispatch_.vkGetPhysicalDeviceProperties2(physical_device, &props2);
+  instance_dispatch.vkGetPhysicalDeviceProperties2(physical_device, &props2);
 
   struct Requirement {
     bool present;
@@ -747,14 +773,19 @@ inline Device::Device(const Instance& instance,
   const bool has_subgroup_size_control = f13.subgroupSizeControl != 0;
   const bool has_compute_full_subgroups =
       has_subgroup_size_control && f13.computeFullSubgroups != 0;
-  const Requirement requirements[] = {
+  const bool has_shader_float16 = f12.shaderFloat16 != 0;
+  const bool has_storage_buffer_16bit = f11.storageBuffer16BitAccess != 0;
+  const bool has_uniform_storage_16bit =
+      f11.uniformAndStorageBuffer16BitAccess != 0;
+  const bool has_integer_dot_product = f13.shaderIntegerDotProduct != 0;
+  const std::array<Requirement, 5> requirements = {{
       {supported.features.robustBufferAccess != 0, "robustBufferAccess"},
       {f12.timelineSemaphore != 0, "timelineSemaphore"},
       {f13.synchronization2 != 0, "synchronization2"},
       {options.required_subgroup_size == 0 || has_subgroup_size_control,
        "subgroupSizeControl"},
-      {!options.require_float16 || f12.shaderFloat16 != 0, "shaderFloat16"},
-  };
+      {!options.require_float16 || has_shader_float16, "shaderFloat16"},
+  }};
   for (const Requirement& requirement : requirements) {
     if (!requirement.present) {
       throw Exception(
@@ -783,14 +814,20 @@ inline Device::Device(const Instance& instance,
       VkPhysicalDeviceFeatures2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   supported.features = {};
   supported.features.robustBufferAccess = VK_TRUE;
+  f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+  f11.storageBuffer16BitAccess = has_storage_buffer_16bit ? VK_TRUE : VK_FALSE;
+  f11.uniformAndStorageBuffer16BitAccess =
+      has_uniform_storage_16bit ? VK_TRUE : VK_FALSE;
   f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  f12.shaderFloat16 = options.require_float16 ? VK_TRUE : VK_FALSE;
+  f12.shaderFloat16 = has_shader_float16 ? VK_TRUE : VK_FALSE;
   f12.timelineSemaphore = VK_TRUE;
   f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   f13.subgroupSizeControl = has_subgroup_size_control ? VK_TRUE : VK_FALSE;
   f13.computeFullSubgroups = has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
   f13.synchronization2 = VK_TRUE;
-  supported.pNext = &f12;
+  f13.shaderIntegerDotProduct = has_integer_dot_product ? VK_TRUE : VK_FALSE;
+  supported.pNext = &f11;
+  f11.pNext = &f12;
   f12.pNext = &f13;
   if (enable_robustness2) {
     f_robust = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
@@ -831,13 +868,13 @@ inline Device::Device(const Instance& instance,
       enabled_extensions.empty() ? nullptr : enabled_extensions.data();
 
   VkDevice handle = VK_NULL_HANDLE;
-  VK_CHECK(instance_dispatch_.vkCreateDevice(physical_device, &create_info,
-                                             nullptr, &handle));
+  VK_CHECK(instance_dispatch.vkCreateDevice(physical_device, &create_info,
+                                            nullptr, &handle));
   try {
-    VulkanLoader::Get().LoadDevice(instance_dispatch_, handle, &dispatch_);
+    VulkanLoader::Get().LoadDevice(instance_dispatch, handle, &dispatch_);
   } catch (...) {
-    if (instance_dispatch_.vkDestroyDevice != nullptr) {
-      instance_dispatch_.vkDestroyDevice(handle, nullptr);
+    if (instance_dispatch.vkDestroyDevice != nullptr) {
+      instance_dispatch.vkDestroyDevice(handle, nullptr);
     }
     throw;
   }
@@ -850,15 +887,19 @@ inline Device::Device(const Instance& instance,
   properties_ = props2.properties;
   VkPhysicalDeviceMemoryProperties2 memory_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-  instance_dispatch_.vkGetPhysicalDeviceMemoryProperties2(physical_device,
-                                                          &memory_props);
+  instance_dispatch.vkGetPhysicalDeviceMemoryProperties2(physical_device,
+                                                         &memory_props);
   memory_properties_ = memory_props.memoryProperties;
   physical_device_ = physical_device;
   queue_family_ = queue_family;
   has_robustness2_ = enable_robustness2;
   has_maintenance5_ = enable_maintenance5;
+  has_shader_float16_ = has_shader_float16;
+  has_storage_buffer_16bit_ = has_storage_buffer_16bit;
+  has_integer_dot_product_ = has_integer_dot_product;
   has_subgroup_size_control_ = has_subgroup_size_control;
   has_compute_full_subgroups_ = has_compute_full_subgroups;
+  timestamp_valid_bits_ = timestamp_valid_bits;
   min_subgroup_size_ = subgroup_props.minSubgroupSize;
   max_subgroup_size_ = subgroup_props.maxSubgroupSize;
   max_compute_workgroup_subgroups_ =
@@ -869,16 +910,17 @@ inline Device::Device(const Instance& instance,
 inline uint32_t Device::FindMemoryType(uint32_t type_bits,
                                        VkMemoryPropertyFlags required,
                                        VkMemoryPropertyFlags preferred) const {
-  uint32_t fallback = UINT32_MAX;
+  constexpr uint32_t invalid_type = std::numeric_limits<uint32_t>::max();
+  uint32_t fallback = invalid_type;
   for (uint32_t i = 0; i < memory_properties_.memoryTypeCount; ++i) {
     if ((type_bits & (1u << i)) == 0) continue;
     const VkMemoryPropertyFlags flags =
         memory_properties_.memoryTypes[i].propertyFlags;
     if ((flags & required) != required) continue;
     if ((flags & preferred) == preferred) return i;
-    if (fallback == UINT32_MAX) fallback = i;
+    if (fallback == invalid_type) fallback = i;
   }
-  if (fallback == UINT32_MAX) {
+  if (fallback == invalid_type) {
     throw Exception(
         "No Vulkan memory type satisfies the requested properties.");
   }
@@ -940,9 +982,12 @@ class CommandBuffer {
 
 class CommandPool {
  public:
-  explicit CommandPool(const Device& device)
+  explicit CommandPool(const Device& device,
+                       VkCommandPoolCreateFlags flags =
+                           VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                           VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
       : owner_(MakeDeviceOwner(device)),
-        pool_(Create(owner_, device.QueueFamily()), owner_) {}
+        pool_(Create(owner_, device.QueueFamily(), flags), owner_) {}
   ~CommandPool() = default;
   CommandPool(const CommandPool&) = delete;
   CommandPool& operator=(const CommandPool&) = delete;
@@ -976,11 +1021,11 @@ class CommandPool {
   }
 
  private:
-  static VkCommandPool Create(const DeviceOwner& owner, uint32_t queue_family) {
+  static VkCommandPool Create(const DeviceOwner& owner, uint32_t queue_family,
+                              VkCommandPoolCreateFlags flags) {
     VkCommandPoolCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
-                 VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    info.flags = flags;
     info.queueFamilyIndex = queue_family;
     VkCommandPool handle = VK_NULL_HANDLE;
     VK_CHECK(owner.dispatch->vkCreateCommandPool(owner.device, &info, nullptr,
@@ -1550,8 +1595,8 @@ class DescriptorSet {
         owner_.dispatch->vkFreeDescriptorSets != nullptr) {
       // Destructors must not throw; a failure means the pool is already gone,
       // which validation reports as a programming error.
-      (void)owner_.dispatch->vkFreeDescriptorSets(owner_.device, pool_, 1,
-                                                  &set_);
+      static_cast<void>(owner_.dispatch->vkFreeDescriptorSets(owner_.device,
+                                                              pool_, 1, &set_));
     }
     set_ = VK_NULL_HANDLE;
     pool_ = VK_NULL_HANDLE;
@@ -1761,6 +1806,52 @@ class TimelineSemaphore {
  private:
   DeviceOwner owner_;
   UniqueHandle<VkSemaphore, DeviceOwner, SemaphoreDeleter> semaphore_;
+};
+
+class QueryPool {
+ public:
+  QueryPool(const Device& device, VkQueryType query_type, uint32_t query_count)
+      : owner_(MakeDeviceOwner(device)), query_count_(query_count) {
+    if (query_count == 0) {
+      throw Exception("Vulkan query pool count must not be zero.");
+    }
+    VkQueryPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    info.queryType = query_type;
+    info.queryCount = query_count;
+    VkQueryPool handle = VK_NULL_HANDLE;
+    VK_CHECK(owner_.dispatch->vkCreateQueryPool(owner_.device, &info, nullptr,
+                                                &handle));
+    pool_ = UniqueHandle<VkQueryPool, DeviceOwner, QueryPoolDeleter>(handle,
+                                                                     owner_);
+  }
+  ~QueryPool() = default;
+  QueryPool(const QueryPool&) = delete;
+  QueryPool& operator=(const QueryPool&) = delete;
+  QueryPool(QueryPool&& other) noexcept
+      : owner_(other.owner_),
+        pool_(std::move(other.pool_)),
+        query_count_(other.query_count_) {
+    other.owner_ = DeviceOwner{};
+    other.query_count_ = 0;
+  }
+  QueryPool& operator=(QueryPool&& other) noexcept {
+    if (this != &other) {
+      pool_ = std::move(other.pool_);
+      owner_ = other.owner_;
+      query_count_ = other.query_count_;
+      other.owner_ = DeviceOwner{};
+      other.query_count_ = 0;
+    }
+    return *this;
+  }
+  VkQueryPool Get() const noexcept { return pool_.Get(); }
+  uint32_t Count() const noexcept { return query_count_; }
+
+ private:
+  DeviceOwner owner_;
+  UniqueHandle<VkQueryPool, DeviceOwner, QueryPoolDeleter> pool_;
+  uint32_t query_count_ = 0;
 };
 
 }  // namespace vulkan_backend

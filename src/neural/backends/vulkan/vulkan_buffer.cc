@@ -18,11 +18,10 @@
 
 #include "vulkan_buffer.h"
 
-#include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
-#include <utility>
-#include <vector>
+#include <memory>
 
 namespace lczero {
 namespace vulkan_backend {
@@ -32,21 +31,24 @@ namespace {
 struct MemoryCandidate {
   VkMemoryPropertyFlags required = 0;
   VkMemoryPropertyFlags preferred = 0;
+  VkMemoryPropertyFlags avoided = 0;
 };
 
 uint32_t SelectMemoryType(const VkPhysicalDeviceMemoryProperties& mem_props,
                           uint32_t type_bits,
                           std::initializer_list<MemoryCandidate> candidates) {
   for (const MemoryCandidate& candidate : candidates) {
+    uint32_t fallback = std::numeric_limits<uint32_t>::max();
     for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
       if ((type_bits & (1u << i)) == 0) continue;
       const VkMemoryPropertyFlags flags =
           mem_props.memoryTypes[i].propertyFlags;
-      if ((flags & candidate.required) == candidate.required &&
-          (flags & candidate.preferred) == candidate.preferred) {
-        return i;
-      }
+      if ((flags & candidate.required) != candidate.required) continue;
+      if ((flags & candidate.avoided) != 0) continue;
+      if ((flags & candidate.preferred) == candidate.preferred) return i;
+      if (fallback == std::numeric_limits<uint32_t>::max()) fallback = i;
     }
+    if (fallback != std::numeric_limits<uint32_t>::max()) return fallback;
   }
   throw Exception("No Vulkan memory type satisfies the requested properties.");
 }
@@ -55,66 +57,48 @@ uint32_t SelectStagingMemoryType(
     const VkPhysicalDeviceMemoryProperties& mem_props, uint32_t type_bits) {
   return SelectMemoryType(mem_props, type_bits,
                           {{VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                            0},
-                           {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
-                           {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            0},
+                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0},
                            {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT},
-                           {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}});
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0}});
 }
 
 uint32_t SelectArenaMemoryType(
     const VkPhysicalDeviceMemoryProperties& mem_props, uint32_t type_bits,
     Arena::Kind kind) {
   if (kind == Arena::Kind::kHostIo) {
+    // Prefer coherent + cached host-visible memory so CPU readbacks (policy,
+    // WDL, moves) avoid uncached write-combining stalls on discrete GPUs while
+    // also matching cached unified memory on integrated GPUs.
     return SelectMemoryType(mem_props, type_bits,
                             {{VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                              0},
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
                              {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
-                             {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT},
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
                              {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT},
-                             {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}});
+                              VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0}});
   }
+  // Device-local arenas (weights and activations): prefer pure DEVICE_LOCAL
+  // VRAM first (essential on discrete GPUs with limited BAR and allows GPU
+  // memory compression on integrated GPUs), then unified host-visible VRAM,
+  // then host-visible fallback (e.g. lavapipe).
   return SelectMemoryType(mem_props, type_bits,
-                          {{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            0},
-                           {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT},
+                          {{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT},
                            {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT},
-                           {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT},
-                           {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT},
+                            0},
                            {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT}});
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0}});
 }
 
 }  // namespace
 
-Arena::Arena(const VulkanContext& context, uint64_t capacity,
+Arena::Arena(VulkanContext& context, uint64_t capacity,
              VkBufferUsageFlags usage, Kind kind)
     : context_(&context),
       buffer_(context.DeviceInfo(), capacity, usage),
@@ -165,7 +149,7 @@ BufferSlice Arena::Slice(Tensor tensor) const {
       range > context_->MaxArenaRange() - offset) {
     throw Exception("Vulkan arena tensor slice is outside its buffer range.");
   }
-  if (offset % context_->ArenaAlignment() != 0) {
+  if ((offset & (context_->ArenaAlignment() - 1)) != 0) {
     throw Exception("Vulkan arena tensor offset is not aligned.");
   }
   return BufferSlice{buffer_.Get(), size, offset, range};
@@ -293,10 +277,8 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
   bool submitted = false;
   try {
     {
-      std::lock_guard<std::mutex> lock(
-          const_cast<VulkanContext*>(context_)->QueueMutex());
-      const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence->Get(),
-                                                         &submitted);
+      std::lock_guard<std::mutex> lock(context_->QueueMutex());
+      context_->SubmitLocked(&submit, fence->Get(), &submitted);
     }
     context_->WaitFence(fence->Get(), timeout_ns);
   } catch (...) {

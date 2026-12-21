@@ -1,0 +1,148 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Fused Winograd F(4x4, 3x3) Output Transform + Bias + Activation + optional
+// NHWC write and/or Next-Conv Input Transform.
+//
+// Decomposition: local_size_x = 128 = 4 tiles (t = tid>>5) x 32 consecutive
+// channels (tx = tid&31, 64 B full cache line per tile across 2 SG16 subgroups,
+// 1 scalar channel per thread -> zero GRF spilling!).
+// Shared memory: board_s[64][32] fp16 = 4096 B, 1 barrier when FLAGS bit1.
+// Grid: x = ceil(C / 32), y = NB, z = 1.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+#include "winograd_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint NB;
+  uint C;
+  uint ACT;
+  uint FLAGS;  // bit0: write Y NHWC, bit1: write V_next
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer M { float16_t m_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Bias { float bias_el[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Y { float16_t y_el[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer VNext {
+  float16_t v_el[];
+};
+
+shared float16_t board_s[64][32];  // 4096 B
+
+void main() {
+  const uint n = gl_WorkGroupID.y;
+  if (n >= pc.NB) return;  // workgroup-uniform
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 31u;
+  const uint t = tid >> 5u;  // 0..3 tile
+  const uint c = gl_WorkGroupID.x * 32u + tx;
+  const bool c_ok = c < pc.C;
+  const uint total_nt = pc.NB * 4u;
+  const uint nt = n * 4u + t;
+  const uint slice_stride = total_nt * pc.C;
+  const uint tile_off = nt * pc.C + c;
+  const uint ty_base = (t >> 1u) * 4u;
+  const uint tx_base = (t & 1u) * 4u;
+  const bool write_y = (pc.FLAGS & 1u) != 0u;
+  const bool write_v = (pc.FLAGS & 2u) != 0u;
+
+  if (c_ok) {
+    float tmp[4][6];
+    for (uint col = 0u; col < 6u; ++col) {
+      const float m0 = float(m_el[(0u * 6u + col) * slice_stride + tile_off]);
+      const float m1 = float(m_el[(1u * 6u + col) * slice_stride + tile_off]);
+      const float m2 = float(m_el[(2u * 6u + col) * slice_stride + tile_off]);
+      const float m3 = float(m_el[(3u * 6u + col) * slice_stride + tile_off]);
+      const float m4 = float(m_el[(4u * 6u + col) * slice_stride + tile_off]);
+      const float m5 = float(m_el[(5u * 6u + col) * slice_stride + tile_off]);
+      wino_at_6(m0, m1, m2, m3, m4, m5, tmp[0][col], tmp[1][col], tmp[2][col],
+                tmp[3][col]);
+    }
+
+    const float bias = bias_el[c];
+    const uint y_board_base = n * 64u * pc.C + c;
+    for (uint r = 0u; r < 4u; ++r) {
+      float o0, o1, o2, o3;
+      wino_at_6(tmp[r][0], tmp[r][1], tmp[r][2], tmp[r][3], tmp[r][4],
+                tmp[r][5], o0, o1, o2, o3);
+      const float16_t v0 = to_f16_clamped(activate(o0 + bias, pc.ACT));
+      const float16_t v1 = to_f16_clamped(activate(o1 + bias, pc.ACT));
+      const float16_t v2 = to_f16_clamped(activate(o2 + bias, pc.ACT));
+      const float16_t v3 = to_f16_clamped(activate(o3 + bias, pc.ACT));
+      const uint hw0 = (ty_base + r) * 8u + tx_base;
+      if (write_y) {
+        y_el[y_board_base + (hw0 + 0u) * pc.C] = v0;
+        y_el[y_board_base + (hw0 + 1u) * pc.C] = v1;
+        y_el[y_board_base + (hw0 + 2u) * pc.C] = v2;
+        y_el[y_board_base + (hw0 + 3u) * pc.C] = v3;
+      }
+      if (write_v) {
+        board_s[hw0 + 0u][tx] = v0;
+        board_s[hw0 + 1u][tx] = v1;
+        board_s[hw0 + 2u][tx] = v2;
+        board_s[hw0 + 3u][tx] = v3;
+      }
+    }
+  }
+
+  if (!write_v) return;  // workgroup-uniform
+  barrier();
+  if (!c_ok) return;
+
+  const int y0 = int(ty_base) - 1;
+  const int x0 = int(tx_base) - 1;
+  float itmp[6][6];
+  for (int col = 0; col < 6; ++col) {
+    const int bx = x0 + col;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f;
+    if (bx >= 0 && bx < 8) {
+      const uint ux = uint(bx);
+      if (y0 + 0 >= 0 && y0 + 0 < 8)
+        d0 = float(board_s[uint(y0 + 0) * 8u + ux][tx]);
+      if (y0 + 1 >= 0 && y0 + 1 < 8)
+        d1 = float(board_s[uint(y0 + 1) * 8u + ux][tx]);
+      if (y0 + 2 >= 0 && y0 + 2 < 8)
+        d2 = float(board_s[uint(y0 + 2) * 8u + ux][tx]);
+      if (y0 + 3 >= 0 && y0 + 3 < 8)
+        d3 = float(board_s[uint(y0 + 3) * 8u + ux][tx]);
+      if (y0 + 4 >= 0 && y0 + 4 < 8)
+        d4 = float(board_s[uint(y0 + 4) * 8u + ux][tx]);
+      if (y0 + 5 >= 0 && y0 + 5 < 8)
+        d5 = float(board_s[uint(y0 + 5) * 8u + ux][tx]);
+    }
+    wino_bt_6(d0, d1, d2, d3, d4, d5, itmp[0][col], itmp[1][col], itmp[2][col],
+              itmp[3][col], itmp[4][col], itmp[5][col]);
+  }
+  for (uint row = 0u; row < 6u; ++row) {
+    float v0, v1, v2, v3, v4, v5;
+    wino_bt_6(itmp[row][0], itmp[row][1], itmp[row][2], itmp[row][3],
+              itmp[row][4], itmp[row][5], v0, v1, v2, v3, v4, v5);
+    const uint p0 = row * 6u;
+    v_el[(p0 + 0u) * slice_stride + tile_off] = to_f16_clamped(v0);
+    v_el[(p0 + 1u) * slice_stride + tile_off] = to_f16_clamped(v1);
+    v_el[(p0 + 2u) * slice_stride + tile_off] = to_f16_clamped(v2);
+    v_el[(p0 + 3u) * slice_stride + tile_off] = to_f16_clamped(v3);
+    v_el[(p0 + 4u) * slice_stride + tile_off] = to_f16_clamped(v4);
+    v_el[(p0 + 5u) * slice_stride + tile_off] = to_f16_clamped(v5);
+  }
+}

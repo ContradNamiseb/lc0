@@ -179,15 +179,20 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
       device_.MaxComputeWorkgroupSubgroups();
   limits_.has_subgroup_size_control = device_.HasSubgroupSizeControl();
   limits_.has_compute_full_subgroups = device_.HasComputeFullSubgroups();
+  limits_.has_shader_float16 = device_.HasShaderFloat16();
+  limits_.has_storage_buffer_16bit = device_.HasStorageBuffer16BitAccess();
+  limits_.has_integer_dot_product = device_.HasIntegerDotProduct();
+  limits_.timestamp_valid_bits = device_.TimestampValidBits();
+  limits_.timestamp_period = device_.TimestampPeriod();
   limits_.required_subgroup_size_stages = device_.RequiredSubgroupSizeStages();
 
   pipeline_cache_ = std::make_unique<PipelineCache>(device_);
 
   if (verbose) {
     CERR << "Vulkan GPU " << gpu_id_ << ": " << props.deviceName;
-    CERR << "Vulkan API " << VK_VERSION_MAJOR(props.apiVersion) << "."
-         << VK_VERSION_MINOR(props.apiVersion) << "."
-         << VK_VERSION_PATCH(props.apiVersion) << ", driver "
+    CERR << "Vulkan API " << VK_API_VERSION_MAJOR(props.apiVersion) << "."
+         << VK_API_VERSION_MINOR(props.apiVersion) << "."
+         << VK_API_VERSION_PATCH(props.apiVersion) << ", driver "
          << props.driverVersion;
     CERR << "Vulkan limits: maxStorageBufferRange="
          << limits_.max_storage_buffer_range
@@ -198,7 +203,8 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
          << ", subgroupSize=" << limits_.subgroup_size
          << ", maxComputeWorkgroupSubgroups="
          << limits_.max_compute_workgroup_subgroups << ", subgroupSizeControl="
-         << (limits_.has_subgroup_size_control ? "true" : "false");
+         << (limits_.has_subgroup_size_control ? "true" : "false")
+         << ", nativeFp16=" << (HasNativeFp16() ? "true" : "false");
   }
 }
 
@@ -232,6 +238,12 @@ uint32_t VulkanContext::ResolveSubgroupSize(
 void VulkanContext::ValidateKernel(KernelId kernel,
                                    uint32_t required_subgroup_size) const {
   const ShaderInfo& info = GetShaderInfo(kernel);
+  if (info.requires_fp16 && !HasNativeFp16()) {
+    throw Exception(
+        "Device does not support native FP16 compute/storage "
+        "required by kernel " +
+        std::string(info.name) + ".");
+  }
   const VkPhysicalDeviceLimits& limits = limits_.properties;
   if (info.shared_bytes > limits.maxComputeSharedMemorySize) {
     throw Exception("Device supports only " +
@@ -373,6 +385,12 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) return it->second->Get();
   const ShaderInfo& info = GetShaderInfo(kernel);
+  if (info.requires_fp16 && !HasNativeFp16()) {
+    throw Exception(
+        "Device does not support native FP16 compute/storage "
+        "required by kernel " +
+        std::string(info.name) + ".");
+  }
   const VkPipelineLayout layout = GetPipelineLayoutLocked(info.binding_count);
   ShaderModule module(device_, info.spirv, info.word_count);
   // Non-subgroup kernels must not be pinned to the requested subgroup size
@@ -631,13 +649,13 @@ void VulkanContext::WaitFence(VkFence fence, uint64_t timeout_ns) const {
   const VkResult result = device_.Dispatch().vkWaitForFences(
       DeviceHandle(), 1, &fence, VK_TRUE, timeout_ns);
   if (result == VK_TIMEOUT) {
-    const_cast<VulkanContext*>(this)->MarkPoisoned();
+    MarkPoisoned();
     throw Exception("Vulkan GPU did not complete within " +
                     std::to_string(timeout_ns / 1000000ULL) +
                     " ms; possible driver hang/TDR.");
   }
   if (result != VK_SUCCESS) {
-    const_cast<VulkanContext*>(this)->MarkPoisoned();
+    MarkPoisoned();
     CheckVk(result, "vkWaitForFences", __FILE__, __LINE__);
   }
 }

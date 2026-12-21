@@ -1,0 +1,144 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Vectorized Single-Pass Register-Cached FP16 LayerNorm.
+//
+// Fast path (C == 256, SG == 16): loads each token's X/Bias/Skip ONCE into 4
+// vec4 registers per lane (16 floats = 32 GRFs, zero spilling!), computes exact
+// mean and variance from registers with zero re-reads, and writes coalesced
+// f16vec4 outputs (3x fewer memory reads and 3x fewer activations vs layernorm).
+// General path (e.g. smolgen LN2 C == 2048): vectorized f16vec4/vec4 streaming.
+//
+// Exact same 6 bindings, 28-byte push constants, and grid as layernorm.comp.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "lc0_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint ROWS;
+  uint C;
+  uint ACT;
+  uint HAS_SKIP;
+  uint HAS_BIAS;
+  float EPS;
+  float ALPHA;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer X { f16vec4 x_v4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Skip { f16vec4 skip_v4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Bias { vec4 bias_v4[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Gamma { vec4 g_v4[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Beta { vec4 b_v4[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Y { f16vec4 y_v4[]; };
+
+vec4 activate4(const vec4 x, const uint act) {
+  if (act == ACT_NONE) return x;
+  if (act == ACT_SWISH) {
+    return vec4(activate(x.x, ACT_SWISH), activate(x.y, ACT_SWISH),
+                activate(x.z, ACT_SWISH), activate(x.w, ACT_SWISH));
+  }
+  return vec4(activate(x.x, act), activate(x.y, act), activate(x.z, act),
+              activate(x.w, act));
+}
+
+vec4 load_v4(const uint row_v4, const uint cv) {
+  vec4 r = vec4(x_v4[row_v4 + cv]);
+  if (pc.HAS_BIAS != 0u) r += bias_v4[cv];
+  r = activate4(r, pc.ACT) * pc.ALPHA;
+  if (pc.HAS_SKIP != 0u) r += vec4(skip_v4[row_v4 + cv]);
+  return r;
+}
+
+f16vec4 norm_store(const vec4 v, const uint cv, const float mean,
+                   const float den, const bool stats_ok) {
+  const vec4 b = b_v4[cv];
+  const vec4 o = stats_ok ? fma(g_v4[cv], (v - mean) * den, b) : b;
+  return f16vec4(clamp(o, vec4(-65504.0f), vec4(65504.0f)));
+}
+
+void main() {
+  if (pc.C == 0u || (pc.C & 7u) != 0u) return;
+  const uint SG = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint nsub = gl_WorkGroupSize.x / SG;
+  const uint row = gl_WorkGroupID.x * nsub + gl_SubgroupID;
+  if (row >= pc.ROWS) return;
+
+  const uint c_v4 = pc.C >> 2u;
+  const uint row_v4 = row * c_v4;
+
+  if (pc.C == 256u && SG == 16u) {
+    // Single-pass register-cached path (64 f16vec4 = 4 per lane across SG=16).
+    const uint c0 = lane;
+    const uint c1 = lane + 16u;
+    const uint c2 = lane + 32u;
+    const uint c3 = lane + 48u;
+
+    const vec4 v0 = load_v4(row_v4, c0);
+    const vec4 v1 = load_v4(row_v4, c1);
+    const vec4 v2 = load_v4(row_v4, c2);
+    const vec4 v3 = load_v4(row_v4, c3);
+
+    const float s = dot(v0 + v1 + v2 + v3, vec4(1.0f));
+    const float mean = subgroupAdd(s) * (1.0f / 256.0f);
+
+    const vec4 d0 = v0 - mean;
+    const vec4 d1 = v1 - mean;
+    const vec4 d2 = v2 - mean;
+    const vec4 d3 = v3 - mean;
+    const float vs =
+        dot(d0, d0) + dot(d1, d1) + dot(d2, d2) + dot(d3, d3);
+    const float raw_var = subgroupAdd(vs) * (1.0f / 256.0f);
+    const bool stats_ok = (mean >= -1.0e30f) && (mean <= 1.0e30f) &&
+                          (raw_var >= 0.0f) && (raw_var <= 1.0e30f);
+    const float den = stats_ok ? inversesqrt(raw_var + pc.EPS) : 0.0f;
+
+    y_v4[row_v4 + c0] = norm_store(v0, c0, mean, den, stats_ok);
+    y_v4[row_v4 + c1] = norm_store(v1, c1, mean, den, stats_ok);
+    y_v4[row_v4 + c2] = norm_store(v2, c2, mean, den, stats_ok);
+    y_v4[row_v4 + c3] = norm_store(v3, c3, mean, den, stats_ok);
+    return;
+  }
+
+  // General vectorized path (e.g. smolgen LN2 C=2048 or non-16 SG).
+  float s = 0.0f;
+  for (uint cv = lane; cv < c_v4; cv += SG) {
+    s += dot(load_v4(row_v4, cv), vec4(1.0f));
+  }
+  const float mean = subgroupAdd(s) / float(pc.C);
+
+  float vs = 0.0f;
+  for (uint cv = lane; cv < c_v4; cv += SG) {
+    const vec4 d = load_v4(row_v4, cv) - mean;
+    vs += dot(d, d);
+  }
+  const float raw_var = subgroupAdd(vs) / float(pc.C);
+  const bool stats_ok = (mean >= -1.0e30f) && (mean <= 1.0e30f) &&
+                        (raw_var >= 0.0f) && (raw_var <= 1.0e30f);
+  const float den = stats_ok ? inversesqrt(raw_var + pc.EPS) : 0.0f;
+
+  for (uint cv = lane; cv < c_v4; cv += SG) {
+    y_v4[row_v4 + cv] =
+        norm_store(load_v4(row_v4, cv), cv, mean, den, stats_ok);
+  }
+}

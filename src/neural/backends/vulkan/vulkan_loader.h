@@ -116,7 +116,12 @@ namespace vulkan_backend {
   X(vkDestroySemaphore)                \
   X(vkSignalSemaphore)                 \
   X(vkWaitSemaphores)                  \
-  X(vkGetSemaphoreCounterValue)
+  X(vkGetSemaphoreCounterValue)        \
+  X(vkCreateQueryPool)                 \
+  X(vkDestroyQueryPool)                \
+  X(vkCmdResetQueryPool)               \
+  X(vkCmdWriteTimestamp2)              \
+  X(vkGetQueryPoolResults)
 
 struct InstanceDispatch {
 #define LC0_DECLARE_VULKAN_FN(name) PFN_##name name = nullptr;
@@ -140,7 +145,7 @@ class VulkanLoader {
   // Test seam: try the given loader library names in order instead of the
   // platform default.
   explicit VulkanLoader(const std::vector<std::string>& library_names);
-  ~VulkanLoader();
+  ~VulkanLoader() noexcept;
   VulkanLoader(const VulkanLoader&) = delete;
   VulkanLoader& operator=(const VulkanLoader&) = delete;
   VulkanLoader(VulkanLoader&&) = delete;
@@ -172,9 +177,9 @@ class VulkanLoader {
   VulkanLoader();
 
   bool OpenLibrary(const std::string& name, std::string* error);
-  void UnloadLibrary();
+  void UnloadLibrary() noexcept;
   void* LoadSymbol(const char* name) const;
-  void ClearFunctions();
+  void ClearFunctions() noexcept;
 
   void* library_ = nullptr;
   std::string error_;

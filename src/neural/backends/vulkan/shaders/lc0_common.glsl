@@ -77,10 +77,20 @@ float activate(float x, const uint act) {
   }
 }
 
+// Clamps to the finite fp16 range and maps NaN to 0 so an overflowing FP16
+// accumulation tile can never poison downstream FP32 reductions/stores.
+vec4 sanitize_finite(vec4 v) {
+  v = clamp(v, vec4(-65504.0f), vec4(65504.0f));
+  return vec4(v.x == v.x ? v.x : 0.0f, v.y == v.y ? v.y : 0.0f,
+              v.z == v.z ? v.z : 0.0f, v.w == v.w ? v.w : 0.0f);
+}
+
 // fp16 storage saturates to +/-Inf above 65504; clamp before packing so
 // overflow from activation/bias paths stays a large finite fp16 instead.
 uint packHalf2x16Clamped(vec2 v) {
-  return packHalf2x16(clamp(v, vec2(-65504.0f), vec2(65504.0f)));
+  v = clamp(v, vec2(-65504.0f), vec2(65504.0f));
+  v = vec2(v.x == v.x ? v.x : 0.0f, v.y == v.y ? v.y : 0.0f);
+  return packHalf2x16(v);
 }
 
 #endif

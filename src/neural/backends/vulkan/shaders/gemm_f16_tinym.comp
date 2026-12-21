@@ -1,0 +1,118 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Tiny-M (M <= 8, BATCH == 1) High-Occupancy Split-K Vectorized FP16 GEMM.
+//
+// Decomposition: local_size_x = 128 = 16 K-slices (ky=0..15) x 8 N-pairs
+// (tx=0..7 -> 16 contiguous N cols/WG). Doubles WG count and quadruples K
+// parallelism over the 64-thread version for B=1..8 projections, using
+// vectorized f16vec4 loads along K (K multiple of 8).
+// Shared memory: red[16][8][8] vec2 = 8192 B. Grid: x=1, y=ceil(N/16), z=1.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint M;
+  uint K;
+  uint NLOG;
+  uint NPAD;
+  uint ACT;
+  uint FLAGS;
+  uint DST_COL_OFFSET;
+  uint BATCH_COUNT;
+  uint A_STRIDE;
+  uint W_STRIDE;
+  uint C_STRIDE;
+  float OUT_SCALE;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer A { f16vec4 a_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { f16vec2 w_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Bias { float bias_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Skip { f16vec2 skip_el[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { uint c_el[]; };
+
+shared vec2 red[16][8][8];  // 16 K-slices x 8 M-rows x 8 N-pairs = 8192 B
+
+void main() {
+  const uint M = pc.M;
+  const uint K = pc.K;
+  const uint nlog = pc.NLOG;
+  if (M == 0u || M > 8u || K == 0u || nlog == 0u) return;
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 7u;   // 0..7  -> 2 N cols
+  const uint ky = tid >> 3u;  // 0..15 -> K slice
+  const uint n_pair = gl_WorkGroupID.y * 8u + tx;
+  const uint col = n_pair * 2u;
+  const uint k_v4 = K >> 2u;
+  const uint n_pairs = nlog >> 1u;
+  const bool n_ok = col < nlog;
+
+  vec2 acc[8];
+  for (uint m = 0u; m < 8u; ++m) acc[m] = vec2(0.0f);
+
+  if (n_ok) {
+    for (uint k4 = ky; k4 < k_v4; k4 += 16u) {
+      const uint k = k4 * 4u;
+      const vec2 w0 = vec2(w_el[(k + 0u) * n_pairs + n_pair]);
+      const vec2 w1 = vec2(w_el[(k + 1u) * n_pairs + n_pair]);
+      const vec2 w2 = vec2(w_el[(k + 2u) * n_pairs + n_pair]);
+      const vec2 w3 = vec2(w_el[(k + 3u) * n_pairs + n_pair]);
+      for (uint m = 0u; m < M; ++m) {
+        const vec4 av = vec4(a_el[m * k_v4 + k4]);
+        acc[m] = fma(vec2(av.x), w0, acc[m]);
+        acc[m] = fma(vec2(av.y), w1, acc[m]);
+        acc[m] = fma(vec2(av.z), w2, acc[m]);
+        acc[m] = fma(vec2(av.w), w3, acc[m]);
+      }
+    }
+  }
+  for (uint m = 0u; m < M; ++m) {
+    red[ky][m][tx] = acc[m];
+  }
+  barrier();
+
+  if (!n_ok || ky >= M) return;
+  vec2 s = vec2(0.0f);
+  for (uint i = 0u; i < 16u; ++i) {
+    s += red[i][ky][tx];
+  }
+  s *= pc.OUT_SCALE;
+  if ((pc.FLAGS & 1u) != 0u) {
+    s += vec2(bias_el[col], bias_el[col + 1u]);
+  }
+  const uint dst_col = pc.DST_COL_OFFSET + col;
+  if ((pc.FLAGS & 2u) != 0u) {
+    s += vec2(skip_el[ky * (pc.NPAD >> 1u) + (dst_col >> 1u)]);
+  }
+  s.x = activate(s.x, pc.ACT);
+  s.y = activate(s.y, pc.ACT);
+  if ((pc.FLAGS & 4u) != 0u) {
+    const uint dst = ky * pc.NPAD + dst_col;
+    c_el[dst + 0u] = floatBitsToUint(s.x);
+    c_el[dst + 1u] = floatBitsToUint(s.y);
+  } else {
+    const uint dst = ky * (pc.NPAD >> 1u) + (dst_col >> 1u);
+    c_el[dst] = packHalf2x16Clamped(s);
+  }
+}

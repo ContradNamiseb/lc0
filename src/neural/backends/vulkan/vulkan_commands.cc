@@ -18,7 +18,6 @@
 
 #include "vulkan_commands.h"
 
-#include <algorithm>
 #include <array>
 #include <string>
 
@@ -28,11 +27,13 @@ namespace vulkan_backend {
 CommandRecorder::CommandRecorder(VulkanContext& context,
                                  VkCommandBuffer command_buffer,
                                  VkDescriptorPool descriptor_pool,
-                                 uint32_t required_subgroup_size)
+                                 uint32_t required_subgroup_size,
+                                 const PipelineTable* pipeline_table)
     : context_(context),
       command_buffer_(command_buffer),
       descriptor_pool_(descriptor_pool),
-      required_subgroup_size_(required_subgroup_size) {}
+      required_subgroup_size_(required_subgroup_size),
+      pipeline_table_(pipeline_table) {}
 
 void CommandRecorder::ComputeBarrier() {
   if (command_buffer_ == VK_NULL_HANDLE) {
@@ -55,7 +56,8 @@ void CommandRecorder::ComputeBarrier() {
 void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
                                   uint32_t grid_y, uint32_t grid_z,
                                   const void* push, uint32_t push_size,
-                                  std::span<const BufferSlice> bindings) {
+                                  std::span<const BufferSlice> bindings,
+                                  bool emit_barrier) {
   context_.EnsureNotPoisoned();
   if (command_buffer_ == VK_NULL_HANDLE || descriptor_pool_ == VK_NULL_HANDLE) {
     throw Exception(
@@ -63,7 +65,14 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
         "and descriptor pool.");
   }
   const ShaderInfo& info = GetShaderInfo(kernel);
-  context_.ValidateKernel(kernel, required_subgroup_size_);
+  const size_t kernel_idx = static_cast<size_t>(kernel);
+  const bool fast_cached =
+      pipeline_table_ != nullptr &&
+      kernel_idx < pipeline_table_->pipelines.size() &&
+      pipeline_table_->pipelines[kernel_idx] != VK_NULL_HANDLE;
+  if (!fast_cached) {
+    context_.ValidateKernel(kernel, required_subgroup_size_);
+  }
   if (push == nullptr || push_size == 0 || push_size > kPushConstantBytes) {
     throw Exception("Invalid Vulkan push-constant block for kernel " +
                     std::string(info.name) + ".");
@@ -109,7 +118,7 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
           "kernel " +
           std::string(info.name) + ".");
     }
-    if ((slice.offset % alignment) != 0) {
+    if ((slice.offset & (alignment - 1)) != 0) {
       throw Exception("Vulkan binding offset is not aligned for kernel " +
                       std::string(info.name) + ".");
     }
@@ -117,8 +126,10 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
         VkDescriptorBufferInfo{slice.buffer, slice.offset, slice.range};
   }
 
+  const uint32_t binding_count = static_cast<uint32_t>(bindings.size());
   const VkDescriptorSetLayout set_layout =
-      context_.GetDescriptorSetLayout(static_cast<uint32_t>(bindings.size()));
+      fast_cached ? pipeline_table_->set_layouts[binding_count]
+                  : context_.GetDescriptorSetLayout(binding_count);
   VkDescriptorSetAllocateInfo alloc{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
   alloc.descriptorPool = descriptor_pool_;
@@ -143,22 +154,41 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
     write.pBufferInfo = &buffer_infos[i];
   }
   context_.Dispatch().vkUpdateDescriptorSets(
-      context_.DeviceHandle(), static_cast<uint32_t>(bindings.size()),
-      writes.data(), 0, nullptr);
+      context_.DeviceHandle(), binding_count, writes.data(), 0, nullptr);
 
   const VkPipeline pipeline =
-      context_.GetPipeline(kernel, required_subgroup_size_);
+      fast_cached ? pipeline_table_->pipelines[kernel_idx]
+                  : context_.GetPipeline(kernel, required_subgroup_size_);
   const VkPipelineLayout layout =
-      context_.GetPipelineLayout(static_cast<uint32_t>(bindings.size()));
-  context_.Dispatch().vkCmdBindPipeline(
-      command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      fast_cached ? pipeline_table_->layouts[binding_count]
+                  : context_.GetPipelineLayout(binding_count);
+  if (pipeline != last_pipeline_) {
+    context_.Dispatch().vkCmdBindPipeline(
+        command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    last_pipeline_ = pipeline;
+  }
   context_.Dispatch().vkCmdBindDescriptorSets(command_buffer_,
                                               VK_PIPELINE_BIND_POINT_COMPUTE,
                                               layout, 0, 1, &set, 0, nullptr);
   context_.Dispatch().vkCmdPushConstants(
       command_buffer_, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+  const bool record_ts = timestamp_pool_ != VK_NULL_HANDLE &&
+                         profiled_kernels_ != nullptr &&
+                         timestamp_cursor_ + 2 <= timestamp_capacity_;
+  if (record_ts) {
+    context_.Dispatch().vkCmdWriteTimestamp2(
+        command_buffer_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        timestamp_pool_, timestamp_cursor_);
+  }
   context_.Dispatch().vkCmdDispatch(command_buffer_, grid_x, grid_y, grid_z);
-  ComputeBarrier();
+  if (record_ts) {
+    context_.Dispatch().vkCmdWriteTimestamp2(
+        command_buffer_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        timestamp_pool_, timestamp_cursor_ + 1);
+    profiled_kernels_->push_back(kernel);
+    timestamp_cursor_ += 2;
+  }
+  if (emit_barrier) ComputeBarrier();
 }
 
 }  // namespace vulkan_backend

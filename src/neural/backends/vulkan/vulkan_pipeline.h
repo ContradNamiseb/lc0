@@ -43,6 +43,17 @@ enum class KernelId : uint32_t {
   kAttnQkSoftmax,
   kAttnAv,
   kSoftmax64,
+  kGemmF16Slm,
+  kGemmF16SlmWino,
+  kGemmF16SlmSmall,
+  kGemmF16TinyM,
+  kWinogradInput,
+  kWinogradOutIn,
+  kWinogradOutSe128,
+  kWinogradOutSe192,
+  kAttnFused,
+  kLayernormF16,
+  kPolicyAttnQkF16,
   kCount,
 };
 
@@ -54,6 +65,7 @@ struct ShaderInfo {
   uint32_t shared_bytes = 0;
   uint32_t binding_count = 0;
   bool uses_subgroups = false;
+  bool requires_fp16 = false;
 };
 
 const ShaderInfo& GetShaderInfo(KernelId kernel);
@@ -65,14 +77,11 @@ inline bool IsSupportedSubgroupSize(uint32_t subgroup_size) {
 struct PipelineKey {
   KernelId kernel = KernelId::kExpandPlanes;
   uint32_t required_subgroup_size = 0;
-  bool operator==(const PipelineKey& other) const {
-    return kernel == other.kernel &&
-           required_subgroup_size == other.required_subgroup_size;
-  }
+  bool operator==(const PipelineKey& other) const = default;
 };
 
 struct PipelineKeyHash {
-  size_t operator()(const PipelineKey& key) const {
+  size_t operator()(const PipelineKey& key) const noexcept {
     return std::hash<uint32_t>{}((static_cast<uint32_t>(key.kernel) << 16) ^
                                  key.required_subgroup_size);
   }

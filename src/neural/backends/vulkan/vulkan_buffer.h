@@ -87,8 +87,8 @@ class Arena {
     kDeviceLocal,  // weights/activations; prefers device-local host-visible
   };
 
-  Arena(const VulkanContext& context, uint64_t capacity,
-        VkBufferUsageFlags usage, Kind kind);
+  Arena(VulkanContext& context, uint64_t capacity, VkBufferUsageFlags usage,
+        Kind kind);
   ~Arena() noexcept;
   Arena(const Arena&) = delete;
   Arena& operator=(const Arena&) = delete;
@@ -118,7 +118,7 @@ class Arena {
   void Invalidate(uint64_t offset, uint64_t size) const;
 
  private:
-  const VulkanContext* context_ = nullptr;
+  VulkanContext* context_ = nullptr;
   Buffer buffer_;
   std::unique_ptr<DeviceMemory> memory_;
   BumpAllocator allocator_;
