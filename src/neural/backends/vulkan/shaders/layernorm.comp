@@ -1,0 +1,145 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Encoder / smolgen LayerNorm with optional bias, skip connection and input
+// activation.
+//
+//   v_i  = activate(x_i + bias_i, ACT) * ALPHA + (HAS_SKIP ? skip_i : 0)
+//   mean = sum(v_i) / C ; var = sum((v_i - mean)^2) / C
+//   out_i = beta_i + gamma_i * (v_i - mean) * (1 / sqrt(var + EPS))
+//
+// Mirrors CUDA layer_norm_kernel (cuda/common_kernels.cu:944-1105):
+//   - encoder LN1/LN2: bias = mha_dense_b / ffn_dense2_b, skip = residual,
+//     ACT = NONE, ALPHA = (2 * num_encoders)^-0.25 (20^-0.25 for T1),
+//     EPS = 1e-6 (is_pe_dense_embedding_ ? 1e-3 : 1e-6).
+//   - smolgen LN1/LN2: bias = smol_dense1_b / smol_dense2_b, no skip,
+//     ACT = SWISH, ALPHA = 1, EPS = 1e-3, C = 256 then 2048.
+//     (BLAS applies the activation in the preceding dense layer; algebraically
+//     identical: activate(x + bias) before normalisation.)
+//
+// Three streaming passes re-read x/bias/skip from L2 (512 B per token at
+// C=256, 4 KB at C=2048), so the same shader handles C=2048 comfortably
+// within the 32 KB shared-memory limit. No shared memory, no barriers.
+// If the variance overflows to +Inf or becomes NaN, den is forced to 0 so the
+// output stays finite (beta) instead of producing Inf * 0 = NaN.
+//
+// Runtime parameters: push { uint ROWS; uint C; uint ACT; uint HAS_SKIP;
+//   uint HAS_BIAS; float EPS; float ALPHA; }  (28 bytes)
+// C must be a multiple of 8. One subgroup per row; local_size_x = 128 ->
+// 128/SG rows per workgroup. Grid: ceil(ROWS / (128 / SG)).
+// Host must bind valid storage buffers for all 6 bindings (alias X for unused
+// ones). Y must not alias X/Skip. Early return is subgroup-uniform.
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -o built/layernorm.spv
+//          layernorm.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "lc0_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint ROWS;      // tokens (batch * 64) or batch (smolgen LN)
+  uint C;         // channels, multiple of 8
+  uint ACT;       // internal activation id (ACT_NONE for encoder LN, ACT_SWISH for smolgen)
+  uint HAS_SKIP;  // 1 for encoder LN, 0 for smolgen LN
+  uint HAS_BIAS;  // 1 when bias_el is used
+  float EPS;      // 1e-6 (T1 encoder) or 1e-3 (smolgen)
+  float ALPHA;    // (2 * num_encoders)^-0.25 or 1.0
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer X     { uint x_el[]; };      // [ROWS][C] fp16
+layout(std430, set = 0, binding = 1) readonly buffer Skip  { uint skip_el[]; };   // [ROWS][C] fp16
+layout(std430, set = 0, binding = 2) readonly buffer Bias  { float bias_el[]; };  // [C] fp32
+layout(std430, set = 0, binding = 3) readonly buffer Gamma { float g_el[]; };     // [C] fp32
+layout(std430, set = 0, binding = 4) readonly buffer Beta  { float b_el[]; };     // [C] fp32
+layout(std430, set = 0, binding = 5) writeonly buffer Y    { uint y_el[]; };      // [ROWS][C] fp16
+
+struct V8 { vec4 a; vec4 b; };
+
+V8 load_v(const uint rowBase, const uint cv) {
+  const uint b = rowBase + cv * 4u;
+  const uint c = cv * 8u;
+  V8 r;
+  r.a = vec4(unpackHalf2x16(x_el[b]), unpackHalf2x16(x_el[b + 1u]));
+  r.b = vec4(unpackHalf2x16(x_el[b + 2u]), unpackHalf2x16(x_el[b + 3u]));
+  if (pc.HAS_BIAS != 0u) {
+    r.a += vec4(bias_el[c], bias_el[c + 1u], bias_el[c + 2u], bias_el[c + 3u]);
+    r.b += vec4(bias_el[c + 4u], bias_el[c + 5u], bias_el[c + 6u], bias_el[c + 7u]);
+  }
+  r.a = vec4(activate(r.a.x, pc.ACT), activate(r.a.y, pc.ACT),
+             activate(r.a.z, pc.ACT), activate(r.a.w, pc.ACT)) * pc.ALPHA;
+  r.b = vec4(activate(r.b.x, pc.ACT), activate(r.b.y, pc.ACT),
+             activate(r.b.z, pc.ACT), activate(r.b.w, pc.ACT)) * pc.ALPHA;
+  if (pc.HAS_SKIP != 0u) {
+    r.a += vec4(unpackHalf2x16(skip_el[b]), unpackHalf2x16(skip_el[b + 1u]));
+    r.b += vec4(unpackHalf2x16(skip_el[b + 2u]), unpackHalf2x16(skip_el[b + 3u]));
+  }
+  return r;
+}
+
+void main() {
+  if ((pc.C & 7u) != 0u) return;  // workgroup-uniform contract guard
+  const uint SG = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint nsub = gl_WorkGroupSize.x / SG;
+  const uint row = gl_WorkGroupID.x * nsub + gl_SubgroupID;
+  if (row >= pc.ROWS) return;  // subgroup-uniform; no barrier/shared follows
+  const uint kw = pc.C >> 1;   // fp16 words per row
+  const uint cvn = pc.C >> 3;  // vec8 chunks per row
+  const uint rowBase = row * kw;
+
+  // Pass 1: mean of v.
+  float s = 0.0f;
+  for (uint cv = lane; cv < cvn; cv += SG) {
+    const V8 v = load_v(rowBase, cv);
+    s += dot(v.a, vec4(1.0f)) + dot(v.b, vec4(1.0f));
+  }
+  const float mean = subgroupAdd(s) / float(pc.C);
+
+  // Pass 2: variance.
+  float vs = 0.0f;
+  for (uint cv = lane; cv < cvn; cv += SG) {
+    const V8 v = load_v(rowBase, cv);
+    const vec4 d0 = v.a - mean;
+    const vec4 d1 = v.b - mean;
+    vs += dot(d0, d0) + dot(d1, d1);
+  }
+  const float raw_var = subgroupAdd(vs) / float(pc.C);
+  const bool stats_ok = (mean >= -1.0e30f) && (mean <= 1.0e30f) &&
+                        (raw_var >= 0.0f) && (raw_var <= 1.0e30f);
+  const float den = stats_ok ? 1.0f / sqrt(raw_var + pc.EPS) : 0.0f;
+  const float center = stats_ok ? mean : 0.0f;
+
+  // Pass 3: normalise, affine, store as fp16 pairs.
+  for (uint cv = lane; cv < cvn; cv += SG) {
+    const V8 v = load_v(rowBase, cv);
+    const uint c = cv * 8u;
+    const vec4 g0 = vec4(g_el[c], g_el[c + 1u], g_el[c + 2u], g_el[c + 3u]);
+    const vec4 g1 = vec4(g_el[c + 4u], g_el[c + 5u], g_el[c + 6u], g_el[c + 7u]);
+    const vec4 b0 = vec4(b_el[c], b_el[c + 1u], b_el[c + 2u], b_el[c + 3u]);
+    const vec4 b1 = vec4(b_el[c + 4u], b_el[c + 5u], b_el[c + 6u], b_el[c + 7u]);
+    const vec4 o0 = b0 + g0 * ((v.a - center) * den);
+    const vec4 o1 = b1 + g1 * ((v.b - center) * den);
+    const uint outBase = rowBase + cv * 4u;
+    y_el[outBase + 0u] = packHalf2x16Clamped(o0.xy);
+    y_el[outBase + 1u] = packHalf2x16Clamped(o0.zw);
+    y_el[outBase + 2u] = packHalf2x16Clamped(o1.xy);
+    y_el[outBase + 3u] = packHalf2x16Clamped(o1.zw);
+  }
+}

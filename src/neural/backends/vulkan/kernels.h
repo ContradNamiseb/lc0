@@ -101,5 +101,49 @@ struct HeadsWdlMlhPush {
 };
 static_assert(sizeof(HeadsWdlMlhPush) == 12);
 
+struct InputPreprocessAttnPush {
+  uint32_t n;
+  uint32_t opad;
+};
+static_assert(sizeof(InputPreprocessAttnPush) == 8);
+
+struct InputGatingPush {
+  uint32_t nb;
+  uint32_t c;
+};
+static_assert(sizeof(InputGatingPush) == 8);
+
+struct LayernormPush {
+  uint32_t rows;
+  uint32_t c;
+  uint32_t act;
+  uint32_t has_skip;
+  uint32_t has_bias;
+  float eps;
+  float alpha;
+};
+static_assert(sizeof(LayernormPush) == 28);
+
+struct AttnQkSoftmaxPush {
+  uint32_t nb;
+  uint32_t h;
+  uint32_t hd;
+  uint32_t flags;
+  float scale;
+};
+static_assert(sizeof(AttnQkSoftmaxPush) == 20);
+
+struct AttnAvPush {
+  uint32_t nb;
+  uint32_t h;
+  uint32_t hd;
+};
+static_assert(sizeof(AttnAvPush) == 12);
+
+struct Softmax64Push {
+  uint32_t rows;
+};
+static_assert(sizeof(Softmax64Push) == 4);
+
 }  // namespace vulkan_backend
 }  // namespace lczero

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "utils/logging.h"
@@ -46,6 +47,41 @@ InputsOutputs::Resources::Resources(VulkanContext& context, int max_batch_size,
   (void)wdl;
 }
 
+IoArenaPlan PlanIoArena(int max_batch_size, bool wdl, uint64_t max_range,
+                        uint64_t alignment) {
+  if (max_batch_size <= 0) {
+    throw Exception("Invalid Vulkan slot dimensions.");
+  }
+  const uint64_t batch = static_cast<uint64_t>(max_batch_size);
+  const uint64_t masks_bytes =
+      CheckedMul(CheckedMul(batch, kInputPlanes), sizeof(uint64_t));
+  const uint64_t values_bytes =
+      CheckedMul(CheckedMul(batch, kInputPlanes), sizeof(float));
+  const uint64_t policy_bytes =
+      CheckedMul(CheckedMul(batch, kNumOutputPolicy), sizeof(float));
+  const uint64_t value_bytes =
+      CheckedMul(CheckedMul(batch, wdl ? 3 : 1), sizeof(float));
+  const uint64_t moves_bytes = CheckedMul(batch, sizeof(float));
+  BumpAllocator planner(max_range, alignment, max_range);
+  const auto plan = [&planner](uint64_t bytes) {
+    const BumpAllocator::Slice slice = planner.Allocate(bytes);
+    if (slice.offset > std::numeric_limits<uint32_t>::max() ||
+        slice.size > std::numeric_limits<uint32_t>::max()) {
+      throw Exception("Vulkan I/O tensor exceeds 32-bit offsets.");
+    }
+    return Tensor{static_cast<uint32_t>(slice.offset),
+                  static_cast<uint32_t>(slice.size)};
+  };
+  IoArenaPlan plan_result;
+  plan_result.masks = plan(masks_bytes);
+  plan_result.input_values = plan(values_bytes);
+  plan_result.policy = plan(policy_bytes);
+  plan_result.value = plan(value_bytes);
+  plan_result.moves = plan(moves_bytes);
+  plan_result.capacity = planner.Used();
+  return plan_result;
+}
+
 InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
                              bool wdl, uint32_t dispatch_count,
                              uint64_t timeout_ns,
@@ -69,19 +105,14 @@ InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
       CheckedMul(CheckedMul(batch, wdl ? 3 : 1), sizeof(float));
   const uint64_t moves_bytes = CheckedMul(batch, sizeof(float));
 
-  BumpAllocator planner(context.MaxArenaRange(), context.ArenaAlignment(),
-                        context.MaxArenaRange());
-  const auto plan = [&planner](uint64_t bytes) {
-    const BumpAllocator::Slice slice = planner.Allocate(bytes);
-    return Tensor{static_cast<uint32_t>(slice.offset),
-                  static_cast<uint32_t>(slice.size)};
-  };
-  masks_ = plan(masks_bytes);
-  input_values_ = plan(values_bytes);
-  policy_ = plan(policy_bytes);
-  value_ = plan(value_bytes);
-  moves_ = plan(moves_bytes);
-  const uint64_t arena_capacity = planner.Used();
+  const IoArenaPlan plan = PlanIoArena(
+      max_batch_size, wdl, context.MaxArenaRange(), context.ArenaAlignment());
+  const uint64_t arena_capacity = plan.capacity;
+  masks_ = plan.masks;
+  input_values_ = plan.input_values;
+  policy_ = plan.policy;
+  value_ = plan.value;
+  moves_ = plan.moves;
   resources_ = std::make_unique<Resources>(context, max_batch_size, wdl,
                                            dispatch_count, arena_capacity);
   // Verify that the real arena allocator produces the planned offsets.

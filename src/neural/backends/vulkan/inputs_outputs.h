@@ -30,6 +30,18 @@
 namespace lczero {
 namespace vulkan_backend {
 
+struct IoArenaPlan {
+  Tensor masks;
+  Tensor input_values;
+  Tensor policy;
+  Tensor value;
+  Tensor moves;
+  uint64_t capacity = 0;
+};
+
+IoArenaPlan PlanIoArena(int max_batch_size, bool wdl, uint64_t max_range,
+                        uint64_t alignment);
+
 // One pooled compute slot: host-visible I/O buffer with 64-byte aligned
 // sub-regions allocated through a BumpAllocator, descriptor pool, command
 // pool/buffer, fence and WDL softmax scratch. Destructor never throws and

@@ -37,6 +37,12 @@ enum class KernelId : uint32_t {
   kPromotionLogits,
   kPolicyMap,
   kHeadsWdlMlh,
+  kInputPreprocessAttn,
+  kInputGating,
+  kLayernorm,
+  kAttnQkSoftmax,
+  kAttnAv,
+  kSoftmax64,
   kCount,
 };
 

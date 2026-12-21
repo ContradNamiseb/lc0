@@ -36,6 +36,15 @@ namespace vulkan_backend {
 
 class VulkanNetworkComputation;
 
+struct VulkanMemoryBudget {
+  uint64_t weights_bytes = 0;
+  uint64_t activations_bytes = 0;
+  uint64_t io_bytes = 0;
+  uint64_t Total() const {
+    return weights_bytes + activations_bytes + io_bytes;
+  }
+};
+
 class VulkanNetwork : public Network {
  public:
   VulkanNetwork(const WeightsFile& file, const OptionsDict& options);
@@ -46,6 +55,7 @@ class VulkanNetwork : public Network {
   const NetworkCapabilities& GetCapabilities() const override {
     return capabilities_;
   }
+  VulkanMemoryBudget GetMemoryBudget() const;
   std::unique_ptr<NetworkComputation> NewComputation() override;
   bool IsCpu() const override { return false; }
   int GetMiniBatchSize() const override { return opt_batch_size_; }
@@ -69,6 +79,7 @@ class VulkanNetwork : public Network {
   std::unique_ptr<Arena> activations_arena_;
   T74WeightTensors weights_;
   T79WeightTensors t79_weights_;
+  T1WeightTensors t1_weights_;
   Tensor x_;
   Tensor act_a_;
   Tensor act_b_;
@@ -76,15 +87,35 @@ class VulkanNetwork : public Network {
   Tensor policy_embed_;
   Tensor policy_qk_;
   Tensor policy_logits_;
+  Tensor t1_planes_;
+  Tensor t1_pre_;
+  Tensor t1_x_;
+  Tensor t1_x1_;
+  Tensor t1_work_;
+  Tensor t1_work2_;
+  Tensor t1_qkv_;
+  Tensor t1_prob_;
+  Tensor t1_smol_bias_;
+  Tensor t1_smol_a_;
+  Tensor t1_smol_b_;
+  Tensor t1_value_hidden_;
+  Tensor t1_moves_hidden_;
   bool attn_policy_ = false;
+  bool attention_body_ = false;
   std::unique_ptr<ExpandPlanesLayer> expand_;
   std::unique_ptr<Conv3x3Layer> input_conv_;
   std::vector<std::unique_ptr<ResidualBlockLayer>> blocks_;
+  std::unique_ptr<InputPreprocessAttnLayer> t1_preprocess_;
+  std::unique_ptr<GemmLayer> t1_embed_;
+  std::unique_ptr<InputGatingLayer> t1_gating_;
+  std::vector<std::unique_ptr<EncoderBlockLayer>> t1_encoders_;
   std::unique_ptr<PolicyHeadLayer> policy_head_;
   std::unique_ptr<PolicyAttentionHeadLayer> attn_policy_head_;
   std::unique_ptr<FcHeadLayer> value_head_;
   std::unique_ptr<FcHeadLayer> moves_head_;
   std::unique_ptr<HeadsLayer> heads_;
+  uint64_t weights_bytes_ = 0;
+  uint64_t activation_capacity_ = 0;
   int max_batch_size_ = 0;
   int min_batch_size_ = 0;
   int opt_batch_size_ = 0;
