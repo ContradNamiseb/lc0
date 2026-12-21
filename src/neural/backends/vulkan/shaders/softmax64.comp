@@ -49,7 +49,7 @@ void main() {
   if (row >= pc.ROWS) return;                     // subgroup-uniform early exit, no barrier follows
   const uint nv = 64u / SG;
   float v[8];
-  float m = -1.0e38f;
+  float m = -uintBitsToFloat(0x7f800000u);
   for (uint k = 0; k < nv; ++k) {
     v[k] = x_el[row * 64u + lane + k * SG];
     m = max(m, v[k]);
@@ -60,6 +60,11 @@ void main() {
     v[k] = exp(v[k] - m);
     s += v[k];
   }
-  s = 1.0f / subgroupAdd(s);
-  for (uint k = 0; k < nv; ++k) y_el[row * 64u + lane + k * SG] = v[k] * s;
+  const float total = subgroupAdd(s);
+  const bool valid =
+      (total > 0.0f) && (total < uintBitsToFloat(0x7f800000u));
+  const float inv = valid ? 1.0f / total : 0.0f;
+  for (uint k = 0; k < nv; ++k) {
+    y_el[row * 64u + lane + k * SG] = valid ? (v[k] * inv) : 0.0f;
+  }
 }

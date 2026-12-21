@@ -20,9 +20,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -358,13 +360,22 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
   const ShaderInfo& info = GetShaderInfo(kernel);
   const VkPipelineLayout layout = GetPipelineLayoutLocked(info.binding_count);
   ShaderModule module(device_, info.spirv, info.word_count);
+  // Non-subgroup kernels must not be pinned to the requested subgroup size
+  // (VUID-02756: a 256-invocation kernel cannot be pinned to SG=8 on devices
+  // with maxComputeWorkgroupSubgroups=16). Subgroup kernels pin the resolved
+  // size when explicit; fixed-SG devices use REQUIRE_FULL_SUBGROUPS_BIT alone.
+  const uint32_t pipeline_required_subgroup_size =
+      info.uses_subgroups ? required_subgroup_size : 0u;
+  const uint32_t active_subgroup_size = pipeline_required_subgroup_size != 0
+                                            ? pipeline_required_subgroup_size
+                                            : limits_.subgroup_size;
   const bool require_full_subgroups =
-      required_subgroup_size != 0 && info.uses_subgroups &&
-      (info.local_size_x % required_subgroup_size) == 0;
+      info.uses_subgroups && active_subgroup_size != 0 &&
+      (info.local_size_x % active_subgroup_size) == 0;
   auto pipeline = std::make_unique<Pipeline>(
       device_, layout, pipeline_cache_->Get(), module, "main",
       std::vector<VkSpecializationMapEntry>{}, nullptr, 0,
-      required_subgroup_size, require_full_subgroups);
+      pipeline_required_subgroup_size, require_full_subgroups);
   const VkPipeline handle = pipeline->Get();
   pipelines_.emplace(key, std::move(pipeline));
   return handle;
@@ -373,7 +384,12 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
 void VulkanContext::LoadPipelineCache(const std::string& path) {
   if (path.empty()) return;
   std::lock_guard<std::mutex> lock(pipeline_mutex_);
-  if (!loaded_pipeline_cache_paths_.insert(path).second) return;
+  EnsureNotPoisoned();
+  std::error_code canonical_error;
+  const std::filesystem::path canonical = std::filesystem::weakly_canonical(
+      std::filesystem::path(path), canonical_error);
+  const std::string cache_key = canonical_error ? path : canonical.string();
+  if (loaded_pipeline_cache_paths_.contains(cache_key)) return;
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) return;
   const std::streamoff file_size = file.tellg();
@@ -390,6 +406,7 @@ void VulkanContext::LoadPipelineCache(const std::string& path) {
          << "'.";
     return;
   }
+  loaded_pipeline_cache_paths_.insert(cache_key);
   // Corrupt payload bytes are tolerated by vkCreatePipelineCache (it creates
   // an empty cache). Any actual Vulkan error here is an allocation or device
   // failure: poison the context and propagate instead of treating it as a

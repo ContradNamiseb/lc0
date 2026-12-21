@@ -221,6 +221,7 @@ void Arena::Upload(const void* data, uint64_t bytes, uint64_t timeout_ns,
 
 void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
                      uint64_t timeout_ns, bool* submitted_out) {
+  if (submitted_out != nullptr) *submitted_out = false;
   context_->EnsureNotPoisoned();
   if (bytes == 0) return;
   if (data == nullptr) {
@@ -238,7 +239,6 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
   // Device-local, non host-visible: copy through a temporary host-visible
   // staging buffer using a temporary command buffer and fence. Heap owners are
   // released on wait failure so nothing in flight is destroyed.
-  if (submitted_out != nullptr) *submitted_out = false;
   const VkPhysicalDeviceMemoryProperties& mem_props =
       context_->DeviceInfo().MemoryProperties();
   auto staging = std::make_unique<Buffer>(context_->DeviceInfo(), bytes,

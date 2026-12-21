@@ -120,6 +120,11 @@ void main() {
   const uint M = pc.M;
   const uint nlog = pc.NLOG;
   if (M == 0u || nlog == 0u) return;
+  if ((pc.KPAD & 7u) != 0u || (nlog & 7u) != 0u ||
+      (pc.NPAD & 7u) != 0u || (pc.DST_COL_OFFSET & 7u) != 0u ||
+      pc.DST_COL_OFFSET + nlog > pc.NPAD) {
+    return;  // host contract guard: refuse unaligned or out-of-range stores
+  }
   const uint SG = gl_SubgroupSize;
   const uint lane = gl_SubgroupInvocationID;
   const uint sg = gl_SubgroupID;
@@ -258,9 +263,10 @@ void main() {
     float x_ = VAL * pc.OUT_SCALE; \
     if ((flags & 1u) != 0u) x_ += bias_el[nc0 + uint(COL)]; \
     if ((flags & 2u) != 0u) { \
+      const uint skip_col = pc.DST_COL_OFFSET + nc0 + uint(COL); \
       const vec2 s_ = unpackHalf2x16( \
-          skip_el[row * (pc.NPAD >> 1) + ((nc0 + uint(COL)) >> 1)]); \
-      x_ += (((nc0 + uint(COL)) & 1u) != 0u) ? s_.y : s_.x; \
+          skip_el[row * (pc.NPAD >> 1) + (skip_col >> 1)]); \
+      x_ += ((skip_col & 1u) != 0u) ? s_.y : s_.x; \
     } \
     VAL = activate(x_, act); \
   }

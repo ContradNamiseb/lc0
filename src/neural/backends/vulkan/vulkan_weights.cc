@@ -68,6 +68,10 @@ LayerMeta CheckLayer(const pblczero::Weights::Layer& layer,
   if (layer.has_max_val() && !std::isfinite(layer.max_val())) {
     throw Exception(Invalid(name, "non-finite max_val"));
   }
+  if (layer.has_min_val() && layer.has_max_val() &&
+      layer.min_val() > layer.max_val()) {
+    throw Exception(Invalid(name, "min_val is greater than max_val"));
+  }
   const uint64_t element_size = encoding == 4 ? 4 : 2;
   if (layer.params().empty()) {
     if (required) {
@@ -707,7 +711,6 @@ void ValidateT1Weights(const pblczero::Weights& weights) {
                            "ip_emb_ffn_ln_gammas");
   ValidateUnusedEmptyLayer(weights.ip_emb_ffn_ln_betas(),
                            "ip_emb_ffn_ln_betas");
-  ValidateUnusedEmptyLayer(weights.smolgen_b(), "smolgen_b");
 
   const auto require = [](const pblczero::Weights::Layer& layer,
                           const std::string& name, uint64_t expected) {

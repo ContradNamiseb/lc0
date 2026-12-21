@@ -105,6 +105,7 @@ struct BatchResult {
   bool finite = true;
   bool wdl_sum_ok = true;
   bool illegal_ok = true;
+  bool kl_negative = false;
 };
 
 bool CheckWdlConsistency(const NetworkComputation& comp, int sample,
@@ -140,19 +141,22 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
     const double vk_q = vk_comp->GetQVal(i);
     const double vk_d = vk_comp->GetDVal(i);
     const double vk_m = vk_comp->GetMVal(i);
-    if (!std::isfinite(vk_q) || !std::isfinite(vk_d) || !std::isfinite(vk_m)) {
+    const double ref_q = ref_comp->GetQVal(i);
+    const double ref_d = ref_comp->GetDVal(i);
+    const double ref_m = ref_comp->GetMVal(i);
+    if (!std::isfinite(vk_q) || !std::isfinite(vk_d) || !std::isfinite(vk_m) ||
+        !std::isfinite(ref_q) || !std::isfinite(ref_d) ||
+        !std::isfinite(ref_m)) {
       result.finite = false;
     }
-    result.max_q =
-        std::max(result.max_q, std::abs(vk_q - ref_comp->GetQVal(i)));
-    result.max_d =
-        std::max(result.max_d, std::abs(vk_d - ref_comp->GetDVal(i)));
-    const double m_diff = std::abs(vk_m - ref_comp->GetMVal(i));
+    result.max_q = std::max(result.max_q, std::abs(vk_q - ref_q));
+    result.max_d = std::max(result.max_d, std::abs(vk_d - ref_d));
+    const double m_diff = std::abs(vk_m - ref_m);
     if (m_diff > result.max_m) {
       result.max_m = m_diff;
       result.worst_m_sample = i;
       result.worst_m_vk = vk_m;
-      result.worst_m_ref = ref_comp->GetMVal(i);
+      result.worst_m_ref = ref_m;
     }
 
     double sum_error = 0.0;
@@ -190,6 +194,7 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
       if (std::find(legal_indices.begin(), legal_indices.end(), idx) !=
           legal_indices.end()) {
         result.illegal_ok = false;
+        continue;
       }
       legal_indices.push_back(idx);
       vk_logits.push_back(vk_comp->GetPVal(i, idx));
@@ -211,6 +216,7 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
     const std::vector<double> vk_probs = softmax(vk_logits);
     const std::vector<double> ref_probs = softmax(ref_logits);
     double prob_sum = 0.0;
+    double ref_prob_sum = 0.0;
     double kl = 0.0;
     size_t vk_best = 0;
     size_t ref_best = 0;
@@ -219,6 +225,7 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
         result.finite = false;
       }
       prob_sum += vk_probs[k];
+      ref_prob_sum += ref_probs[k];
       result.max_softmax_policy = std::max(
           result.max_softmax_policy, std::abs(vk_probs[k] - ref_probs[k]));
       if (ref_probs[k] > 0.0) {
@@ -228,13 +235,21 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
       if (vk_probs[k] > vk_probs[vk_best]) vk_best = k;
       if (ref_probs[k] > ref_probs[ref_best]) ref_best = k;
     }
-    if (!std::isfinite(kl) || kl < 0.0) {
+    if (!std::isfinite(kl)) {
       result.finite = false;
-    } else if (kl > result.max_kl) {
-      result.max_kl = kl;
-      result.worst_kl_sample = i;
+    } else {
+      if (kl < -1e-12) {
+        result.kl_negative = true;
+      } else if (kl < 0.0) {
+        kl = 0.0;
+      }
+      if (kl > result.max_kl) {
+        result.max_kl = kl;
+        result.worst_kl_sample = i;
+      }
     }
-    if (!std::isfinite(prob_sum) || std::abs(prob_sum - 1.0) > 1e-6) {
+    if (!std::isfinite(prob_sum) || std::abs(prob_sum - 1.0) > 1e-6 ||
+        !std::isfinite(ref_prob_sum) || std::abs(ref_prob_sum - 1.0) > 1e-6) {
       result.illegal_ok = false;
     }
     if (vk_best != ref_best) {
@@ -301,12 +316,13 @@ int main(int argc, char** argv) {
     const auto report = [&](const std::string& prefix, int batch, int fen_index,
                             const BatchResult& r) {
       const bool pass = r.finite && r.wdl_sum_ok && r.illegal_ok &&
-                        r.top1_mismatches == 0 && r.max_q <= value_gate &&
-                        r.max_d <= value_gate &&
+                        !r.kl_negative && r.top1_mismatches == 0 &&
+                        r.max_q <= value_gate && r.max_d <= value_gate &&
                         r.max_softmax_policy <= policy_gate;
       failed = failed || !pass;
       if (fen_index > 0) {
         std::cout << prefix << "fen=" << fen_index << " batch=1"
+                  << " legal_samples=" << r.samples_with_legal
                   << " q=" << r.max_q << " d=" << r.max_d << " m=" << r.max_m
                   << " raw_pol=" << r.max_raw_policy
                   << " soft_pol=" << r.max_softmax_policy << " kl=" << r.max_kl
@@ -320,6 +336,7 @@ int main(int argc, char** argv) {
                   << " finite=" << (r.finite ? 1 : 0)
                   << " wdl_sum=" << (r.wdl_sum_ok ? 1 : 0)
                   << " legal=" << (r.illegal_ok ? 1 : 0)
+                  << " kl_neg=" << (r.kl_negative ? 1 : 0)
                   << " pass=" << (pass ? 1 : 0) << "\n";
       } else {
         std::cout << prefix << "batch=" << batch << " samples=" << r.samples
@@ -337,6 +354,7 @@ int main(int argc, char** argv) {
                   << " finite=" << (r.finite ? 1 : 0)
                   << " wdl_sum=" << (r.wdl_sum_ok ? 1 : 0)
                   << " legal=" << (r.illegal_ok ? 1 : 0)
+                  << " kl_neg=" << (r.kl_negative ? 1 : 0)
                   << " pass=" << (pass ? 1 : 0) << "\n";
       }
     };

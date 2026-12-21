@@ -42,8 +42,7 @@
 // Host requirements: IN_F32=0 requires USED even; USED multiple of 2 for the
 // pair input; out index table contains values in [-1, OUTSZ).
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
-//          -o built/policy_map.spv policy_map.comp
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute -o built/policy_map.spv policy_map.comp
 #version 450
 #include "lc0_common.glsl"
 
