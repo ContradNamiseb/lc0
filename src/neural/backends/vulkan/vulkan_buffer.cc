@@ -214,12 +214,17 @@ void Arena::Invalidate(uint64_t offset, uint64_t size) const {
       context_->DeviceHandle(), 1, &mapped_range));
 }
 
-void Arena::Upload(const void* data, uint64_t bytes) {
-  UploadAt(0, data, bytes);
+void Arena::Upload(const void* data, uint64_t bytes, uint64_t timeout_ns) {
+  UploadAt(0, data, bytes, timeout_ns);
 }
 
-void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes) {
+void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
+                     uint64_t timeout_ns) {
+  context_->EnsureNotPoisoned();
   if (bytes == 0) return;
+  if (data == nullptr) {
+    throw Exception("Vulkan arena upload data must not be null.");
+  }
   if (offset > buffer_.Size() || bytes > buffer_.Size() - offset) {
     throw Exception("Vulkan arena upload exceeds buffer size.");
   }
@@ -230,16 +235,18 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes) {
     return;
   }
   // Device-local, non host-visible: copy through a temporary host-visible
-  // staging buffer using a temporary command buffer and fence.
+  // staging buffer using a temporary command buffer and fence. Heap owners are
+  // released on wait failure so nothing in flight is destroyed.
   const VkPhysicalDeviceMemoryProperties& mem_props =
       context_->DeviceInfo().MemoryProperties();
-  Buffer staging(context_->DeviceInfo(), bytes,
-                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-  const VkMemoryRequirements req = staging.MemoryRequirements();
+  auto staging = std::make_unique<Buffer>(context_->DeviceInfo(), bytes,
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  const VkMemoryRequirements req = staging->MemoryRequirements();
   const uint32_t type = SelectStagingMemoryType(mem_props, req.memoryTypeBits);
-  DeviceMemory staging_memory(context_->DeviceInfo(), req.size, type);
-  staging.Bind(staging_memory.Get(), 0);
-  void* mapped = staging_memory.Map();
+  auto staging_memory =
+      std::make_unique<DeviceMemory>(context_->DeviceInfo(), req.size, type);
+  staging->Bind(staging_memory->Get(), 0);
+  void* mapped = staging_memory->Map();
   std::memcpy(mapped, data, static_cast<size_t>(bytes));
   const VkMemoryPropertyFlags staging_flags =
       mem_props.memoryTypes[type].propertyFlags;
@@ -248,23 +255,23 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes) {
         0, bytes, req.size, context_->DeviceInfo().NonCoherentAtomSize());
     VkMappedMemoryRange range_info{};
     range_info.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    range_info.memory = staging_memory.Get();
+    range_info.memory = staging_memory->Get();
     range_info.offset = range.offset;
     range_info.size = range.size;
     VK_CHECK(context_->Dispatch().vkFlushMappedMemoryRanges(
         context_->DeviceHandle(), 1, &range_info));
   }
-  staging_memory.Unmap();
+  staging_memory->Unmap();
 
-  CommandPool pool(context_->DeviceInfo());
-  CommandBuffer cmd = pool.Allocate();
-  cmd.Begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+  auto pool = std::make_unique<CommandPool>(context_->DeviceInfo());
+  auto cmd = std::make_unique<CommandBuffer>(pool->Allocate());
+  cmd->Begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
   VkBufferCopy copy{};
   copy.srcOffset = 0;
   copy.dstOffset = offset;
   copy.size = bytes;
-  context_->Dispatch().vkCmdCopyBuffer(cmd.Get(), staging.Get(), buffer_.Get(),
-                                       1, &copy);
+  context_->Dispatch().vkCmdCopyBuffer(cmd->Get(), staging->Get(),
+                                       buffer_.Get(), 1, &copy);
   VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
   barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
   barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -274,19 +281,28 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes) {
   VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
   dependency.memoryBarrierCount = 1;
   dependency.pMemoryBarriers = &barrier;
-  context_->Dispatch().vkCmdPipelineBarrier2(cmd.Get(), &dependency);
-  cmd.End();
-  Fence fence(context_->DeviceInfo());
-  VkCommandBuffer handle = cmd.Get();
+  context_->Dispatch().vkCmdPipelineBarrier2(cmd->Get(), &dependency);
+  cmd->End();
+  auto fence = std::make_unique<Fence>(context_->DeviceInfo());
+  VkCommandBuffer handle = cmd->Get();
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &handle;
   {
     std::lock_guard<std::mutex> lock(
         const_cast<VulkanContext*>(context_)->QueueMutex());
-    const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence.Get());
+    const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence->Get());
   }
-  context_->WaitFence(fence.Get(), kDefaultWaitTimeoutNs);
+  try {
+    context_->WaitFence(fence->Get(), timeout_ns);
+  } catch (...) {
+    staging.release();
+    staging_memory.release();
+    pool.release();
+    cmd.release();
+    fence.release();
+    throw;
+  }
 }
 
 }  // namespace vulkan_backend

@@ -65,7 +65,7 @@ jobs:
       - name: Configure
         run: |
           meson setup build --buildtype=release \
-            -Dvulkan=true -Dgtest=true -Dnative_arch=false
+            -Dvulkan=true -Dblas=true -Dgtest=true -Dnative_arch=false
 
       - name: Build
         run: ninja -C build lc0 vk_common_test vk_t74_test vk_extended_check
@@ -82,13 +82,8 @@ jobs:
         run: |
           set -o pipefail
           vulkaninfo --summary
-          ./build/vk_common_test 2>&1 | tee vk_common_test.log
-          ./build/vk_t74_test 2>&1 | tee vk_t74_test.log
-          if grep -Eq 'Validation Error|VUID-' vk_common_test.log vk_t74_test.log; then
-            echo "Vulkan validation errors detected" >&2
-            exit 1
-          fi
-          meson test -C build --suite vulkan --print-errorlogs 2>&1 | tee meson_test.log
+          meson test -C build --suite vulkan --verbose --no-rebuild \
+            --print-errorlogs 2>&1 | tee meson_test.log
           if grep -Eq 'Validation Error|VUID-' meson_test.log; then
             echo "Vulkan validation errors detected in meson test" >&2
             exit 1

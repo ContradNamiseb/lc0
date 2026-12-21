@@ -106,9 +106,12 @@ class Arena {
   // Writes bytes at a tensor's offset (host-visible arena only).
   void Write(const Tensor& tensor, const void* data, uint64_t bytes);
   // Uploads data into the arena at offset 0. For non-host-visible memory a
-  // temporary staging buffer + command buffer + fence is used.
-  void Upload(const void* data, uint64_t bytes);
-  void UploadAt(uint64_t offset, const void* data, uint64_t bytes);
+  // temporary staging buffer + command buffer + fence is used. On wait failure
+  // the staging resources are leaked instead of destroyed while in flight.
+  void Upload(const void* data, uint64_t bytes,
+              uint64_t timeout_ns = kDefaultWaitTimeoutNs);
+  void UploadAt(uint64_t offset, const void* data, uint64_t bytes,
+                uint64_t timeout_ns = kDefaultWaitTimeoutNs);
   void Flush(uint64_t offset, uint64_t size) const;
   void Invalidate(uint64_t offset, uint64_t size) const;
 

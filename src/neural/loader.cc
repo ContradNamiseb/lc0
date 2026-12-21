@@ -99,9 +99,21 @@ std::string DecompressGzip(const std::string& filename) {
     if (sz == static_cast<int>(buffer.size()) - bytes_read) {
       bytes_read = buffer.size();
       if (buffer.size() >= max_decompressed_size) {
-        gzclose(file);
-        throw Exception(
-            "Invalid weight file: decompressed size exceeds limit.");
+        // Probe one byte so a file that ends exactly at the cap is accepted.
+        char extra = 0;
+        const int extra_read = gzread(file, &extra, 1);
+        if (extra_read < 0) {
+          int errnum;
+          const std::string error = gzerror(file, &errnum);
+          gzclose(file);
+          throw Exception(error);
+        }
+        if (extra_read > 0) {
+          gzclose(file);
+          throw Exception(
+              "Invalid weight file: decompressed size exceeds limit.");
+        }
+        break;
       }
       buffer.resize(std::min(buffer.size() * 2, max_decompressed_size));
     } else {

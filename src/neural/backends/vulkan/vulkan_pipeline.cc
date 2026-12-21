@@ -35,16 +35,18 @@ constexpr uint32_t ArrayWords(const uint32_t (&)[N]) {
 const ShaderInfo& GetShaderInfo(KernelId kernel) {
   static const ShaderInfo shaders[] = {
       {"expand_planes", kExpandPlanesSpv, ArrayWords(kExpandPlanesSpv), 256, 0,
-       3},
+       3, false},
       {"conv3x3_direct", kConv3x3DirectSpv, ArrayWords(kConv3x3DirectSpv), 128,
-       18432, 5},
-      {"se_unit", kSeUnitSpv, ArrayWords(kSeUnitSpv), 128, 14336, 7},
-      {"gemm_f16_tiled", kGemmF16TiledSpv, ArrayWords(kGemmF16TiledSpv), 128,
-       18432, 5},
-      {"residual_act", kResidualActSpv, ArrayWords(kResidualActSpv), 256, 0, 4},
-      {"policy_map", kPolicyMapSpv, ArrayWords(kPolicyMapSpv), 256, 0, 3},
+       0, 5, true},
+      {"se_unit", kSeUnitSpv, ArrayWords(kSeUnitSpv), 128, 14336, 7, true},
+      {"gemm_f16_tiled", kGemmF16TiledSpv, ArrayWords(kGemmF16TiledSpv), 128, 0,
+       5, true},
+      {"residual_act", kResidualActSpv, ArrayWords(kResidualActSpv), 256, 0, 4,
+       false},
+      {"policy_map", kPolicyMapSpv, ArrayWords(kPolicyMapSpv), 256, 0, 3,
+       false},
       {"heads_wdl_mlh", kHeadsWdlMlhSpv, ArrayWords(kHeadsWdlMlhSpv), 128, 2048,
-       8},
+       8, true},
   };
   const uint32_t index = static_cast<uint32_t>(kernel);
   if (index >= static_cast<uint32_t>(KernelId::kCount)) {

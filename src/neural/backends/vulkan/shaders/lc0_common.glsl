@@ -65,6 +65,7 @@ float activate(float x, const uint act) {
     case ACT_SELU:
       return selu(x);
     case ACT_SWISH:
+      if (x < -88.0f) return 0.0f;
       // Clamp so fp16 storage cannot turn a huge finite activation into +Inf.
       return clamp(x / (1.0f + exp(-x)), -65504.0f, 65504.0f);
     case ACT_SIGMOID:

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 #include "utils/logging.h"
 
@@ -47,8 +48,10 @@ InputsOutputs::Resources::Resources(VulkanContext& context, int max_batch_size,
 
 InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
                              bool wdl, uint32_t dispatch_count,
-                             uint64_t timeout_ns)
+                             uint64_t timeout_ns,
+                             std::shared_ptr<std::atomic<bool>> timed_out)
     : context_(&context),
+      timed_out_(std::move(timed_out)),
       max_batch_size_(max_batch_size),
       wdl_(wdl),
       timeout_ns_(timeout_ns) {
@@ -111,6 +114,7 @@ InputsOutputs::~InputsOutputs() noexcept {
     } catch (...) {
       CERR << "Vulkan backend: timed out waiting for an in-flight slot during "
               "destruction; marking context poisoned and leaking resources.";
+      if (timed_out_) timed_out_->store(true);
       context_->MarkPoisoned();
       resources_.release();
       return;

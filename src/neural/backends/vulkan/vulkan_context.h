@@ -85,7 +85,7 @@ class VulkanContext {
 
   VkDescriptorSetLayout GetDescriptorSetLayout(uint32_t num_bindings);
   VkPipelineLayout GetPipelineLayout(uint32_t num_bindings);
-  VkPipelineCache PipelineCacheHandle() const { return pipeline_cache_->Get(); }
+  VkPipelineCache PipelineCacheHandle() const;
   void LoadPipelineCache(const std::string& path);
 
   std::mutex& QueueMutex() { return queue_mutex_; }
@@ -108,12 +108,13 @@ class VulkanContext {
   int gpu_id_ = 0;
   Device device_;
   Limits limits_;
-  std::mutex pipeline_mutex_;
+  mutable std::mutex pipeline_mutex_;
   std::array<std::unique_ptr<DescriptorSetLayout>, kMaxDescriptorBindings>
       descriptor_set_layouts_;
   std::array<std::unique_ptr<PipelineLayout>, kMaxDescriptorBindings>
       pipeline_layouts_;
   std::unique_ptr<PipelineCache> pipeline_cache_;
+  bool pipeline_cache_load_attempted_ = false;
   std::unordered_map<PipelineKey, std::unique_ptr<Pipeline>, PipelineKeyHash>
       pipelines_;
   std::mutex queue_mutex_;

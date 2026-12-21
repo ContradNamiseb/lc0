@@ -45,6 +45,7 @@ struct ShaderInfo {
   uint32_t local_size_x = 0;
   uint32_t shared_bytes = 0;
   uint32_t binding_count = 0;
+  bool uses_subgroups = false;
 };
 
 const ShaderInfo& GetShaderInfo(KernelId kernel);
