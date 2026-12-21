@@ -165,11 +165,11 @@ void main() {
   }
   barrier();  // (A) global average visible
 
-  // ---- Phase 2: single fc1 pass per workgroup (one lane per output k).
+  // ---- Phase 2: single fc1 pass per workgroup.
   const bool transposed = (pc.FLAGS & 2u) != 0u;
-  for (uint k = tid; k < pc.SEK; k += gl_WorkGroupSize.x) {
-    float h = b1_el[k];
-    if (!transposed) {
+  if (!transposed) {
+    for (uint k = tid; k < pc.SEK; k += gl_WorkGroupSize.x) {
+      float h = b1_el[k];
       for (uint cv = 0; cv < cvn; ++cv) {
         const uint base = (k * pc.C >> 1) + cv * 4u;
         const vec4 w0 =
@@ -183,28 +183,74 @@ void main() {
                              avgv[c + 7u]);
         h += dot(a0, w0) + dot(a1, w1);
       }
-    } else {
-      // Transposed layout [C][SEK] fp16 pairs: W1[k][c] is the low/high half
-      // of word c*(SEK/2) + k/2.
-      const uint pair_k = k >> 1u;
-      const bool odd = (k & 1u) != 0u;
-      const uint words_per_c = pc.SEK >> 1u;
-      for (uint c = 0; c < pc.C; c += 8u) {
-        for (uint i = 0u; i < 8u; ++i) {
-          const vec2 hv =
-              unpackHalf2x16(w1_el[(c + i) * words_per_c + pair_k]);
-          h += avgv[c + i] * (odd ? hv.y : hv.x);
-        }
+      hid[k] = activate(h, pc.ACT);
+    }
+  } else {
+    // Transposed layout [C][SEK] fp16 pairs: process two k outputs per word
+    // and split C across workgroup threads using scale[] as temporary scratch
+    // (scale[] is not written until Phase 3, after barrier (B)).
+    const uint k_pairs = pc.SEK >> 1u;
+    const uint split_c = (k_pairs <= 16u)
+                             ? 8u
+                             : ((k_pairs <= 32u) ? 4u
+                                                 : ((k_pairs <= 64u) ? 2u : 1u));
+    if (tid < split_c * k_pairs) {
+      const uint pk = tid % k_pairs;
+      const uint sp = tid / k_pairs;
+      const uint c_beg = (sp * pc.C) / split_c;
+      const uint c_end = ((sp + 1u) * pc.C) / split_c;
+      vec2 h = vec2(0.0f);
+      for (uint c = c_beg; c < c_end; ++c) {
+        h = fma(vec2(avgv[c]), unpackHalf2x16(w1_el[c * k_pairs + pk]), h);
+      }
+      if (split_c == 1u) {
+        const uint k0 = pk * 2u;
+        hid[k0 + 0u] = activate(b1_el[k0 + 0u] + h.x, pc.ACT);
+        hid[k0 + 1u] = activate(b1_el[k0 + 1u] + h.y, pc.ACT);
+      } else {
+        const uint off = sp * pc.SEK + pk * 2u;
+        scale[off + 0u] = h.x;
+        scale[off + 1u] = h.y;
       }
     }
-    hid[k] = activate(h, pc.ACT);
+    if (split_c > 1u) {
+      barrier();
+      if (tid < pc.SEK) {
+        float h = b1_el[tid];
+        for (uint sp = 0u; sp < split_c; ++sp) {
+          h += scale[sp * pc.SEK + tid];
+        }
+        hid[tid] = activate(h, pc.ACT);
+      }
+    }
   }
   barrier();  // (B) fc1 outputs visible
 
   // ---- Phase 3: single fc2 pass for scale and bias rows (all lanes).
-  for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
-    scale[c] = 1.0f / (1.0f + exp(-fc2(c)));  // sigmoid on scale only
-    bias[c] = fc2(pc.C + c);
+  if (!transposed) {
+    for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
+      scale[c] = 1.0f / (1.0f + exp(-fc2(c)));  // sigmoid on scale only
+      bias[c] = fc2(pc.C + c);
+    }
+  } else {
+    // Transposed layout [SEK][2C] fp16 pairs: read each word once for two
+    // adjacent output channels.
+    const uint c_pairs = pc.C >> 1u;
+    for (uint cp = tid; cp < c_pairs; cp += gl_WorkGroupSize.x) {
+      const uint c0 = cp * 2u;
+      vec2 s = vec2(b2_el[c0 + 0u], b2_el[c0 + 1u]);
+      vec2 b = vec2(b2_el[pc.C + c0 + 0u], b2_el[pc.C + c0 + 1u]);
+      for (uint k = 0u; k < pc.SEK; ++k) {
+        const float hk = hid[k];
+        const uint wrow = k * pc.C + cp;
+        s = fma(vec2(hk), unpackHalf2x16(w2_el[wrow]), s);
+        b = fma(vec2(hk), unpackHalf2x16(w2_el[wrow + c_pairs]), b);
+      }
+      scale[c0 + 0u] = 1.0f / (1.0f + exp(-s.x));
+      scale[c0 + 1u] = 1.0f / (1.0f + exp(-s.y));
+      bias[c0 + 0u] = b.x;
+      bias[c0 + 1u] = b.y;
+    }
   }
   barrier();  // (C) fc2 scale/bias visible
 

@@ -1,0 +1,121 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// SE FC1 + Act + FC2 + Sigmoid from precomputed FP32 global average pool.
+//
+// Transposed Winograd weight layout only: W1 [C][SEK], W2 [SEK][2*C] fp16
+// pairs. Processes two outputs per 32-bit word for both FC1 and FC2 and splits
+// C across the 128-thread workgroup during FC1.
+// Output SB layout: [NB][2*C] fp32 (first C: sigmoid(scale), next C: bias).
+// Shared bytes (MAXC=1024, MAXK=128): (1024 + 128 + 256) * 4 = 5632 B.
+// Grid: x = NB, y = 1, z = 1.
+#version 450
+#include "lc0_common.glsl"
+
+#ifndef MAXC
+#define MAXC 1024
+#endif
+#ifndef MAXK
+#define MAXK 128
+#endif
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint NB;
+  uint C;
+  uint SEK;
+  uint ACT;
+  uint FLAGS;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer Gap { float gap_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W1 { uint w1_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B1 { float b1_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer W2 { uint w2_el[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B2 { float b2_el[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer SB { float sb_el[]; };
+
+shared float avgv[MAXC];
+shared float hid[MAXK];
+shared float part[256];  // split_c * SEK <= 256 for SEK <= 128
+
+void main() {
+  const uint n = gl_WorkGroupID.x;
+  if (n >= pc.NB) return;
+  const uint tid = gl_LocalInvocationIndex;
+
+  const uint gap_base = n * pc.C;
+  for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
+    avgv[c] = gap_el[gap_base + c];
+  }
+  barrier();
+
+  const uint k_pairs = pc.SEK >> 1u;
+  const uint split_c = (k_pairs <= 16u)
+                           ? 8u
+                           : ((k_pairs <= 32u) ? 4u
+                                               : ((k_pairs <= 64u) ? 2u : 1u));
+  if (tid < split_c * k_pairs) {
+    const uint pk = tid % k_pairs;
+    const uint sp = tid / k_pairs;
+    const uint c_beg = (sp * pc.C) / split_c;
+    const uint c_end = ((sp + 1u) * pc.C) / split_c;
+    vec2 h = vec2(0.0f);
+    for (uint c = c_beg; c < c_end; ++c) {
+      h = fma(vec2(avgv[c]), unpackHalf2x16(w1_el[c * k_pairs + pk]), h);
+    }
+    if (split_c == 1u) {
+      const uint k0 = pk * 2u;
+      hid[k0 + 0u] = activate(b1_el[k0 + 0u] + h.x, pc.ACT);
+      hid[k0 + 1u] = activate(b1_el[k0 + 1u] + h.y, pc.ACT);
+    } else {
+      const uint off = sp * pc.SEK + pk * 2u;
+      part[off + 0u] = h.x;
+      part[off + 1u] = h.y;
+    }
+  }
+  if (split_c > 1u) {
+    barrier();
+    if (tid < pc.SEK) {
+      float h = b1_el[tid];
+      for (uint sp = 0u; sp < split_c; ++sp) {
+        h += part[sp * pc.SEK + tid];
+      }
+      hid[tid] = activate(h, pc.ACT);
+    }
+  }
+  barrier();
+
+  const uint c_pairs = pc.C >> 1u;
+  const uint sb_base = n * (2u * pc.C);
+  for (uint cp = tid; cp < c_pairs; cp += gl_WorkGroupSize.x) {
+    const uint c0 = cp * 2u;
+    vec2 s = vec2(b2_el[c0 + 0u], b2_el[c0 + 1u]);
+    vec2 b = vec2(b2_el[pc.C + c0 + 0u], b2_el[pc.C + c0 + 1u]);
+    for (uint k = 0u; k < pc.SEK; ++k) {
+      const float hk = hid[k];
+      const uint wrow = k * pc.C + cp;
+      s = fma(vec2(hk), unpackHalf2x16(w2_el[wrow]), s);
+      b = fma(vec2(hk), unpackHalf2x16(w2_el[wrow + c_pairs]), b);
+    }
+    sb_el[sb_base + c0 + 0u] = 1.0f / (1.0f + exp(-s.x));
+    sb_el[sb_base + c0 + 1u] = 1.0f / (1.0f + exp(-s.y));
+    sb_el[sb_base + pc.C + c0 + 0u] = b.x;
+    sb_el[sb_base + pc.C + c0 + 1u] = b.y;
+  }
+}

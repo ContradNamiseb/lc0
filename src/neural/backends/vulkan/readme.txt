@@ -33,7 +33,7 @@ vulkan backend for lc0 (fp16 storage, FP32 accumulation/math). File map:
 10. vulkan_common.h / vulkan_loader.h/.cc -> RAII Vulkan handles, dynamic
     loader (`VK_NO_PROTOTYPES`, no SDK link dependency), Device/Instance and
     pipeline/pipeline-cache wrappers.
-11. shaders/ -> 26 GLSL compute shaders (15 baseline + 11 native-FP16 fast
+11. shaders/ -> 29 GLSL compute shaders (16 baseline + 13 native-FP16 fast
     paths), lc0_common.glsl / winograd_common.glsl shared helpers and meson
     glslc rules (depfiles, no specialization constants).
 12. readme.txt -> this file.
@@ -207,7 +207,7 @@ Precision/layout notes:
   (finite clamp, NaN -> 0); `sanitize_finite` guards FP16 accumulator flushes.
   Attention QK clamps logits (+/-131008) and maps NaN to the masked value
   before clamp; softmax64 and layernorm include NaN/Inf guards. Subgroup
-  kernels (21 of 26 shaders, including SLM GEMM, Winograd, fused attention,
+  kernels (23 of 29 shaders, including SLM GEMM, Winograd, fused attention,
   FP16 layernorm/policy QK, and the dynamic SE unit) require supported
   subgroup sizes (8/16/32).
 - Performance: native-FP16 paths select SLM GEMMs (`gemm_f16_slm`,
@@ -241,7 +241,7 @@ Build and tests:
   --no-rebuild --print-errorlogs` runs the four gtest suites.
 - Validation/CI status: local Windows development ran on Intel Iris Xe with 0
   instance validation layers available; local gates are `spirv-val
-  --target-env vulkan1.3` on all 26 shaders, 0 `OpSpecConstant`, unit/parity
+  --target-env vulkan1.3` on all 29 shaders, 0 `OpSpecConstant`, unit/parity
   tests, and bounded waits. `.github/workflows/vulkan.yml` builds Linux and
   runs the Vulkan suite on lavapipe with `VK_INSTANCE_LAYERS=
   VK_LAYER_KHRONOS_validation` and fails on `Validation Error`/`VUID-` log
