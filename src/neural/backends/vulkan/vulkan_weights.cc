@@ -46,7 +46,8 @@ std::string Invalid(const std::string& name, const std::string& detail) {
 }
 
 LayerMeta CheckLayer(const pblczero::Weights::Layer& layer,
-                     const std::string& name, bool required) {
+                     const std::string& name, bool required,
+                     bool require_positive = false) {
   const int encoding =
       layer.has_encoding()
           ? static_cast<int>(layer.encoding())
@@ -101,6 +102,11 @@ LayerMeta CheckLayer(const pblczero::Weights::Layer& layer,
       throw Exception(
           Invalid(name, "non-finite value at index " + std::to_string(i)));
     }
+    if (require_positive && values[i] <= 0.0f) {
+      throw Exception(Invalid(
+          name,
+          "zero, negative or non-finite value at index " + std::to_string(i)));
+    }
   }
   return LayerMeta{elements, encoding};
 }
@@ -123,7 +129,7 @@ uint64_t ValidateConvBlock(const pblczero::Weights::ConvBlock& block,
   const LayerMeta bn_means =
       CheckLayer(block.bn_means(), name + ".bn_means", false);
   const LayerMeta bn_stddivs =
-      CheckLayer(block.bn_stddivs(), name + ".bn_stddivs", false);
+      CheckLayer(block.bn_stddivs(), name + ".bn_stddivs", false, true);
   const LayerMeta bn_gammas =
       CheckLayer(block.bn_gammas(), name + ".bn_gammas", false);
   const LayerMeta bn_betas =
@@ -162,20 +168,15 @@ uint64_t ValidateConvBlock(const pblczero::Weights::ConvBlock& block,
     }
     CheckExpectedInternal(name + ".bn_stddivs", bn_stddivs.elements,
                           output_channels);
-    const std::vector<float> stddivs =
-        LayerAdapter(block.bn_stddivs()).as_vector();
-    for (size_t i = 0; i < stddivs.size(); ++i) {
-      if (!std::isfinite(stddivs[i]) || stddivs[i] <= 0.0f) {
-        throw Exception(Invalid(name + ".bn_stddivs",
-                                "zero, negative or non-finite value at index " +
-                                    std::to_string(i)));
-      }
+    const bool has_gammas = bn_gammas.elements != 0;
+    const bool has_betas = bn_betas.elements != 0;
+    if (has_gammas != has_betas) {
+      throw Exception(Invalid(
+          name, "bn_gammas and bn_betas must both be present or both absent"));
     }
-    if (bn_gammas.elements != 0) {
+    if (has_gammas) {
       CheckExpectedInternal(name + ".bn_gammas", bn_gammas.elements,
                             output_channels);
-    }
-    if (bn_betas.elements != 0) {
       CheckExpectedInternal(name + ".bn_betas", bn_betas.elements,
                             output_channels);
     }
@@ -210,11 +211,10 @@ void ValidateSeUnit(const pblczero::Weights::SEunit& se,
   const LayerMeta b1 = CheckLayer(se.b1(), name + ".b1", true);
   const LayerMeta w2 = CheckLayer(se.w2(), name + ".w2", true);
   const LayerMeta b2 = CheckLayer(se.b2(), name + ".b2", true);
-  if (b1.elements == 0 || b1.elements > 32 || (b1.elements % 8) != 0) {
+  if (b1.elements != 32) {
     throw Exception(
-        Invalid(name + ".b1",
-                "SE hidden size " + std::to_string(b1.elements) +
-                    " is not supported (must be a multiple of 8 and <= 32)"));
+        Invalid(name + ".b1", "SE hidden size " + std::to_string(b1.elements) +
+                                  " is not supported (T74 requires 32)"));
   }
   const uint64_t hidden = b1.elements;
   CheckExpectedInternal(name + ".w1", w1.elements,
@@ -235,17 +235,93 @@ void ValidateExpectedElements(const std::string& name, int64_t got,
   }
 }
 
+namespace {
+
+void ValidateUnusedLayer(const pblczero::Weights::Layer& layer,
+                         const std::string& name) {
+  CheckLayer(layer, name, false);
+}
+
+void CheckFoldedFloats(const std::string& name,
+                       const std::vector<float>& values, bool fp16_range) {
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float value = values[i];
+    if (!std::isfinite(value)) {
+      throw Exception(Invalid(
+          name, "non-finite folded value at index " + std::to_string(i)));
+    }
+    if (fp16_range && std::abs(value) > 65504.0f) {
+      throw Exception(Invalid(
+          name,
+          "folded value exceeds FP16 range at index " + std::to_string(i)));
+    }
+  }
+}
+
+void ValidateFoldedConvBlock(const MultiHeadWeights::ConvBlock& block,
+                             const std::string& name, uint64_t out_channels,
+                             uint64_t in_channels, uint64_t taps) {
+  if (block.biases.size() != out_channels) {
+    throw Exception(Invalid(name + ".biases", "folded bias count mismatch"));
+  }
+  if (block.weights.size() != out_channels * in_channels * taps) {
+    throw Exception(Invalid(name + ".weights", "folded weight count mismatch"));
+  }
+  CheckFoldedFloats(name + ".weights", block.weights, true);
+  CheckFoldedFloats(name + ".biases", block.biases, false);
+}
+
+}  // namespace
+
 void ValidateT74Weights(const pblczero::Weights& weights) {
   if (!weights.encoder().empty()) {
     throw Exception(
         "Attention encoder body is not supported by the vulkan backend yet.");
   }
-  if (weights.has_smolgen_w() && !weights.smolgen_w().params().empty()) {
+  if (!weights.pol_encoder().empty()) {
+    throw Exception(
+        "Policy encoder stack is not supported by the vulkan backend yet.");
+  }
+  if (weights.has_policy_heads()) {
+    throw Exception(
+        "Multi-head policy_heads is not supported by the vulkan backend yet.");
+  }
+  if (weights.has_value_heads()) {
+    throw Exception(
+        "Multi-head value_heads is not supported by the vulkan backend yet.");
+  }
+  if (weights.has_smolgen_w() || weights.has_smolgen_b()) {
     throw Exception("Smolgen is not supported by the vulkan backend yet.");
   }
-  if (!weights.residual().empty()) {
-    // Supported T74 is a residual/SE tower with a conv policy head.
-  }
+
+  // Validate raw encodings of fields that T74 does not use so INT8/unknown
+  // encodings cannot hitchhike on empty or extra tensors.
+  ValidateUnusedLayer(weights.ip_emb_preproc_w(), "ip_emb_preproc_w");
+  ValidateUnusedLayer(weights.ip_emb_preproc_b(), "ip_emb_preproc_b");
+  ValidateUnusedLayer(weights.ip_emb_w(), "ip_emb_w");
+  ValidateUnusedLayer(weights.ip_emb_b(), "ip_emb_b");
+  ValidateUnusedLayer(weights.ip_emb_ln_gammas(), "ip_emb_ln_gammas");
+  ValidateUnusedLayer(weights.ip_emb_ln_betas(), "ip_emb_ln_betas");
+  ValidateUnusedLayer(weights.ip_mult_gate(), "ip_mult_gate");
+  ValidateUnusedLayer(weights.ip_add_gate(), "ip_add_gate");
+  ValidateUnusedLayer(weights.ip_emb_ffn().dense1_w(), "ip_emb_ffn.dense1_w");
+  ValidateUnusedLayer(weights.ip_emb_ffn().dense1_b(), "ip_emb_ffn.dense1_b");
+  ValidateUnusedLayer(weights.ip_emb_ffn().dense2_w(), "ip_emb_ffn.dense2_w");
+  ValidateUnusedLayer(weights.ip_emb_ffn().dense2_b(), "ip_emb_ffn.dense2_b");
+  ValidateUnusedLayer(weights.ip_emb_ffn_ln_gammas(), "ip_emb_ffn_ln_gammas");
+  ValidateUnusedLayer(weights.ip_emb_ffn_ln_betas(), "ip_emb_ffn_ln_betas");
+  ValidateUnusedLayer(weights.ip_pol_w(), "ip_pol_w");
+  ValidateUnusedLayer(weights.ip_pol_b(), "ip_pol_b");
+  ValidateUnusedLayer(weights.ip2_pol_w(), "ip2_pol_w");
+  ValidateUnusedLayer(weights.ip2_pol_b(), "ip2_pol_b");
+  ValidateUnusedLayer(weights.ip3_pol_w(), "ip3_pol_w");
+  ValidateUnusedLayer(weights.ip3_pol_b(), "ip3_pol_b");
+  ValidateUnusedLayer(weights.ip4_pol_w(), "ip4_pol_w");
+  ValidateUnusedLayer(weights.ip_val_w(), "ip_val_w");
+  ValidateUnusedLayer(weights.ip_val_b(), "ip_val_b");
+  ValidateUnusedLayer(weights.ip_mov_w(), "ip_mov_w");
+  ValidateUnusedLayer(weights.ip_mov_b(), "ip_mov_b");
+
   const uint64_t input_channels = 112;
   const uint64_t channels =
       ValidateConvBlock(weights.input(), "input", input_channels, false);
@@ -295,10 +371,8 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
   // Value head.
   const uint64_t value_channels =
       ValidateConvBlock(weights.value(), "value", channels, true);
-  if (value_channels == 0 || value_channels % 8 != 0) {
-    throw Exception(Invalid("value",
-                            "output channels must be a multiple of "
-                            "8"));
+  if (value_channels != 32) {
+    throw Exception(Invalid("value", "T74 requires 32 value channels"));
   }
   const LayerMeta ip1_val_b =
       CheckLayer(weights.ip1_val_b(), "ip1_val_b", true);
@@ -308,10 +382,8 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
       CheckLayer(weights.ip2_val_b(), "ip2_val_b", true);
   const LayerMeta ip2_val_w =
       CheckLayer(weights.ip2_val_w(), "ip2_val_w", true);
-  if (ip1_val_b.elements == 0 || ip1_val_b.elements % 8 != 0) {
-    throw Exception(Invalid("ip1_val_b",
-                            "hidden size must be a multiple of "
-                            "8"));
+  if (ip1_val_b.elements != 128) {
+    throw Exception(Invalid("ip1_val_b", "T74 requires hidden size 128"));
   }
   const uint64_t hidden = ip1_val_b.elements;
   CheckExpectedInternal("ip1_val_w", ip1_val_w.elements,
@@ -322,10 +394,9 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
   // Moves-left head.
   const uint64_t moves_channels =
       ValidateConvBlock(weights.moves_left(), "moves_left", channels, true);
-  if (moves_channels == 0 || moves_channels % 8 != 0) {
-    throw Exception(Invalid("moves_left",
-                            "output channels must be a "
-                            "multiple of 8"));
+  if (moves_channels != 8) {
+    throw Exception(
+        Invalid("moves_left", "T74 requires 8 moves-left channels"));
   }
   const LayerMeta ip1_mov_b =
       CheckLayer(weights.ip1_mov_b(), "ip1_mov_b", true);
@@ -341,6 +412,70 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
       CheckedMul(ip1_mov_b.elements, CheckedMul(moves_channels, 64)));
   CheckExpectedInternal("ip2_mov_b", ip2_mov_b.elements, 1);
   CheckExpectedInternal("ip2_mov_w", ip2_mov_w.elements, hidden);
+}
+
+void ValidateFoldedT74Weights(const MultiHeadWeights& weights) {
+  if (weights.residual.empty()) {
+    throw Exception(Invalid("residual", "missing residual tower"));
+  }
+  if (!weights.policy_heads.contains("vanilla")) {
+    throw Exception(Invalid("policy_heads", "missing vanilla head"));
+  }
+  if (!weights.value_heads.contains("winner")) {
+    throw Exception(Invalid("value_heads", "missing winner head"));
+  }
+  const auto& policy_head = weights.policy_heads.at("vanilla");
+  const auto& value_head = weights.value_heads.at("winner");
+  const uint64_t channels = 128;
+
+  if (weights.input.biases.size() != channels ||
+      weights.input.weights.size() != channels * 112 * 9) {
+    throw Exception(Invalid("input", "unexpected folded element count"));
+  }
+  CheckFoldedFloats("input.weights", weights.input.weights, true);
+  CheckFoldedFloats("input.biases", weights.input.biases, false);
+  for (size_t b = 0; b < weights.residual.size(); ++b) {
+    const auto& block = weights.residual[b];
+    const std::string prefix = "residual[" + std::to_string(b) + "]";
+    ValidateFoldedConvBlock(block.conv1, prefix + ".conv1", channels, channels,
+                            9);
+    ValidateFoldedConvBlock(block.conv2, prefix + ".conv2", channels, channels,
+                            9);
+    if (block.se.b1.size() != 32 || block.se.w1.size() != 32 * channels ||
+        block.se.w2.size() != 2 * channels * 32 ||
+        block.se.b2.size() != 2 * channels) {
+      throw Exception(
+          Invalid(prefix + ".se", "unexpected folded element count"));
+    }
+    CheckFoldedFloats(prefix + ".se.w1", block.se.w1, true);
+    CheckFoldedFloats(prefix + ".se.b1", block.se.b1, false);
+    CheckFoldedFloats(prefix + ".se.w2", block.se.w2, true);
+    CheckFoldedFloats(prefix + ".se.b2", block.se.b2, false);
+  }
+  ValidateFoldedConvBlock(policy_head.policy1, "policy1", channels, channels,
+                          9);
+  ValidateFoldedConvBlock(policy_head.policy, "policy", 80, channels, 9);
+  ValidateFoldedConvBlock(value_head.value, "value", 32, channels, 1);
+  CheckFoldedFloats("ip1_val_w", value_head.ip1_val_w, true);
+  CheckFoldedFloats("ip1_val_b", value_head.ip1_val_b, false);
+  CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, true);
+  CheckFoldedFloats("ip2_val_b", value_head.ip2_val_b, false);
+  if (value_head.ip1_val_w.size() != 128 * 32 * 64 ||
+      value_head.ip1_val_b.size() != 128 ||
+      value_head.ip2_val_w.size() != 3 * 128 ||
+      value_head.ip2_val_b.size() != 3) {
+    throw Exception(Invalid("value", "unexpected folded head dimensions"));
+  }
+  ValidateFoldedConvBlock(weights.moves_left, "moves_left", 8, channels, 1);
+  CheckFoldedFloats("ip1_mov_w", weights.ip1_mov_w, true);
+  CheckFoldedFloats("ip1_mov_b", weights.ip1_mov_b, false);
+  CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, true);
+  CheckFoldedFloats("ip2_mov_b", weights.ip2_mov_b, false);
+  if (weights.ip1_mov_w.size() != 128 * 8 * 64 ||
+      weights.ip1_mov_b.size() != 128 || weights.ip2_mov_w.size() != 128 ||
+      weights.ip2_mov_b.size() != 1) {
+    throw Exception(Invalid("moves_left", "unexpected folded head dimensions"));
+  }
 }
 
 namespace {
@@ -475,6 +610,7 @@ std::vector<int32_t> BuildConvPolicyIndex(uint64_t channels) {
 
 T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment) {
+  ValidateFoldedT74Weights(weights);
   WeightBuilder builder(max_range, alignment);
   T74WeightBlob blob;
   T74WeightTensors& tensors = blob.tensors;

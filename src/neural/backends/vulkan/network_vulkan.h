@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -61,6 +62,8 @@ class VulkanNetwork : public Network {
   void FinishEval(InputsOutputs* io, int batch);
 
   NetworkCapabilities capabilities_;
+  std::shared_ptr<std::atomic<bool>> timed_out_ =
+      std::make_shared<std::atomic<bool>>(false);
   VulkanContext* context_ = nullptr;
   std::unique_ptr<Arena> weights_arena_;
   std::unique_ptr<Arena> activations_arena_;

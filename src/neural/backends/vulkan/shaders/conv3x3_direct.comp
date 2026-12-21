@@ -30,15 +30,16 @@
 // consecutive channels of one tap for one output row, exactly one 16-byte
 // uvec4 load (zero when the tap falls off the board). The TM=4/TN=8
 // accumulators and A rows are scalar/vector registers (explicitly unrolled so
-// no Function-memory arrays are generated). Shared memory 18432 B
-// (part + redv); two barriers after the K loop.
+// no Function-memory arrays are generated). REDUCE_MODE=1 uses 18432 B shared
+// memory (part + redv) and two barriers; this build uses REDUCE_MODE=0
+// (subgroupAdd reductions, 0 shared bytes).
 //
 // Runtime parameters (push, 24 bytes): uint NB, CPAD, NLOG, NPAD, ACT, FLAGS;
 //   FLAGS bit0 bias, bit1 skip (fp16 pairs, [NB*64][NPAD]), bit2 fp32 output.
 //   Host requirements: CPAD multiple of 8, NLOG multiple of 8, NPAD >= NLOG
 //   multiple of 8. Grid: x = ceil(NB*64 / 4), y = ceil(NLOG / ((128/SG)*8)).
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -DTM=4 -DTN=8 -DREDUCE_MODE=1
+// Build: glslc --target-env=vulkan1.3 -O -I . -DTM=4 -DTN=8 -DREDUCE_MODE=0
 //          -o built/conv3x3_direct.spv conv3x3_direct.comp
 #version 450
 #extension GL_KHR_shader_subgroup_basic : enable

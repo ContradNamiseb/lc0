@@ -55,8 +55,10 @@ std::vector<std::string> DefaultLibraryNames() {
 }  // namespace
 
 VulkanLoader& VulkanLoader::Get() {
-  static VulkanLoader loader;
-  return loader;
+  // Intentionally leaked: VulkanRuntime and per-device objects may still hold
+  // dispatch pointers loaded from this module during static destruction.
+  static VulkanLoader* loader = new VulkanLoader();
+  return *loader;
 }
 
 VulkanLoader::VulkanLoader() : VulkanLoader(DefaultLibraryNames()) {}

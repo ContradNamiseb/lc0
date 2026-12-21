@@ -54,7 +54,7 @@ namespace vulkan_backend {
 namespace {
 
 uint32_t ChooseTestSubgroupSize(VulkanContext& context) {
-  for (uint32_t subgroup_size : {32u, 16u, 8u}) {
+  for (uint32_t subgroup_size : {8u, 16u, 32u}) {
     try {
       context.ResolveSubgroupSize(subgroup_size);
       return subgroup_size;
@@ -915,6 +915,56 @@ pblczero::Weights MakeMinimalInputWeights() {
   return weights;
 }
 
+void SetLayerF32(pblczero::Weights::Layer* layer,
+                 const std::vector<float>& values) {
+  layer->set_encoding(pblczero::Weights::Layer::FLOAT32);
+  layer->set_min_val(-1.0f);
+  layer->set_max_val(1.0f);
+  layer->mutable_dims()->clear();
+  layer->add_dims(static_cast<uint32_t>(values.size()));
+  layer->set_params(
+      std::string_view(reinterpret_cast<const char*>(values.data()),
+                       values.size() * sizeof(float)));
+}
+
+void SetConvBlockF32(pblczero::Weights::ConvBlock* block, int out_channels,
+                     int in_channels, int taps, float weight,
+                     float bias = 0.0f) {
+  SetLayerF32(
+      block->mutable_weights(),
+      std::vector<float>(static_cast<size_t>(out_channels) * in_channels * taps,
+                         weight));
+  SetLayerF32(block->mutable_biases(), std::vector<float>(out_channels, bias));
+}
+
+pblczero::Weights MakeMinimalT74Weights() {
+  pblczero::Weights weights;
+  SetConvBlockF32(weights.mutable_input(), 128, 112, 9, 0.01f);
+  auto* residual = weights.add_residual();
+  SetConvBlockF32(residual->mutable_conv1(), 128, 128, 9, 0.01f);
+  SetConvBlockF32(residual->mutable_conv2(), 128, 128, 9, 0.01f);
+  auto* se = residual->mutable_se();
+  SetLayerF32(se->mutable_w1(), std::vector<float>(32 * 128, 0.01f));
+  SetLayerF32(se->mutable_b1(), std::vector<float>(32, 0.0f));
+  SetLayerF32(se->mutable_w2(), std::vector<float>(2 * 128 * 32, 0.01f));
+  SetLayerF32(se->mutable_b2(), std::vector<float>(2 * 128, 0.0f));
+  SetConvBlockF32(weights.mutable_policy1(), 128, 128, 9, 0.01f);
+  SetConvBlockF32(weights.mutable_policy(), 80, 128, 9, 0.01f);
+  SetConvBlockF32(weights.mutable_value(), 32, 128, 1, 0.01f);
+  SetLayerF32(weights.mutable_ip1_val_w(),
+              std::vector<float>(128 * 32 * 64, 0.01f));
+  SetLayerF32(weights.mutable_ip1_val_b(), std::vector<float>(128, 0.0f));
+  SetLayerF32(weights.mutable_ip2_val_w(), std::vector<float>(3 * 128, 0.01f));
+  SetLayerF32(weights.mutable_ip2_val_b(), std::vector<float>(3, 0.0f));
+  SetConvBlockF32(weights.mutable_moves_left(), 8, 128, 1, 0.01f);
+  SetLayerF32(weights.mutable_ip1_mov_w(),
+              std::vector<float>(128 * 8 * 64, 0.01f));
+  SetLayerF32(weights.mutable_ip1_mov_b(), std::vector<float>(128, 0.0f));
+  SetLayerF32(weights.mutable_ip2_mov_w(), std::vector<float>(128, 0.01f));
+  SetLayerF32(weights.mutable_ip2_mov_b(), std::vector<float>(1, 0.0f));
+  return weights;
+}
+
 TEST(ValidatorTest, RejectsMalformedAndInt8Layers) {
   {
     pblczero::Weights weights = MakeMinimalInputWeights();
@@ -1007,7 +1057,114 @@ TEST(ValidatorTest, RejectsMalformedAndInt8Layers) {
   }
 }
 
+TEST(ValidatorTest, RejectsSmuggledFieldsAndAsymmetricBn) {
+  const auto expect_validation_error = [](const pblczero::Weights& weights,
+                                          const std::string& needle) {
+    try {
+      ValidateT74Weights(weights);
+      FAIL() << "Expected rejection: " << needle;
+    } catch (const Exception& e) {
+      EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
+          << e.what();
+    }
+  };
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_policy_heads();
+    expect_validation_error(weights, "policy_heads");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_value_heads();
+    expect_validation_error(weights, "value_heads");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.add_pol_encoder();
+    expect_validation_error(weights, "Policy encoder");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_smolgen_w();
+    expect_validation_error(weights, "Smolgen");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_smolgen_b();
+    expect_validation_error(weights, "Smolgen");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_ip_pol_w()->set_encoding(
+        static_cast<pblczero::Weights::Layer::Encoding>(5));
+    expect_validation_error(weights, "INT8");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_ip_emb_w()->set_encoding(
+        static_cast<pblczero::Weights::Layer::Encoding>(5));
+    expect_validation_error(weights, "INT8");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalT74Weights();
+    weights.mutable_ip_val_b()->set_encoding(
+        static_cast<pblczero::Weights::Layer::Encoding>(5));
+    expect_validation_error(weights, "INT8");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalInputWeights();
+    auto* input = weights.mutable_input();
+    SetLayerF32(input->mutable_bn_means(), std::vector<float>(128, 0.0f));
+    SetLayerF32(input->mutable_bn_stddivs(), std::vector<float>(128, 1.0f));
+    SetLayerF32(input->mutable_bn_gammas(), std::vector<float>(128, 1.0f));
+    expect_validation_error(weights, "bn_gammas");
+  }
+  {
+    pblczero::Weights weights = MakeMinimalInputWeights();
+    auto* input = weights.mutable_input();
+    SetLayerF32(input->mutable_bn_means(), std::vector<float>(128, 0.0f));
+    SetLayerF32(input->mutable_bn_stddivs(), std::vector<float>(128, 1.0f));
+    SetLayerF32(input->mutable_bn_betas(), std::vector<float>(128, 0.0f));
+    expect_validation_error(weights, "bn_gammas");
+  }
+}
+
 pblczero::Net MakeValidFormatNet();
+
+TEST(ValidatorTest, RejectsPostBnFoldOverflow) {
+  pblczero::Weights raw = MakeMinimalT74Weights();
+  auto* input = raw.mutable_input();
+  SetLayerF32(input->mutable_weights(),
+              std::vector<float>(128 * 112 * 9, 1.0e30f));
+  SetLayerF32(input->mutable_bn_means(), std::vector<float>(128, 0.0f));
+  SetLayerF32(input->mutable_bn_stddivs(), std::vector<float>(128, 1.0f));
+  SetLayerF32(input->mutable_bn_gammas(), std::vector<float>(128, 1.0e30f));
+  SetLayerF32(input->mutable_bn_betas(), std::vector<float>(128, 0.0f));
+  EXPECT_NO_THROW(ValidateT74Weights(raw));
+
+  MultiHeadWeights folded(raw);
+  try {
+    ValidateFoldedT74Weights(folded);
+    FAIL() << "Post-BN-fold overflow should be rejected";
+  } catch (const Exception& e) {
+    EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
+        << e.what();
+  }
+
+  WeightsFile net = MakeValidFormatNet();
+  *net.mutable_weights() = raw;
+  OptionsDict options;
+  options.Set<int>("gpu", 999);
+  try {
+    MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+    FAIL() << "Post-BN-fold overflow should be rejected before GPU init";
+  } catch (const Exception& e) {
+    EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
+        << e.what();
+    EXPECT_EQ(std::string(e.what()).find("Invalid GPU Id"), std::string::npos)
+        << e.what();
+  }
+}
 
 TEST(FactoryRejectTest, MalformedWeightsRejectedBeforeGpu) {
   OptionsDict options;
@@ -1074,9 +1231,18 @@ TEST(FactoryRejectTest, MalformedWeightsRejectedBeforeGpu) {
   }
 }
 
+struct TempFileGuard {
+  std::filesystem::path path;
+  ~TempFileGuard() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+};
+
 TEST(LoaderHardeningTest, GunzipCapAndMalformedFiles) {
   const std::filesystem::path dir = std::filesystem::temp_directory_path();
   const std::filesystem::path bomb = dir / "lc0_vk_gunzip_cap_test.pb.gz";
+  TempFileGuard bomb_guard{bomb};
   {
     gzFile file = gzopen(bomb.string().c_str(), "wb");
     ASSERT_NE(file, nullptr);
@@ -1095,14 +1261,35 @@ TEST(LoaderHardeningTest, GunzipCapAndMalformedFiles) {
     EXPECT_NE(std::string(e.what()).find("exceeds limit"), std::string::npos)
         << e.what();
   }
-  std::filesystem::remove(bomb);
+  const std::filesystem::path exact = dir / "lc0_vk_gunzip_exact_cap.pb.gz";
+  TempFileGuard exact_guard{exact};
+  {
+    gzFile file = gzopen(exact.string().c_str(), "wb");
+    ASSERT_NE(file, nullptr);
+    std::vector<char> zeros(8 * 1024 * 1024, 0);
+    for (int i = 0; i < 32; ++i) {  // exactly 256 MiB cap
+      ASSERT_EQ(
+          gzwrite(file, zeros.data(), static_cast<unsigned>(zeros.size())),
+          static_cast<int>(zeros.size()));
+    }
+    ASSERT_EQ(gzclose(file), Z_OK);
+  }
+  try {
+    LoadWeightsFromFile(exact.string());
+    FAIL() << "Exact-cap file should still be parsed (bad header)";
+  } catch (const Exception& e) {
+    EXPECT_EQ(std::string(e.what()).find("exceeds limit"), std::string::npos)
+        << e.what();
+    EXPECT_NE(std::string(e.what()).find("bad header"), std::string::npos)
+        << e.what();
+  }
   const std::filesystem::path bad = dir / "lc0_vk_malformed_test.pb.gz";
+  TempFileGuard bad_guard{bad};
   {
     std::ofstream out(bad, std::ios::binary);
     out << "not a valid network header";
   }
   EXPECT_THROW(LoadWeightsFromFile(bad.string()), Exception);
-  std::filesystem::remove(bad);
 }
 
 TEST(FactoryRejectTest, RegistrationNamesAndPriorities) {
@@ -1258,6 +1445,26 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   zero_sg.Set<int>("subgroup_size", 0);
   EXPECT_NO_THROW(MakeVulkanNetworkFp16(weights, zero_sg));
   EXPECT_NO_THROW(zero_sg.CheckAllOptionsRead("vulkan"));
+  // opt_batch < 7 must not loop in GetPreferredBatchStep().
+  for (int opt = 1; opt <= 7; ++opt) {
+    OptionsDict small_opt;
+    small_opt.Set<int>("max_batch", 16);
+    small_opt.Set<int>("min_batch", 1);
+    small_opt.Set<int>("opt_batch", opt);
+    auto network = MakeVulkanNetworkFp16(weights, small_opt);
+    EXPECT_EQ(network->GetPreferredBatchStep(), opt < 7 ? 1 : 7) << opt;
+  }
+  // mlh=false advertises MOVES_LEFT_NONE.
+  {
+    OptionsDict no_mlh;
+    no_mlh.Set<int>("max_batch", 4);
+    no_mlh.Set<int>("min_batch", 1);
+    no_mlh.Set<int>("opt_batch", 1);
+    no_mlh.Set<bool>("mlh", false);
+    auto network = MakeVulkanNetworkFp16(weights, no_mlh);
+    EXPECT_EQ(network->GetCapabilities().moves_left,
+              pblczero::NetworkFormat::MOVES_LEFT_NONE);
+  }
 }
 
 TEST(VulkanNetworkTest, AddInputBoundsAndRecreate) {
@@ -1338,28 +1545,41 @@ TEST(VulkanContextTest, SubgroupAndLimits) {
   EXPECT_TRUE(IsSupportedSubgroupSize(32));
   EXPECT_FALSE(IsSupportedSubgroupSize(64));
   const Limits& limits = ctx.LimitsInfo();
+  const uint32_t default_sg = ctx.SubgroupSize();
+  const bool fixed_size =
+      ctx.DeviceInfo().MinSubgroupSize() == ctx.DeviceInfo().MaxSubgroupSize();
+  const bool controllable =
+      limits.has_subgroup_size_control &&
+      (limits.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
   for (uint32_t subgroup_size : {8u, 16u, 32u}) {
-    const bool controllable =
-        limits.has_subgroup_size_control &&
-        (limits.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) !=
-            0 &&
-        subgroup_size >= ctx.DeviceInfo().MinSubgroupSize() &&
-        subgroup_size <= ctx.DeviceInfo().MaxSubgroupSize();
-    if (controllable || subgroup_size == ctx.SubgroupSize()) {
+    const bool in_range = controllable &&
+                          subgroup_size >= ctx.DeviceInfo().MinSubgroupSize() &&
+                          subgroup_size <= ctx.DeviceInfo().MaxSubgroupSize();
+    if (fixed_size && subgroup_size == default_sg) {
       EXPECT_NO_THROW(ctx.ResolveSubgroupSize(subgroup_size)) << subgroup_size;
+      EXPECT_EQ(ctx.ResolveSubgroupSize(subgroup_size), 0u) << subgroup_size;
+    } else if (in_range) {
+      EXPECT_NO_THROW(ctx.ResolveSubgroupSize(subgroup_size)) << subgroup_size;
+      EXPECT_EQ(ctx.ResolveSubgroupSize(subgroup_size), subgroup_size)
+          << subgroup_size;
     } else {
       EXPECT_THROW(ctx.ResolveSubgroupSize(subgroup_size), Exception)
           << subgroup_size;
     }
   }
-  if (IsSupportedSubgroupSize(ctx.SubgroupSize())) {
-    EXPECT_NO_THROW(ctx.ResolveSubgroupSize(0));
+  if (!IsSupportedSubgroupSize(default_sg)) {
+    EXPECT_THROW(ctx.ResolveSubgroupSize(0), Exception);
+  } else if (fixed_size) {
     EXPECT_EQ(ctx.ResolveSubgroupSize(0), 0u);
+  } else if (controllable && default_sg >= ctx.DeviceInfo().MinSubgroupSize() &&
+             default_sg <= ctx.DeviceInfo().MaxSubgroupSize()) {
+    EXPECT_EQ(ctx.ResolveSubgroupSize(0), default_sg);
   } else {
     EXPECT_THROW(ctx.ResolveSubgroupSize(0), Exception);
   }
   EXPECT_THROW(ctx.ResolveSubgroupSize(64), Exception);
   EXPECT_THROW(ctx.ResolveSubgroupSize(4), Exception);
+  EXPECT_THROW(ctx.ValidateKernel(KernelId::kGemmF16Tiled, 64), Exception);
   EXPECT_GT(ctx.MaxStorageBufferRange(), 0u);
   EXPECT_LT(ctx.MaxArenaRange(), 1ull << 30);
   EXPECT_EQ(ctx.ArenaAlignment() >= 64, true);

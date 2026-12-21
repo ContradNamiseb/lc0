@@ -33,6 +33,7 @@ namespace vulkan_backend {
 // zero/negative BN stddivs, and shapes that do not match the supported T74
 // LINEAR16 net. Throws lczero::Exception with a specific message.
 void ValidateT74Weights(const pblczero::Weights& weights);
+void ValidateFoldedT74Weights(const MultiHeadWeights& weights);
 void ValidateExpectedElements(const std::string& name, int64_t got,
                               int64_t expected);
 
@@ -84,7 +85,8 @@ struct T74WeightBlob {
 
 // Repacks/repairs the T74 weights into fp16 packed words and fp32 biases,
 // assigning 64-byte-aligned offsets through a BumpAllocator whose max_range is
-// capped at max_range (<1 GiB). bytes_used == blob.bytes.size() <= max_range.
+// capped at max_range (strictly < 1 GiB). bytes_used == blob.bytes.size() <=
+// max_range.
 T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64);
 

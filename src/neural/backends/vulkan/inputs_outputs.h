@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -37,7 +38,8 @@ namespace vulkan_backend {
 class InputsOutputs {
  public:
   InputsOutputs(VulkanContext& context, int max_batch_size, bool wdl,
-                uint32_t dispatch_count, uint64_t timeout_ns);
+                uint32_t dispatch_count, uint64_t timeout_ns,
+                std::shared_ptr<std::atomic<bool>> timed_out);
   ~InputsOutputs() noexcept;
   InputsOutputs(const InputsOutputs&) = delete;
   InputsOutputs& operator=(const InputsOutputs&) = delete;
@@ -84,6 +86,7 @@ class InputsOutputs {
 
   VulkanContext* context_ = nullptr;
   std::unique_ptr<Resources> resources_;
+  std::shared_ptr<std::atomic<bool>> timed_out_;
   int max_batch_size_ = 0;
   bool wdl_ = false;
   uint64_t timeout_ns_ = 0;

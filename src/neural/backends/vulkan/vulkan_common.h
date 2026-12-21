@@ -46,8 +46,9 @@ constexpr int kNumOutputPolicy = 1858;
 constexpr uint32_t kMaxPushConstantBytes = 128;
 // Bounded default waits; Windows TDR is about 2 seconds.
 constexpr uint64_t kDefaultWaitTimeoutNs = 2'000'000'000ULL;
-// Conservative default arena range cap; Phase 2 passes the device limit.
-constexpr uint64_t kDefaultArenaRange = 1ull << 30;
+// Conservative default arena range cap, kept strictly below 1 GiB (and 64-byte
+// aligned) so the Intel 4 GiB storage-range wrap guard is never reached.
+constexpr uint64_t kDefaultArenaRange = (1ull << 30) - 64;
 
 inline uint64_t DivUp(uint64_t dividend, uint64_t divisor) {
   if (divisor == 0) throw Exception("Division by zero in DivUp.");

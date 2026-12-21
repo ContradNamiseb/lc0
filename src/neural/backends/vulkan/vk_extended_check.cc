@@ -84,17 +84,6 @@ std::vector<std::string> ReadFens(const std::string& path) {
   return fens;
 }
 
-struct MaxError {
-  double value = 0.0;
-  void Add(double a, double b) {
-    if (std::isfinite(a) && std::isfinite(b)) {
-      value = std::max(value, std::abs(a - b));
-    } else {
-      value = std::numeric_limits<double>::infinity();
-    }
-  }
-};
-
 struct BatchResult {
   double max_q = 0.0;
   double max_d = 0.0;
@@ -104,6 +93,13 @@ struct BatchResult {
   int top1_mismatches = 0;
   int samples = 0;
   int samples_with_legal = 0;
+  int worst_m_sample = 0;
+  double worst_m_vk = 0.0;
+  double worst_m_ref = 0.0;
+  int worst_raw_sample = 0;
+  int worst_raw_move = 0;
+  double worst_raw_vk = 0.0;
+  double worst_raw_ref = 0.0;
   bool finite = true;
   bool wdl_sum_ok = true;
   bool illegal_ok = true;
@@ -149,8 +145,13 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
         std::max(result.max_q, std::abs(vk_q - ref_comp->GetQVal(i)));
     result.max_d =
         std::max(result.max_d, std::abs(vk_d - ref_comp->GetDVal(i)));
-    result.max_m =
-        std::max(result.max_m, std::abs(vk_m - ref_comp->GetMVal(i)));
+    const double m_diff = std::abs(vk_m - ref_comp->GetMVal(i));
+    if (m_diff > result.max_m) {
+      result.max_m = m_diff;
+      result.worst_m_sample = i;
+      result.worst_m_vk = vk_m;
+      result.worst_m_ref = ref_comp->GetMVal(i);
+    }
 
     double sum_error = 0.0;
     if (!CheckWdlConsistency(*vk_comp, i, &sum_error)) {
@@ -163,8 +164,14 @@ BatchResult RunBatch(Network* vulkan, Network* eigen,
       if (!std::isfinite(a) || !std::isfinite(b)) {
         result.finite = false;
       } else {
-        result.max_raw_policy =
-            std::max(result.max_raw_policy, std::abs(a - b));
+        const double diff = std::abs(a - b);
+        if (diff > result.max_raw_policy) {
+          result.max_raw_policy = diff;
+          result.worst_raw_sample = i;
+          result.worst_raw_move = m;
+          result.worst_raw_vk = a;
+          result.worst_raw_ref = b;
+        }
       }
     }
 
@@ -269,52 +276,80 @@ int main(int argc, char** argv) {
     auto eigen = NetworkFactory::Get()->Create("eigen", weights, eigen_options);
     auto vulkan =
         NetworkFactory::Get()->Create("vulkan-fp16", weights, vk_options);
+    OptionsDict default_vk_options;
+    default_vk_options.Set<int>("max_batch", 256);
+    default_vk_options.Set<bool>("debug_checks", true);
+    auto default_vulkan = NetworkFactory::Get()->Create("vulkan-fp16", weights,
+                                                        default_vk_options);
 
     bool failed = false;
     const double value_gate = 2e-2;
     const double policy_gate = 1e-2;
-    const int max_batch_list[] = {1, 2, 7, 32, 256};
-    for (int batch : max_batch_list) {
-      if (batch == 1) {
-        for (size_t f = 0; f < single_samples.size(); ++f) {
-          const BatchResult r =
-              RunBatch(vulkan.get(), eigen.get(), {single_samples[f]});
-          const bool pass = r.finite && r.wdl_sum_ok && r.illegal_ok &&
-                            r.max_q <= value_gate && r.max_d <= value_gate &&
-                            r.max_softmax_policy <= policy_gate;
-          failed = failed || !pass;
-          std::cout << "fen=" << (f + 1) << " batch=1"
-                    << " q=" << r.max_q << " d=" << r.max_d << " m=" << r.max_m
-                    << " raw_pol=" << r.max_raw_policy
-                    << " soft_pol=" << r.max_softmax_policy
-                    << " top1_mismatch=" << r.top1_mismatches
-                    << " finite=" << (r.finite ? 1 : 0)
-                    << " wdl_sum=" << (r.wdl_sum_ok ? 1 : 0)
-                    << " legal=" << (r.illegal_ok ? 1 : 0)
-                    << " pass=" << (pass ? 1 : 0) << "\n";
-        }
-      } else {
-        std::vector<Sample> samples;
-        for (int i = 0; i < batch; ++i) {
-          samples.push_back(single_samples[i % single_samples.size()]);
-        }
-        const BatchResult r = RunBatch(vulkan.get(), eigen.get(), samples);
-        const bool pass = r.finite && r.wdl_sum_ok && r.illegal_ok &&
-                          r.max_q <= value_gate && r.max_d <= value_gate &&
-                          r.max_softmax_policy <= policy_gate;
-        failed = failed || !pass;
-        std::cout << "batch=" << batch << " samples=" << r.samples
-                  << " legal=" << r.samples_with_legal << " q=" << r.max_q
-                  << " d=" << r.max_d << " m=" << r.max_m
+    const auto report = [&](const std::string& prefix, int batch, int fen_index,
+                            const BatchResult& r) {
+      const bool pass = r.finite && r.wdl_sum_ok && r.illegal_ok &&
+                        r.top1_mismatches == 0 && r.max_q <= value_gate &&
+                        r.max_d <= value_gate &&
+                        r.max_softmax_policy <= policy_gate;
+      failed = failed || !pass;
+      if (fen_index > 0) {
+        std::cout << prefix << "fen=" << fen_index << " batch=1"
+                  << " q=" << r.max_q << " d=" << r.max_d << " m=" << r.max_m
                   << " raw_pol=" << r.max_raw_policy
                   << " soft_pol=" << r.max_softmax_policy
                   << " top1_mismatch=" << r.top1_mismatches
+                  << " raw_at=(s=" << r.worst_raw_sample
+                  << ",m=" << r.worst_raw_move << ",vk=" << r.worst_raw_vk
+                  << ",ref=" << r.worst_raw_ref << ")"
+                  << " m_at=(s=" << r.worst_m_sample << ",vk=" << r.worst_m_vk
+                  << ",ref=" << r.worst_m_ref << ")"
                   << " finite=" << (r.finite ? 1 : 0)
                   << " wdl_sum=" << (r.wdl_sum_ok ? 1 : 0)
-                  << " illegal=" << (r.illegal_ok ? 1 : 0)
+                  << " legal=" << (r.illegal_ok ? 1 : 0)
+                  << " pass=" << (pass ? 1 : 0) << "\n";
+      } else {
+        std::cout << prefix << "batch=" << batch << " samples=" << r.samples
+                  << " legal_samples=" << r.samples_with_legal
+                  << " q=" << r.max_q << " d=" << r.max_d << " m=" << r.max_m
+                  << " raw_pol=" << r.max_raw_policy
+                  << " soft_pol=" << r.max_softmax_policy
+                  << " top1_mismatch=" << r.top1_mismatches
+                  << " raw_at=(s=" << r.worst_raw_sample
+                  << ",m=" << r.worst_raw_move << ",vk=" << r.worst_raw_vk
+                  << ",ref=" << r.worst_raw_ref << ")"
+                  << " m_at=(s=" << r.worst_m_sample << ",vk=" << r.worst_m_vk
+                  << ",ref=" << r.worst_m_ref << ")"
+                  << " finite=" << (r.finite ? 1 : 0)
+                  << " wdl_sum=" << (r.wdl_sum_ok ? 1 : 0)
+                  << " legal=" << (r.illegal_ok ? 1 : 0)
                   << " pass=" << (pass ? 1 : 0) << "\n";
       }
+    };
+    const auto run_single_fens = [&](Network* network,
+                                     const std::string& prefix) {
+      for (size_t f = 0; f < single_samples.size(); ++f) {
+        const BatchResult r =
+            RunBatch(network, eigen.get(), {single_samples[f]});
+        report(prefix, 1, static_cast<int>(f + 1), r);
+      }
+    };
+    const auto run_batch = [&](Network* network, int batch,
+                               const std::string& prefix) {
+      std::vector<Sample> samples;
+      for (int i = 0; i < batch; ++i) {
+        samples.push_back(single_samples[i % single_samples.size()]);
+      }
+      const BatchResult r = RunBatch(network, eigen.get(), samples);
+      report(prefix, batch, 0, r);
+    };
+
+    run_single_fens(vulkan.get(), "");
+    for (int batch : {2, 7, 32, 256}) {
+      run_batch(vulkan.get(), batch, "");
     }
+    // Default options use min_batch=4; verify B=1 and B=2 through it too.
+    run_single_fens(default_vulkan.get(), "default_min_batch=4 ");
+    run_batch(default_vulkan.get(), 2, "default_min_batch=4 ");
     return failed ? 1 : 0;
   } catch (const std::exception& e) {
     std::cerr << "vk_extended_check failed: " << e.what() << "\n";

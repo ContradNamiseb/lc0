@@ -184,32 +184,29 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
 
 uint32_t VulkanContext::ResolveSubgroupSize(
     uint32_t requested_subgroup_size) const {
-  if (requested_subgroup_size == 0) {
-    if (!IsSupportedSubgroupSize(limits_.subgroup_size)) {
-      throw Exception(
-          "Device cannot provide a supported default subgroup "
-          "size (got " +
-          std::to_string(limits_.subgroup_size) + ").");
-    }
+  const uint32_t effective_size = requested_subgroup_size == 0
+                                      ? limits_.subgroup_size
+                                      : requested_subgroup_size;
+  if (!IsSupportedSubgroupSize(effective_size)) {
+    throw Exception("Device cannot provide a subgroup size of " +
+                    std::to_string(effective_size) + ".");
+  }
+  // Only a fixed-size device guarantees an implicit pipeline subgroup size.
+  // Variable-size devices must pin the requested/default size explicitly so
+  // the actual gl_SubgroupSize matches the host grids.
+  if (effective_size == limits_.subgroup_size &&
+      device_.MinSubgroupSize() == device_.MaxSubgroupSize()) {
     return 0;
   }
-  if (!IsSupportedSubgroupSize(requested_subgroup_size)) {
-    throw Exception("Device cannot provide a subgroup size of " +
-                    std::to_string(requested_subgroup_size) + ".");
-  }
-  // The device's default subgroup size already matches the request; avoid
-  // requesting an explicit subgroup size specialization (which is slower on
-  // this driver) while keeping the effective subgroup-size contract intact.
-  if (requested_subgroup_size == limits_.subgroup_size) return 0;
   if (limits_.has_subgroup_size_control &&
       (limits_.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) !=
           0 &&
-      requested_subgroup_size >= device_.MinSubgroupSize() &&
-      requested_subgroup_size <= device_.MaxSubgroupSize()) {
-    return requested_subgroup_size;
+      effective_size >= device_.MinSubgroupSize() &&
+      effective_size <= device_.MaxSubgroupSize()) {
+    return effective_size;
   }
   throw Exception("Device cannot provide a subgroup size of " +
-                  std::to_string(requested_subgroup_size) + ".");
+                  std::to_string(effective_size) + ".");
 }
 
 void VulkanContext::ValidateKernel(KernelId kernel,
@@ -239,6 +236,11 @@ void VulkanContext::ValidateKernel(KernelId kernel,
                     " needs " + std::to_string(info.binding_count) + ".");
   }
   if (required_subgroup_size != 0 &&
+      !IsSupportedSubgroupSize(required_subgroup_size)) {
+    throw Exception("Device cannot provide a subgroup size of " +
+                    std::to_string(required_subgroup_size) + ".");
+  }
+  if (required_subgroup_size != 0 && info.uses_subgroups &&
       (info.local_size_x % required_subgroup_size) == 0 &&
       !limits_.has_compute_full_subgroups) {
     throw Exception(
@@ -317,7 +319,7 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
   const VkPipelineLayout layout = GetPipelineLayoutLocked(info.binding_count);
   ShaderModule module(device_, info.spirv, info.word_count);
   const bool require_full_subgroups =
-      required_subgroup_size != 0 &&
+      required_subgroup_size != 0 && info.uses_subgroups &&
       (info.local_size_x % required_subgroup_size) == 0;
   auto pipeline = std::make_unique<Pipeline>(
       device_, layout, pipeline_cache_->Get(), module, "main",
@@ -328,9 +330,16 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
   return handle;
 }
 
+VkPipelineCache VulkanContext::PipelineCacheHandle() const {
+  std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  return pipeline_cache_->Get();
+}
+
 void VulkanContext::LoadPipelineCache(const std::string& path) {
   if (path.empty()) return;
   std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  if (pipeline_cache_load_attempted_) return;
+  pipeline_cache_load_attempted_ = true;
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) return;
   const std::streamoff file_size = file.tellg();

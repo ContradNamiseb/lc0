@@ -19,8 +19,8 @@
 #include "vulkan_commands.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
-#include <vector>
 
 namespace lczero {
 namespace vulkan_backend {
@@ -91,8 +91,7 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
   }
   const uint64_t max_range = context_.MaxStorageBufferRange();
   const uint64_t alignment = context_.ArenaAlignment();
-  std::vector<VkDescriptorBufferInfo> buffer_infos;
-  buffer_infos.reserve(bindings.size());
+  std::array<VkDescriptorBufferInfo, kMaxDescriptorBindings> buffer_infos{};
   for (size_t i = 0; i < bindings.size(); ++i) {
     const BufferSlice& slice = bindings[i];
     if (slice.buffer == VK_NULL_HANDLE) {
@@ -114,8 +113,8 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
       throw Exception("Vulkan binding offset is not aligned for kernel " +
                       std::string(info.name) + ".");
     }
-    buffer_infos.push_back(
-        VkDescriptorBufferInfo{slice.buffer, slice.offset, slice.range});
+    buffer_infos[i] =
+        VkDescriptorBufferInfo{slice.buffer, slice.offset, slice.range};
   }
 
   const VkDescriptorSetLayout set_layout =
@@ -133,8 +132,8 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
     CheckVk(alloc_result, "vkAllocateDescriptorSets", __FILE__, __LINE__);
   }
 
-  std::vector<VkWriteDescriptorSet> writes(buffer_infos.size());
-  for (size_t i = 0; i < buffer_infos.size(); ++i) {
+  std::array<VkWriteDescriptorSet, kMaxDescriptorBindings> writes{};
+  for (size_t i = 0; i < bindings.size(); ++i) {
     VkWriteDescriptorSet& write = writes[i];
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = set;
@@ -144,7 +143,7 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
     write.pBufferInfo = &buffer_infos[i];
   }
   context_.Dispatch().vkUpdateDescriptorSets(
-      context_.DeviceHandle(), static_cast<uint32_t>(writes.size()),
+      context_.DeviceHandle(), static_cast<uint32_t>(bindings.size()),
       writes.data(), 0, nullptr);
 
   const VkPipeline pipeline =

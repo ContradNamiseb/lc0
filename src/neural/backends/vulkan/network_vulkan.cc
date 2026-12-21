@@ -76,9 +76,11 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   }
   const bool validation = options.GetOrDefault<bool>("validation", false);
   const bool verbose = options.GetOrDefault<bool>("verbose", false);
-  const int subgroup_size = options.GetOrDefault<int>("subgroup_size", 32);
-  if (subgroup_size != 0 &&
-      !IsSupportedSubgroupSize(static_cast<uint32_t>(subgroup_size))) {
+  const bool subgroup_size_explicit = options.Exists<int>("subgroup_size");
+  const int subgroup_size = options.GetOrDefault<int>("subgroup_size", 8);
+  if (subgroup_size < 0 ||
+      (subgroup_size != 0 &&
+       !IsSupportedSubgroupSize(static_cast<uint32_t>(subgroup_size)))) {
     throw Exception("Device cannot provide a subgroup size of " +
                     std::to_string(subgroup_size) + ".");
   }
@@ -123,27 +125,11 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   moves_left_ = file.format().network_format().moves_left() ==
                     pblczero::NetworkFormat::MOVES_LEFT_V1 &&
                 mlh_option;
-
-  context_ = &VulkanContext::Get(gpu_id, validation, verbose);
-  context_->LoadPipelineCache(pipeline_cache);
-  subgroup_size_ = subgroup_size == 0 ? context_->SubgroupSize()
-                                      : static_cast<uint32_t>(subgroup_size);
-  if (!IsSupportedSubgroupSize(subgroup_size_)) {
-    throw Exception(
-        "Device cannot provide a supported default subgroup "
-        "size.");
-  }
-  required_subgroup_size_ =
-      context_->ResolveSubgroupSize(static_cast<uint32_t>(subgroup_size));
-
-  // Preflight every kernel used by T74 before allocating buffers.
-  const KernelId kernels[] = {KernelId::kExpandPlanes, KernelId::kConv3x3Direct,
-                              KernelId::kSeUnit,       KernelId::kGemmF16Tiled,
-                              KernelId::kPolicyMap,    KernelId::kHeadsWdlMlh};
-  for (KernelId kernel : kernels) {
-    context_->ValidateKernel(kernel, required_subgroup_size_);
+  if (!moves_left_) {
+    capabilities_.moves_left = pblczero::NetworkFormat::MOVES_LEFT_NONE;
   }
 
+  // Fold and validate CPU weights before creating any GPU objects/context.
   MultiHeadWeights weights(file.weights());
   if (!weights.policy_heads.contains(policy_head)) {
     throw Exception("The policy head you specified '" + policy_head +
@@ -161,6 +147,46 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     throw Exception("Value head '" + value_head +
                     "' is not supported by the Vulkan backend yet.");
   }
+  ValidateFoldedT74Weights(weights);
+
+  context_ = &VulkanContext::Get(gpu_id, validation, verbose);
+  context_->LoadPipelineCache(pipeline_cache);
+  if (subgroup_size_explicit) {
+    subgroup_size_ = subgroup_size == 0 ? context_->SubgroupSize()
+                                        : static_cast<uint32_t>(subgroup_size);
+    if (!IsSupportedSubgroupSize(subgroup_size_)) {
+      throw Exception(
+          "Device cannot provide a supported default subgroup "
+          "size.");
+    }
+    required_subgroup_size_ =
+        context_->ResolveSubgroupSize(static_cast<uint32_t>(subgroup_size));
+  } else {
+    // Auto default: prefer the smallest supported pin-able subgroup size
+    // (required SG=8 is dramatically faster than SG=32 on Iris Xe). Fixed
+    // subgroup-size devices succeed on their fixed size and return 0.
+    bool resolved = false;
+    for (uint32_t candidate : {8u, 16u, 32u}) {
+      try {
+        required_subgroup_size_ = context_->ResolveSubgroupSize(candidate);
+        subgroup_size_ = candidate;
+        resolved = true;
+        break;
+      } catch (const Exception&) {
+      }
+    }
+    if (!resolved || !IsSupportedSubgroupSize(subgroup_size_)) {
+      throw Exception("Device cannot provide a supported subgroup size.");
+    }
+  }
+
+  // Preflight every kernel used by T74 before allocating buffers.
+  const KernelId kernels[] = {KernelId::kExpandPlanes, KernelId::kConv3x3Direct,
+                              KernelId::kSeUnit,       KernelId::kGemmF16Tiled,
+                              KernelId::kPolicyMap,    KernelId::kHeadsWdlMlh};
+  for (KernelId kernel : kernels) {
+    context_->ValidateKernel(kernel, required_subgroup_size_);
+  }
 
   const uint64_t max_range = context_->MaxArenaRange();
   T74WeightBlob blob =
@@ -170,7 +196,13 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       *context_, blob.bytes_used,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       Arena::Kind::kDeviceLocal);
-  weights_arena_->Upload(blob.bytes.data(), blob.bytes_used);
+  try {
+    weights_arena_->Upload(blob.bytes.data(), blob.bytes_used, timeout_ns_);
+  } catch (...) {
+    if (context_->IsPoisoned()) timed_out_->store(true);
+    weights_arena_.release();
+    throw;
+  }
 
   const uint64_t batch = static_cast<uint64_t>(max_batch_size_);
   const uint64_t x_bytes =
@@ -269,9 +301,19 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   }
 }
 
-VulkanNetwork::~VulkanNetwork() = default;
+VulkanNetwork::~VulkanNetwork() {
+  {
+    std::lock_guard<std::mutex> lock(inputs_outputs_lock_);
+    free_inputs_outputs_.clear();
+  }
+  if (timed_out_ != nullptr && timed_out_->load()) {
+    activations_arena_.release();
+    weights_arena_.release();
+  }
+}
 
 int VulkanNetwork::GetPreferredBatchStep() const {
+  if (opt_batch_size_ < 7) return 1;
   int preferred_split = 7;
   while (opt_batch_size_ % preferred_split != 0) preferred_split++;
   return preferred_split;
@@ -282,24 +324,36 @@ std::unique_lock<std::mutex> VulkanNetwork::LockEval() {
 }
 
 std::unique_ptr<InputsOutputs> VulkanNetwork::GetInputsOutputs() {
+  context_->EnsureNotPoisoned();
   std::lock_guard<std::mutex> lock(inputs_outputs_lock_);
   if (!free_inputs_outputs_.empty()) {
     std::unique_ptr<InputsOutputs> resource =
         std::move(free_inputs_outputs_.front());
     free_inputs_outputs_.pop_front();
+    if (resource->InFlight()) {
+      throw Exception("Vulkan I/O slot is still in flight.");
+    }
     return resource;
   }
   return std::make_unique<InputsOutputs>(*context_, max_batch_size_, wdl_,
-                                         dispatch_count_, timeout_ns_);
+                                         dispatch_count_, timeout_ns_,
+                                         timed_out_);
 }
 
 void VulkanNetwork::ReleaseInputsOutputs(
     std::unique_ptr<InputsOutputs> resource) {
+  if (resource == nullptr) return;
+  if (resource->InFlight()) {
+    // Let ~InputsOutputs wait/leak instead of pooling an in-flight slot.
+    resource.reset();
+    return;
+  }
   std::lock_guard<std::mutex> lock(inputs_outputs_lock_);
   free_inputs_outputs_.push_back(std::move(resource));
 }
 
 std::unique_ptr<NetworkComputation> VulkanNetwork::NewComputation() {
+  context_->EnsureNotPoisoned();
   return std::make_unique<VulkanNetworkComputation>(this, wdl_, moves_left_);
 }
 
@@ -329,7 +383,12 @@ void VulkanNetwork::FinishEval(InputsOutputs* io, int batch) {
   if (!io->InFlight()) {
     throw Exception("Vulkan slot is not in flight in FinishEval.");
   }
-  context_->WaitFence(io->GetFence(), timeout_ns_);
+  try {
+    context_->WaitFence(io->GetFence(), timeout_ns_);
+  } catch (...) {
+    timed_out_->store(true);
+    throw;
+  }
   io->SetInFlight(false);
   io->InvalidateOutputs(batch);
   const float* values = io->ValueData();
@@ -391,8 +450,13 @@ VulkanNetworkComputation::VulkanNetworkComputation(VulkanNetwork* network,
 }
 
 VulkanNetworkComputation::~VulkanNetworkComputation() {
-  if (network_ != nullptr) {
-    network_->ReleaseInputsOutputs(std::move(io_));
+  if (network_ != nullptr && io_ != nullptr) {
+    if (io_->InFlight()) {
+      // ~InputsOutputs waits and leaks on timeout instead of pooling it.
+      io_.reset();
+    } else {
+      network_->ReleaseInputsOutputs(std::move(io_));
+    }
   }
 }
 
@@ -420,6 +484,7 @@ void VulkanNetworkComputation::ComputeBlocking() {
   const int batch = std::max(batch_size_, network_->min_batch_size_);
   std::unique_lock<std::mutex> lock = network_->LockEval();
   VulkanContext& context = *network_->context_;
+  context.EnsureNotPoisoned();
   io->FenceHandle().Reset();
   io->CmdPool().Reset();
   io->DescPool().Reset();

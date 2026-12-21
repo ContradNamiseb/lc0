@@ -37,8 +37,8 @@
 //   subgroup reads 512 contiguous bytes. TM*TN accumulators live in scalar
 //   registers (loops are explicitly unrolled so no Function-memory arrays are
 //   generated); partials are combined once at the end (REDUCE_MODE 1: one
-//   shared-memory transpose round; 0: subgroupAdd).
-//   Shared memory (REDUCE_MODE=1): part[128][32] + redv[128][4] = 18432 B.
+//   shared-memory transpose round = 18432 B; 0: subgroupAdd, 0 shared bytes;
+//   this build uses REDUCE_MODE=0).
 //   Grid: x = ceil(M/TM), y = ceil(NLOG / ((128/SG)*TN)); with required SG=32,
 //   TN=8 -> 32 columns per workgroup. ROWS_PER_W: 0 = one W for all rows; else
 //   W is [M/ROWS_PER_W][NLOG][KPAD].
@@ -48,7 +48,7 @@
 //   uint M, KPAD, NLOG, NPAD, ACT, FLAGS, ROWS_PER_W; float OUT_SCALE;
 //   FLAGS bit0 bias, bit1 skip (fp16 pairs), bit2 fp32 output.
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -DTM=2 -DTN=8 -DREDUCE_MODE=1
+// Build: glslc --target-env=vulkan1.3 -O -I . -DTM=2 -DTN=8 -DREDUCE_MODE=0
 //          -o built/gemm_f16_tiled.spv gemm_f16_tiled.comp
 #version 450
 #extension GL_KHR_shader_subgroup_basic : enable
