@@ -141,16 +141,18 @@ void Conv3x3Layer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 
 SeUnitLayer::SeUnitLayer(Tensor w1, Tensor b1, Tensor w2, Tensor b2,
                          int channels, int se_hidden,
-                         ActivationFunction activation)
+                         ActivationFunction activation, bool transposed_weights)
     : w1_(w1),
       b1_(b1),
       w2_(w2),
       b2_(b2),
       channels_(channels),
       se_hidden_(se_hidden),
-      activation_(ActivationId(activation)) {
-  if (channels_ <= 0 || channels_ > 192 || (channels_ % 8) != 0 ||
-      se_hidden_ <= 0 || se_hidden_ > 32 || (se_hidden_ % 8) != 0) {
+      activation_(ActivationId(activation)),
+      transposed_weights_(transposed_weights) {
+  if (channels_ <= 0 || channels_ > static_cast<int>(kMaxSeChannels) ||
+      (channels_ % 8) != 0 || se_hidden_ <= 0 ||
+      se_hidden_ > static_cast<int>(kMaxSeHidden) || (se_hidden_ % 8) != 0) {
     throw Exception("Unsupported Vulkan SE unit dimensions.");
   }
 }
@@ -160,7 +162,8 @@ void SeUnitLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const SeUnitPush push{static_cast<uint32_t>(n),
                         static_cast<uint32_t>(channels_),
-                        static_cast<uint32_t>(se_hidden_), activation_, 1u};
+                        static_cast<uint32_t>(se_hidden_), activation_,
+                        transposed_weights_ ? 3u : 1u};
   const std::array<BufferSlice, 7> bindings = {
       arenas.activations.Slice(input), arenas.activations.Slice(skip),
       arenas.weights.Slice(w1_),       arenas.weights.Slice(b1_),
@@ -408,10 +411,12 @@ void LayernormLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 AttnQkSoftmaxLayer::AttnQkSoftmaxLayer(int heads, int depth, int channels,
                                        bool has_bias)
     : heads_(heads), depth_(depth), channels_(channels), has_bias_(has_bias) {
-  if (heads_ <= 0 || depth_ != 32 || channels_ != heads_ * depth_ ||
-      channels_ <= 0 || (channels_ % 8) != 0) {
+  if (heads_ <= 0 || depth_ <= 0 ||
+      depth_ > static_cast<int>(kMaxAttentionDepth) || (depth_ % 8) != 0 ||
+      channels_ != heads_ * depth_ || channels_ <= 0 || (channels_ % 8) != 0) {
     throw Exception(
-        "Vulkan attn_qk_softmax requires depth=32 and channels=heads*depth.");
+        "Vulkan attn_qk_softmax requires positive multiple-of-8 depth up to "
+        "the Vulkan attention limit and channels=heads*depth.");
   }
 }
 
@@ -435,10 +440,12 @@ void AttnQkSoftmaxLayer::Eval(CommandRecorder& recorder,
   const uint32_t nsub = 128u / subgroup_size;
   const uint32_t grid_y = static_cast<uint32_t>(DivUp(64, nsub));
   const uint64_t bhn = CheckedMul(batch, static_cast<uint64_t>(heads_));
-  const AttnQkSoftmaxPush push{
-      static_cast<uint32_t>(n), static_cast<uint32_t>(heads_),
-      static_cast<uint32_t>(channels_), has_bias_ ? 1u : 0u,
-      1.0f / std::sqrt(static_cast<float>(depth_))};
+  const AttnQkSoftmaxPush push{static_cast<uint32_t>(n),
+                               static_cast<uint32_t>(heads_),
+                               static_cast<uint32_t>(channels_),
+                               static_cast<uint32_t>(depth_),
+                               has_bias_ ? 1u : 0u,
+                               1.0f / std::sqrt(static_cast<float>(depth_))};
   const std::array<BufferSlice, 3> bindings = {
       arenas.activations.Slice(qkv),
       has_bias_ ? arenas.activations.Slice(bias)
@@ -450,10 +457,12 @@ void AttnQkSoftmaxLayer::Eval(CommandRecorder& recorder,
 
 AttnAvLayer::AttnAvLayer(int heads, int depth, int channels)
     : heads_(heads), depth_(depth), channels_(channels) {
-  if (heads_ <= 0 || depth_ != 32 || channels_ != heads_ * depth_ ||
-      channels_ <= 0 || (channels_ % 8) != 0) {
+  if (heads_ <= 0 || depth_ <= 0 ||
+      depth_ > static_cast<int>(kMaxAttentionDepth) || (depth_ % 8) != 0 ||
+      channels_ != heads_ * depth_ || channels_ <= 0 || (channels_ % 8) != 0) {
     throw Exception(
-        "Vulkan attn_av requires depth=32 and channels=heads*depth.");
+        "Vulkan attn_av requires positive multiple-of-8 depth up to the "
+        "Vulkan attention limit and channels=heads*depth.");
   }
 }
 
@@ -471,7 +480,8 @@ void AttnAvLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   RequireBytes(qkv, qkv_bytes, "attn_av qkv");
   RequireBytes(output, out_bytes, "attn_av output");
   const AttnAvPush push{static_cast<uint32_t>(n), static_cast<uint32_t>(heads_),
-                        static_cast<uint32_t>(channels_)};
+                        static_cast<uint32_t>(channels_),
+                        static_cast<uint32_t>(depth_)};
   const uint64_t bhn = CheckedMul(batch, static_cast<uint64_t>(heads_));
   const std::array<BufferSlice, 3> bindings = {
       arenas.activations.Slice(prob), arenas.activations.Slice(qkv),
@@ -500,10 +510,10 @@ void Softmax64Layer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 
 EncoderBlockLayer::EncoderBlockLayer(
     const EncoderWeightTensors& weights, Tensor smolgen_global_w, int channels,
-    int heads, int depth, int dff, int smolgen_compress, int smolgen_hidden,
-    int smolgen_outputs, ActivationFunction smolgen_activation,
-    ActivationFunction ffn_activation, float ln_eps, float alpha, bool use_slm,
-    bool use_fused_attn)
+    int heads, int depth, int d_model, int dff, int smolgen_compress,
+    int smolgen_hidden, int smolgen_outputs,
+    ActivationFunction smolgen_activation, ActivationFunction ffn_activation,
+    float ln_eps, float alpha, bool use_slm, bool use_fused_attn)
     : smol_compress_(weights.smolgen.compress_w, Tensor{}, channels,
                      smolgen_compress, ACTIVATION_NONE, 0, 0, false, use_slm),
       smol_dense1_(weights.smolgen.dense1_w, Tensor{}, 64 * smolgen_compress,
@@ -518,11 +528,11 @@ EncoderBlockLayer::EncoderBlockLayer(
                 false, true, 1e-3f, 1.0f, use_slm),
       smol_global_(smolgen_global_w, Tensor{}, smolgen_outputs / heads, 4096,
                    ACTIVATION_NONE, 0, 0, false, use_slm),
-      qkv_(weights.qkv_w, weights.qkv_b, channels, 3 * channels,
-           ACTIVATION_NONE, 0, 0, true, use_slm),
-      attn_qk_(heads, depth, channels, true),
-      attn_av_(heads, depth, channels),
-      dense_(weights.dense_w, Tensor{}, channels, channels, ACTIVATION_NONE, 0,
+      qkv_(weights.qkv_w, weights.qkv_b, channels, 3 * d_model, ACTIVATION_NONE,
+           0, 0, true, use_slm),
+      attn_qk_(heads, depth, d_model, true),
+      attn_av_(heads, depth, d_model),
+      dense_(weights.dense_w, Tensor{}, d_model, channels, ACTIVATION_NONE, 0,
              0, false, use_slm),
       ln1_(weights.dense_b, weights.ln1_gamma, weights.ln1_beta, channels,
            ACTIVATION_NONE, true, true, ln_eps, alpha, use_slm),
@@ -535,18 +545,22 @@ EncoderBlockLayer::EncoderBlockLayer(
       channels_(channels),
       heads_(heads),
       depth_(depth),
+      d_model_(d_model),
       dff_(dff),
       smolgen_compress_(smolgen_compress),
       smolgen_hidden_(smolgen_hidden),
       smolgen_outputs_(smolgen_outputs),
       use_fused_attn_(use_fused_attn) {
-  if (channels_ <= 0 || (channels_ % 8) != 0 || heads_ <= 0 || depth_ != 32 ||
-      channels_ != heads_ * depth_ || dff_ <= 0 || (dff_ % 8) != 0 ||
-      smolgen_compress_ <= 0 || smolgen_hidden_ <= 0 ||
+  if (channels_ <= 0 || (channels_ % 8) != 0 || heads_ <= 0 || depth_ <= 0 ||
+      depth_ > static_cast<int>(kMaxAttentionDepth) || (depth_ % 8) != 0 ||
+      d_model_ <= 0 || (d_model_ % 8) != 0 || d_model_ != heads_ * depth_ ||
+      dff_ <= 0 || (dff_ % 8) != 0 || smolgen_compress_ <= 0 ||
+      (smolgen_compress_ % 8) != 0 || smolgen_hidden_ <= 0 ||
       (smolgen_hidden_ % 8) != 0 || smolgen_outputs_ <= 0 ||
       (smolgen_outputs_ % 8) != 0 || (smolgen_outputs_ % heads_) != 0 ||
-      (smolgen_outputs_ / heads_) != 256) {
-    throw Exception("Unsupported Vulkan T1 encoder dimensions.");
+      ((smolgen_outputs_ / heads_) % 8) != 0 ||
+      (use_fused_attn_ && depth_ != 32)) {
+    throw Exception("Unsupported Vulkan attention encoder dimensions.");
   }
 }
 
@@ -574,7 +588,9 @@ void EncoderBlockLayer::Eval(CommandRecorder& recorder,
   if (use_fused_attn_) {
     const AttnQkSoftmaxPush push{static_cast<uint32_t>(n),
                                  static_cast<uint32_t>(heads_),
-                                 static_cast<uint32_t>(channels_), 1u,
+                                 static_cast<uint32_t>(d_model_),
+                                 static_cast<uint32_t>(depth_),
+                                 1u,
                                  1.0f / std::sqrt(static_cast<float>(depth_))};
     const std::array<BufferSlice, 3> bindings = {
         arenas.activations.Slice(qkv), arenas.activations.Slice(smolgen_bias),
@@ -705,10 +721,17 @@ void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
 }
 
 HeadsLayer::HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm,
-                       int hidden_size)
-    : wv_(wv), bv_(bv), wm_(wm), bm_(bm), hidden_size_(hidden_size) {
-  if (hidden_size_ <= 0 || (hidden_size_ % 8) != 0) {
-    throw Exception("Vulkan heads hidden size must be a multiple of 8.");
+                       int hidden_value, int hidden_moves)
+    : wv_(wv),
+      bv_(bv),
+      wm_(wm),
+      bm_(bm),
+      hidden_value_(hidden_value),
+      hidden_moves_(hidden_moves) {
+  if (hidden_value_ <= 0 || (hidden_value_ % 8) != 0 || hidden_moves_ <= 0 ||
+      (hidden_moves_ % 8) != 0) {
+    throw Exception(
+        "Vulkan heads hidden sizes must be positive multiples of 8.");
   }
 }
 
@@ -719,7 +742,8 @@ void HeadsLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   const uint32_t nsub = 128u / subgroup_size;
   const uint32_t grid = BatchGrid(n, nsub);
   const HeadsWdlMlhPush push{static_cast<uint32_t>(n),
-                             static_cast<uint32_t>(hidden_size_), 0u};
+                             static_cast<uint32_t>(hidden_value_),
+                             static_cast<uint32_t>(hidden_moves_), 0u};
   const std::array<BufferSlice, 8> bindings = {
       arenas.activations.Slice(hv), arenas.activations.Slice(hm),
       arenas.weights.Slice(wv_),    arenas.weights.Slice(bv_),
@@ -790,6 +814,20 @@ void DispatchWinogradGemm(CommandRecorder& recorder, const LayerArenas& arenas,
       grid_x, grid_y, 36u, push, bindings);
 }
 
+void DispatchWinogradInputTransform(CommandRecorder& recorder,
+                                    const LayerArenas& arenas, int n,
+                                    int channels, Tensor source,
+                                    Tensor destination) {
+  const uint32_t nb = static_cast<uint32_t>(n);
+  const WinogradInputPush in_push{nb, static_cast<uint32_t>(channels)};
+  const std::array<BufferSlice, 2> in_bindings = {
+      arenas.activations.Slice(source), arenas.activations.Slice(destination)};
+  recorder.Dispatch(
+      KernelId::kWinogradInput,
+      static_cast<uint32_t>(DivUp(static_cast<uint64_t>(channels), 64u)),
+      nb * 4u, 1u, in_push, in_bindings);
+}
+
 }  // namespace
 
 WinogradInputConvLayer::WinogradInputConvLayer(Tensor weights, Tensor bias,
@@ -808,13 +846,8 @@ void WinogradInputConvLayer::Eval(CommandRecorder& recorder,
                                   Tensor y_out) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint32_t nb = static_cast<uint32_t>(n);
-  const WinogradInputPush in_push{nb, static_cast<uint32_t>(input_channels_)};
-  const std::array<BufferSlice, 2> in_bindings = {
-      arenas.activations.Slice(x_nhwc), arenas.activations.Slice(v_buf)};
-  recorder.Dispatch(
-      KernelId::kWinogradInput,
-      static_cast<uint32_t>(DivUp(static_cast<uint64_t>(input_channels_), 64u)),
-      nb * 4u, 1u, in_push, in_bindings);
+  DispatchWinogradInputTransform(recorder, arenas, n, input_channels_, x_nhwc,
+                                 v_buf);
 
   DispatchWinogradGemm(recorder, arenas, n, input_channels_, output_channels_,
                        weights_, v_buf, m_buf);
@@ -844,9 +877,15 @@ WinogradResidualBlockLayer::WinogradResidualBlockLayer(
       channels_(channels),
       se_hidden_(se_hidden),
       activation_(ActivationId(activation)),
-      write_v_next_(write_v_next) {
-  if (channels_ != 128 && channels_ != 192) {
-    throw Exception("Winograd SE block supports C=128 or C=192.");
+      write_v_next_(write_v_next),
+      fused_se_((channels == 128 || channels == 192) && se_hidden > 0 &&
+                se_hidden <= static_cast<int>(kMaxWinogradFusedSeHidden) &&
+                (se_hidden % 8) == 0),
+      se_unit_(weights.se_w1, weights.se_b1, weights.se_w2, weights.se_b2,
+               channels, se_hidden, activation, /*transposed_weights=*/true) {
+  if (channels_ <= 0 || channels_ > static_cast<int>(kMaxSeChannels) ||
+      (channels_ % 8) != 0) {
+    throw Exception("Unsupported Vulkan Winograd residual channels.");
   }
 }
 
@@ -873,16 +912,36 @@ void WinogradResidualBlockLayer::Eval(CommandRecorder& recorder,
   DispatchWinogradGemm(recorder, arenas, n, channels_, channels_, conv2_w_,
                        v_buf, m_buf);
 
-  const KernelId se_kernel = (channels_ == 128) ? KernelId::kWinogradOutSe128
-                                                : KernelId::kWinogradOutSe192;
-  const WinogradOutSePush se_push{nb, c, static_cast<uint32_t>(se_hidden_),
-                                  activation_, write_v_next_ ? 1u : 0u};
-  const std::array<BufferSlice, 8> se_bindings = {
+  if (fused_se_) {
+    const KernelId se_kernel = (channels_ == 128) ? KernelId::kWinogradOutSe128
+                                                  : KernelId::kWinogradOutSe192;
+    const WinogradOutSePush se_push{nb, c, static_cast<uint32_t>(se_hidden_),
+                                    activation_, write_v_next_ ? 1u : 0u};
+    const std::array<BufferSlice, 8> se_bindings = {
+        arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),
+        arenas.activations.Slice(skip),  arenas.weights.Slice(se_w1_),
+        arenas.weights.Slice(se_b1b2_),  arenas.weights.Slice(se_w2_),
+        arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
+    recorder.Dispatch(se_kernel, nb, 1u, 1u, se_push, se_bindings);
+    return;
+  }
+
+  // Generic Winograd residual path for arbitrary C/SEK supported by the
+  // dynamic output-transform and SE kernels. v_buf is free after the conv2
+  // GEMM, so reuse it as the NHWC conv2 output scratch (it is larger than
+  // [n][64][C]).
+  const WinogradOutInPush out2_push{nb, c, 0u /*ACT_NONE*/, 1u};
+  const std::array<BufferSlice, 4> out2_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),
-      arenas.activations.Slice(skip),  arenas.weights.Slice(se_w1_),
-      arenas.weights.Slice(se_b1b2_),  arenas.weights.Slice(se_w2_),
-      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
-  recorder.Dispatch(se_kernel, nb, 1u, 1u, se_push, se_bindings);
+      arenas.activations.Slice(v_buf), arenas.activations.Slice(m_buf)};
+  recorder.Dispatch(KernelId::kWinogradOutIn,
+                    static_cast<uint32_t>(DivUp(c, 32u)), nb, 1u, out2_push,
+                    out2_bindings);
+  se_unit_.Eval(recorder, arenas, n, v_buf, skip, y_out);
+  if (write_v_next_) {
+    DispatchWinogradInputTransform(recorder, arenas, n, channels_, y_out,
+                                   v_buf);
+  }
 }
 
 WinogradPolicyHeadLayer::WinogradPolicyHeadLayer(

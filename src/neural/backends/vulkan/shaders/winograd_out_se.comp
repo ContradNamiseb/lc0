@@ -24,8 +24,9 @@
 //   - TILES_PAR = 2 (local_size_x = 2 * WG_C):
 //       WG_C=128 -> 256 threads (16 SG16, 18,944 B SLM)
 //       WG_C=192 -> 384 threads (24 SG16, 28,160 B SLM)
-//   - Pre-transposed SE weights W1[C][SEK] and W2[SEK][2*C]: 100% coalesced
-//     contiguous loads across all lanes.
+//   - Runtime SEK (positive multiple of 8, <= MAXK) with runtime C == WG_C;
+//     pre-transposed SE weights W1[C][SEK] and W2[SEK][2*C] are fully
+//     coalesced across lanes.
 //   - Pre-scaled gap_s fused directly into 4-way parallel SE FC1 (eliminates
 //     GAP reduction barrier -> 5 barriers total) and full parallel SE FC2.
 //   - Scalar FP32 Winograd transforms (36 regs -> zero GRF spilling at SG=16).
@@ -41,7 +42,10 @@
 #define WG_C 128
 #endif
 #ifndef MAXK
-#define MAXK 32
+#define MAXK 64
+#endif
+#if (MAXK % 8) != 0 || MAXK > 64
+#error "MAXK must be a multiple of 8 no larger than 64"
 #endif
 
 #define TILES_PAR 2
@@ -120,23 +124,23 @@ void main() {
   gap_s[tp][c] = gap_sum * (1.0f / 64.0f);
   barrier();
 
-  // Phase 2: Fused GAP sum + 4-way parallel coalesced SE FC1 using W1[C][32].
-  if (tid < uint(4 * MAXK)) {
-    const uint sk = tid & 31u;   // 0..31 -> contiguous coalesced W1 reads
-    const uint sp = tid >> 5u;   // 0..3
+  // Phase 2: Fused GAP sum + 4-way parallel coalesced SE FC1 using W1[C][SEK].
+  if (tid < 4u * pc.SEK) {
+    const uint sk = tid % pc.SEK;
+    const uint sp = tid / pc.SEK;  // 0..3
     const uint chunk = uint(WG_C) >> 2u;
     const uint c_beg = sp * chunk;
     const uint c_end = c_beg + chunk;
     float h = 0.0f;
     for (uint cc = c_beg; cc < c_end; ++cc) {
       const float g = gap_s[0][cc] + gap_s[1][cc];
-      h = fma(g, float(w1_el[cc * uint(MAXK) + sk]), h);
+      h = fma(g, float(w1_el[cc * pc.SEK + sk]), h);
     }
     hid_part[sp][sk] = h;
   }
   barrier();
 
-  if (tid < uint(MAXK)) {
+  if (tid < pc.SEK) {
     const float h = b1b2_el[tid] + hid_part[0][tid] + hid_part[1][tid] +
                     hid_part[2][tid] + hid_part[3][tid];
     hid_part[0][tid] = activate(h, pc.ACT);
@@ -145,8 +149,8 @@ void main() {
 
   // Phase 3: Full-parallel coalesced SE FC2 using W2[SEK][2*C] (ALL threads!).
   {
-    float s = b1b2_el[uint(MAXK) + tid];
-    for (uint k = 0u; k < uint(MAXK); ++k) {
+    float s = b1b2_el[pc.SEK + tid];
+    for (uint k = 0u; k < pc.SEK; ++k) {
       s = fma(hid_part[0][k], float(w2_el[k * uint(WG_THREADS) + tid]), s);
     }
     sc_sh_s[tid] = (tid < uint(WG_C)) ? (1.0f / (1.0f + exp(-s))) : s;

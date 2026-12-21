@@ -25,31 +25,24 @@
 // h*D (same layout as CUDA's buffer2 output), ready for the mha_dense GEMM.
 //
 // One workgroup of 64 invocations per (batch, head): invocation s owns query
-// row s and keeps its D output accumulators in registers. V streams through
-// shared memory in tiles of RT key rows (RT * D * 2 bytes; D = 32 -> 16 * 64 B
-// = 1 KB), loaded cooperatively (one 16-byte vector per invocation), and read
-// with broadcast accesses.
+// row s. The whole V head [64][D] is cooperatively staged in shared memory
+// (64 * (MAXD/2) uint = 8192 B at MAXD=64), then every query row accumulates
+// over all 64 keys in registers. D is a runtime multiple of 8 in [8, MAXD]
+// (MAXD=64). D=32 takes a fully unrolled fixed-width register path; other
+// depths use a generic loop.
 //
-// Barrier placement (exact):
-//   load tile -> barrier() -> FMAs for the whole tile -> barrier() -> next tile
-// The second barrier is required before the tile is overwritten; both are
-// reached by all 64 invocations (out-of-range workgroups keep running with
-// loads/stores guarded), so the control flow is uniform at both barriers.
+// Runtime parameters (push, 16 bytes): uint NB, H, HD, D. Grid: x = NB*H.
 //
-// Runtime parameters (push, 12 bytes): uint NB, H, HD; D is a compile-time
-// define. Host guarantees HD == H * D and D in {8,16,32,64}. Grid: x = NB*H.
-// D=32 -> IPR=4, RT=16, 4 tiles, 1 KB shared; output loop writes D/2 words.
-//
-// Build: glslc --target-env=vulkan1.3 -O -I . -DD=32 -o built/attn_av.spv
+// Build: glslc --target-env=vulkan1.3 -O -I . -o built/attn_av.spv
 //          attn_av.comp
 #version 450
 #include "lc0_common.glsl"
 
-#ifndef D
-#define D 32
+#ifndef MAXD
+#define MAXD 64
 #endif
-#if !((D == 8) || (D == 16) || (D == 32) || (D == 64))
-#error "D must be 8, 16, 32 or 64 (IPR=D/8 must divide 64 so 64 rows tile exactly)"
+#if (MAXD % 8) != 0 || MAXD < 8
+#error "MAXD must be a positive multiple of 8"
 #endif
 
 layout(local_size_x = 64) in;  // one workgroup per (batch, head)
@@ -57,77 +50,107 @@ layout(push_constant) uniform PC {
   uint NB;        // batch
   uint H;         // heads
   uint HD;        // d_model = H * D
+  uint D;         // head depth, multiple of 8 in [8, MAXD]
 } pc;
 
-layout(std430, set = 0, binding = 0) readonly buffer P { uint p_el[]; };     // [NB*H][64][64] fp16
-layout(std430, set = 0, binding = 1) readonly buffer V { uint v_el[]; };     // [NB][64][3*HD] fp16 (V at +2*HD)
-layout(std430, set = 0, binding = 2) writeonly buffer O { uint o_el[]; };    // [NB*64][HD] fp16, heads merged
+layout(std430, set = 0, binding = 0) readonly buffer P { uint p_el[]; }; // [NB*H][64][64] fp16
+layout(std430, set = 0, binding = 1) readonly buffer V { uint v_el[]; }; // [NB][64][3*HD] fp16 (V at +2*HD)
+layout(std430, set = 0, binding = 2) writeonly buffer O { uint o_el[]; }; // [NB*64][HD] fp16, heads merged
 
-const uint WRD = D / 2u;                          // fp16 words per V row
-const uint IPR = D / 8u;                          // invocations that load one V row (4 words each)
-const uint RT = 64u / IPR;                        // key rows per shared tile
-shared uint vt[RT][WRD];
+shared uint vt[64][MAXD / 2];  // V[D/2 fp16 words] per key row
 
 void main() {
   const uint bhn = gl_WorkGroupID.x;              // (batch, head) pair
+  const uint D = pc.D;
+  if (D == 0u || D > uint(MAXD) || (D & 7u) != 0u) return;
   const bool live = bhn < pc.NB * pc.H;
-  const uint local = gl_LocalInvocationIndex;     // 0..63
+  const uint local = gl_LocalInvocationIndex;      // 0..63
+  const uint n = live ? bhn / pc.H : 0u;
+  const uint h = live ? bhn - n * pc.H : 0u;
   const uint tokPitch = (3u * pc.HD) >> 1;
-  const uint vBase = (2u * pc.HD) >> 1;           // channel offset of V inside a token
-  const uint lrow = local / IPR;
-  const uint lw = (local - lrow * IPR) * 4u;
-  const uint s = local;                           // query row owned by this invocation
+  const uint vBase = (2u * pc.HD) >> 1;            // channel offset of V inside a token
 
-  float acc[D];
-#pragma unroll
-  for (uint d = 0; d < D; ++d) acc[d] = 0.0f;
+  // Stage the full V head in shared memory (coalesced uint word loads).
+  const uint wpr = D >> 1u;                        // uint words per V row
+  const uint total_words = 64u * wpr;
+  for (uint i = local; i < total_words; i += 64u) {
+    const uint row = i / wpr;
+    const uint w = i - row * wpr;
+    vt[row][w] = live
+                     ? v_el[(n * 64u + row) * tokPitch + vBase +
+                            ((h * D) >> 1u) + w]
+                     : 0u;
+  }
+  barrier();
+  if (!live) return;
 
-  for (uint t0 = 0; t0 < 64u; t0 += RT) {
-    if (live) {
-      const uint n = bhn / pc.H;
-      const uint h = bhn - n * pc.H;
-      const uint base = (n * 64u + t0 + lrow) * tokPitch + vBase + ((h * D) >> 1) + lw;
-      vt[lrow][lw + 0u] = v_el[base];
-      vt[lrow][lw + 1u] = v_el[base + 1u];
-      vt[lrow][lw + 2u] = v_el[base + 2u];
-      vt[lrow][lw + 3u] = v_el[base + 3u];
-    }
-    barrier();                                    // (1) tile loaded
-    if (live) {
-      for (uint r = 0; r < RT; r += 2u) {          // read the fp16 P pair once for two keys
-        const uint pw = (bhn * 64u + s) * 32u + ((t0 + r) >> 1);
-        const vec2 p01 = unpackHalf2x16(p_el[pw]);
-        const float p0 = p01.x;
-        const float p1 = p01.y;
+  const uint s = local;                            // query row owned here
+  const uint pbase = (bhn * 64u + s) * 32u;        // P row is 64 fp16 = 32 uint
+  const uint outBase = ((n * 64u + s) * pc.HD + h * D) >> 1u;
+
+  if (D == 32u) {
+    // Fully unrolled D=32 register accumulation (same math as the tiled
+    // predecessor, with all V rows already resident in shared memory).
+    float acc[32];
 #pragma unroll
-        for (uint d8 = 0; d8 < (D >> 3); ++d8) {
-          const vec4 va0 = vec4(unpackHalf2x16(vt[r][d8 * 4u]), unpackHalf2x16(vt[r][d8 * 4u + 1u]));
-          const vec4 va1 = vec4(unpackHalf2x16(vt[r][d8 * 4u + 2u]), unpackHalf2x16(vt[r][d8 * 4u + 3u]));
-          const vec4 vb0 = vec4(unpackHalf2x16(vt[r + 1u][d8 * 4u]), unpackHalf2x16(vt[r + 1u][d8 * 4u + 1u]));
-          const vec4 vb1 = vec4(unpackHalf2x16(vt[r + 1u][d8 * 4u + 2u]), unpackHalf2x16(vt[r + 1u][d8 * 4u + 3u]));
-          acc[d8 * 8u + 0u] += p0 * va0.x + p1 * vb0.x;
-          acc[d8 * 8u + 1u] += p0 * va0.y + p1 * vb0.y;
-          acc[d8 * 8u + 2u] += p0 * va0.z + p1 * vb0.z;
-          acc[d8 * 8u + 3u] += p0 * va0.w + p1 * vb0.w;
-          acc[d8 * 8u + 4u] += p0 * va1.x + p1 * vb1.x;
-          acc[d8 * 8u + 5u] += p0 * va1.y + p1 * vb1.y;
-          acc[d8 * 8u + 6u] += p0 * va1.z + p1 * vb1.z;
-          acc[d8 * 8u + 7u] += p0 * va1.w + p1 * vb1.w;
-        }
+    for (uint d = 0; d < 32u; ++d) acc[d] = 0.0f;
+    for (uint j = 0; j < 64u; j += 2u) {
+      const vec2 p01 = unpackHalf2x16(p_el[pbase + (j >> 1u)]);
+      const float p0 = p01.x;
+      const float p1 = p01.y;
+#pragma unroll
+      for (uint d8 = 0; d8 < 4u; ++d8) {
+        const uint w = d8 * 4u;
+        const vec4 va0 =
+            vec4(unpackHalf2x16(vt[j][w]), unpackHalf2x16(vt[j][w + 1u]));
+        const vec4 va1 =
+            vec4(unpackHalf2x16(vt[j][w + 2u]), unpackHalf2x16(vt[j][w + 3u]));
+        const vec4 vb0 =
+            vec4(unpackHalf2x16(vt[j + 1u][w]), unpackHalf2x16(vt[j + 1u][w + 1u]));
+        const vec4 vb1 = vec4(unpackHalf2x16(vt[j + 1u][w + 2u]),
+                              unpackHalf2x16(vt[j + 1u][w + 3u]));
+        acc[d8 * 8u + 0u] += p0 * va0.x + p1 * vb0.x;
+        acc[d8 * 8u + 1u] += p0 * va0.y + p1 * vb0.y;
+        acc[d8 * 8u + 2u] += p0 * va0.z + p1 * vb0.z;
+        acc[d8 * 8u + 3u] += p0 * va0.w + p1 * vb0.w;
+        acc[d8 * 8u + 4u] += p0 * va1.x + p1 * vb1.x;
+        acc[d8 * 8u + 5u] += p0 * va1.y + p1 * vb1.y;
+        acc[d8 * 8u + 6u] += p0 * va1.z + p1 * vb1.z;
+        acc[d8 * 8u + 7u] += p0 * va1.w + p1 * vb1.w;
       }
     }
-    if (t0 + RT < 64u) {
-      barrier();                                  // (2) finished reading before reuse
+#pragma unroll
+    for (uint d4 = 0; d4 < 16u; ++d4) {
+      o_el[outBase + d4] =
+          packHalf2x16Clamped(vec2(acc[d4 * 2u], acc[d4 * 2u + 1u]));
     }
+    return;
   }
 
-  if (live) {
-    const uint n = bhn / pc.H;
-    const uint h = bhn - n * pc.H;
-    const uint base = ((n * 64u + s) * pc.HD + h * D) >> 1;
-#pragma unroll
-    for (uint d4 = 0; d4 < (D >> 1); ++d4) {       // D fp16 values = D/2 uint words
-      o_el[base + d4] = packHalf2x16Clamped(vec2(acc[d4 * 2u], acc[d4 * 2u + 1u]));
+  // Generic runtime-depth path (D a multiple of 8 in [8, MAXD]).
+  float acc[MAXD];
+  for (uint d = 0; d < D; ++d) acc[d] = 0.0f;
+  for (uint j = 0; j < 64u; ++j) {
+    const vec2 p01 = unpackHalf2x16(p_el[pbase + (j >> 1u)]);
+    const float pv = ((j & 1u) != 0u) ? p01.y : p01.x;
+    for (uint d8 = 0; d8 < (D >> 3); ++d8) {
+      const uint w = d8 * 4u;
+      const vec4 va0 =
+          vec4(unpackHalf2x16(vt[j][w]), unpackHalf2x16(vt[j][w + 1u]));
+      const vec4 va1 =
+          vec4(unpackHalf2x16(vt[j][w + 2u]), unpackHalf2x16(vt[j][w + 3u]));
+      acc[d8 * 8u + 0u] += pv * va0.x;
+      acc[d8 * 8u + 1u] += pv * va0.y;
+      acc[d8 * 8u + 2u] += pv * va0.z;
+      acc[d8 * 8u + 3u] += pv * va0.w;
+      acc[d8 * 8u + 4u] += pv * va1.x;
+      acc[d8 * 8u + 5u] += pv * va1.y;
+      acc[d8 * 8u + 6u] += pv * va1.z;
+      acc[d8 * 8u + 7u] += pv * va1.w;
     }
+  }
+  for (uint d4 = 0; d4 < (D >> 1u); ++d4) {
+    o_el[outBase + d4] =
+        packHalf2x16Clamped(vec2(acc[d4 * 2u], acc[d4 * 2u + 1u]));
   }
 }

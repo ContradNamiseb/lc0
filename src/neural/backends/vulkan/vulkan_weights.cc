@@ -210,23 +210,42 @@ uint64_t ValidateConvBlock(const pblczero::Weights::ConvBlock& block,
   return output_channels;
 }
 
+void ValidateSeUnitShapes(const std::string& name, uint64_t channels,
+                          uint64_t w1, uint64_t b1, uint64_t w2, uint64_t b2) {
+  if (b1 == 0 || (b1 % 8) != 0 || b1 > kMaxSeHidden) {
+    throw Exception(
+        Invalid(name + ".b1", "SE hidden size " + std::to_string(b1) +
+                                  " is not supported (must be a positive "
+                                  "multiple of 8 and <= " +
+                                  std::to_string(kMaxSeHidden) + ")"));
+  }
+  const uint64_t hidden = b1;
+  if (w1 != CheckedMul(hidden, channels)) {
+    throw Exception(
+        Invalid(name + ".w1", "element count does not match SE hidden size " +
+                                  std::to_string(hidden) + " and channels " +
+                                  std::to_string(channels)));
+  }
+  if (w2 != CheckedMul(CheckedMul(2, channels), hidden)) {
+    throw Exception(
+        Invalid(name + ".w2", "element count does not match SE hidden size " +
+                                  std::to_string(hidden) + " and channels " +
+                                  std::to_string(channels)));
+  }
+  if (b2 != CheckedMul(2, channels)) {
+    throw Exception(
+        Invalid(name + ".b2", "element count must equal 2*channels"));
+  }
+}
+
 void ValidateSeUnit(const pblczero::Weights::SEunit& se,
                     const std::string& name, uint64_t channels) {
   const LayerMeta w1 = CheckLayer(se.w1(), name + ".w1", true);
   const LayerMeta b1 = CheckLayer(se.b1(), name + ".b1", true);
   const LayerMeta w2 = CheckLayer(se.w2(), name + ".w2", true);
   const LayerMeta b2 = CheckLayer(se.b2(), name + ".b2", true);
-  if (b1.elements != 32) {
-    throw Exception(
-        Invalid(name + ".b1", "SE hidden size " + std::to_string(b1.elements) +
-                                  " is not supported (requires 32)"));
-  }
-  const uint64_t hidden = b1.elements;
-  CheckExpectedInternal(name + ".w1", w1.elements,
-                        CheckedMul(hidden, channels));
-  CheckExpectedInternal(name + ".w2", w2.elements,
-                        CheckedMul(CheckedMul(2, channels), hidden));
-  CheckExpectedInternal(name + ".b2", b2.elements, CheckedMul(2, channels));
+  ValidateSeUnitShapes(name, channels, w1.elements, b1.elements, w2.elements,
+                       b2.elements);
 }
 
 }  // namespace
@@ -296,6 +315,26 @@ void ValidateFoldedConvBlock(const MultiHeadWeights::ConvBlock& block,
 
 }  // namespace
 
+namespace {
+
+void RequirePositiveMultipleOf8(const std::string& name, uint64_t value) {
+  if (value == 0 || (value % 8) != 0) {
+    throw Exception(Invalid(name, "value " + std::to_string(value) +
+                                      " must be a positive multiple of 8"));
+  }
+}
+
+void RequireResidualChannels(const std::string& name, uint64_t channels) {
+  RequirePositiveMultipleOf8(name, channels);
+  if (channels > kMaxSeChannels) {
+    throw Exception(Invalid(name, "channel count " + std::to_string(channels) +
+                                      " exceeds Vulkan SE limit " +
+                                      std::to_string(kMaxSeChannels)));
+  }
+}
+
+}  // namespace
+
 void ValidateT74Weights(const pblczero::Weights& weights) {
   if (!weights.encoder().empty()) {
     throw Exception(
@@ -345,18 +384,9 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
   ValidateUnusedLayer(weights.ip_mov_w(), "ip_mov_w");
   ValidateUnusedLayer(weights.ip_mov_b(), "ip_mov_b");
 
-  const uint64_t input_channels = 112;
   const uint64_t channels =
-      ValidateConvBlock(weights.input(), "input", input_channels, false);
-  if (channels == 0 || channels % 8 != 0 || channels > 192) {
-    throw Exception(Invalid(
-        "input", "unsupported channel count " + std::to_string(channels)));
-  }
-  if (channels != 128) {
-    throw Exception(Invalid("input",
-                            "only C=128 residual networks are "
-                            "supported by the vulkan backend yet"));
-  }
+      ValidateConvBlock(weights.input(), "input", 112, false);
+  RequireResidualChannels("input", channels);
   if (weights.residual().empty()) {
     throw Exception(Invalid("residual", "missing residual tower"));
   }
@@ -384,19 +414,16 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
   }
   const uint64_t policy_channels =
       ValidateConvBlock(weights.policy(), "policy", channels, false);
-  if (policy_channels != 80) {
-    throw Exception(Invalid("policy",
-                            "only 80 conv-policy channels "
-                            "(USED=5120) are supported by the "
-                            "vulkan backend yet"));
+  RequirePositiveMultipleOf8("policy", policy_channels);
+  if (policy_channels < 73) {
+    throw Exception(
+        Invalid("policy", "policy conv requires at least 73 output channels"));
   }
 
   // Value head.
   const uint64_t value_channels =
       ValidateConvBlock(weights.value(), "value", channels, true);
-  if (value_channels != 32) {
-    throw Exception(Invalid("value", "T74 requires 32 value channels"));
-  }
+  RequirePositiveMultipleOf8("value", value_channels);
   const LayerMeta ip1_val_b =
       CheckLayer(weights.ip1_val_b(), "ip1_val_b", true);
   const LayerMeta ip1_val_w =
@@ -405,22 +432,19 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
       CheckLayer(weights.ip2_val_b(), "ip2_val_b", true);
   const LayerMeta ip2_val_w =
       CheckLayer(weights.ip2_val_w(), "ip2_val_w", true);
-  if (ip1_val_b.elements != 128) {
-    throw Exception(Invalid("ip1_val_b", "T74 requires hidden size 128"));
-  }
-  const uint64_t hidden = ip1_val_b.elements;
-  CheckExpectedInternal("ip1_val_w", ip1_val_w.elements,
-                        CheckedMul(hidden, CheckedMul(value_channels, 64)));
+  RequirePositiveMultipleOf8("ip1_val_b", ip1_val_b.elements);
+  const uint64_t hidden_value = ip1_val_b.elements;
+  CheckExpectedInternal(
+      "ip1_val_w", ip1_val_w.elements,
+      CheckedMul(hidden_value, CheckedMul(value_channels, 64)));
   CheckExpectedInternal("ip2_val_b", ip2_val_b.elements, 3);
-  CheckExpectedInternal("ip2_val_w", ip2_val_w.elements, CheckedMul(3, hidden));
+  CheckExpectedInternal("ip2_val_w", ip2_val_w.elements,
+                        CheckedMul(3, hidden_value));
 
   // Moves-left head.
   const uint64_t moves_channels =
       ValidateConvBlock(weights.moves_left(), "moves_left", channels, true);
-  if (moves_channels != 8) {
-    throw Exception(
-        Invalid("moves_left", "T74 requires 8 moves-left channels"));
-  }
+  RequirePositiveMultipleOf8("moves_left", moves_channels);
   const LayerMeta ip1_mov_b =
       CheckLayer(weights.ip1_mov_b(), "ip1_mov_b", true);
   const LayerMeta ip1_mov_w =
@@ -429,12 +453,13 @@ void ValidateT74Weights(const pblczero::Weights& weights) {
       CheckLayer(weights.ip2_mov_b(), "ip2_mov_b", true);
   const LayerMeta ip2_mov_w =
       CheckLayer(weights.ip2_mov_w(), "ip2_mov_w", true);
-  CheckExpectedInternal("ip1_mov_b", ip1_mov_b.elements, hidden);
+  RequirePositiveMultipleOf8("ip1_mov_b", ip1_mov_b.elements);
+  const uint64_t hidden_moves = ip1_mov_b.elements;
   CheckExpectedInternal(
       "ip1_mov_w", ip1_mov_w.elements,
-      CheckedMul(ip1_mov_b.elements, CheckedMul(moves_channels, 64)));
+      CheckedMul(hidden_moves, CheckedMul(moves_channels, 64)));
   CheckExpectedInternal("ip2_mov_b", ip2_mov_b.elements, 1);
-  CheckExpectedInternal("ip2_mov_w", ip2_mov_w.elements, hidden);
+  CheckExpectedInternal("ip2_mov_w", ip2_mov_w.elements, hidden_moves);
 }
 
 void ValidateT79Weights(const pblczero::Weights& weights) {
@@ -485,9 +510,7 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
 
   const uint64_t channels =
       ValidateConvBlock(weights.input(), "input", 112, false);
-  if (channels != 192) {
-    throw Exception(Invalid("input", "T79 requires C=192 residual networks"));
-  }
+  RequireResidualChannels("input", channels);
   if (weights.residual().empty()) {
     throw Exception(Invalid("residual", "missing residual tower"));
   }
@@ -499,7 +522,8 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
     const uint64_t c2 =
         ValidateConvBlock(block.conv2(), prefix + ".conv2", channels, false);
     if (c1 != channels || c2 != channels) {
-      throw Exception(Invalid(prefix, "residual conv channels must equal 192"));
+      throw Exception(Invalid(prefix, "residual conv channels must equal " +
+                                          std::to_string(channels)));
     }
     ValidateSeUnit(block.se(), prefix + ".se", channels);
   }
@@ -517,20 +541,22 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
       CheckLayer(weights.ip3_pol_b(), "ip3_pol_b", true);
   const LayerMeta ip4_pol_w =
       CheckLayer(weights.ip4_pol_w(), "ip4_pol_w", true);
-  if (ip_pol_b.elements != 192 || ip2_pol_b.elements != 192 ||
-      ip3_pol_b.elements != 192) {
-    throw Exception(Invalid("policy", "T79 requires DM/embedding size 192"));
-  }
-  CheckExpectedInternal("ip_pol_w", ip_pol_w.elements, 192 * 192);
-  CheckExpectedInternal("ip2_pol_w", ip2_pol_w.elements, 192 * 192);
-  CheckExpectedInternal("ip3_pol_w", ip3_pol_w.elements, 192 * 192);
-  CheckExpectedInternal("ip4_pol_w", ip4_pol_w.elements, 4 * 192);
+  RequirePositiveMultipleOf8("ip_pol_b", ip_pol_b.elements);
+  const uint64_t policy_embedding = ip_pol_b.elements;
+  CheckExpectedInternal("ip_pol_w", ip_pol_w.elements,
+                        CheckedMul(policy_embedding, channels));
+  RequirePositiveMultipleOf8("ip2_pol_b", ip2_pol_b.elements);
+  const uint64_t dm = ip2_pol_b.elements;
+  CheckExpectedInternal("ip2_pol_w", ip2_pol_w.elements,
+                        CheckedMul(dm, policy_embedding));
+  CheckExpectedInternal("ip3_pol_b", ip3_pol_b.elements, dm);
+  CheckExpectedInternal("ip3_pol_w", ip3_pol_w.elements,
+                        CheckedMul(dm, policy_embedding));
+  CheckExpectedInternal("ip4_pol_w", ip4_pol_w.elements, CheckedMul(4, dm));
 
   const uint64_t value_channels =
       ValidateConvBlock(weights.value(), "value", channels, true);
-  if (value_channels != 32) {
-    throw Exception(Invalid("value", "T79 requires 32 value channels"));
-  }
+  RequirePositiveMultipleOf8("value", value_channels);
   const LayerMeta ip1_val_b =
       CheckLayer(weights.ip1_val_b(), "ip1_val_b", true);
   const LayerMeta ip1_val_w =
@@ -539,19 +565,18 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
       CheckLayer(weights.ip2_val_b(), "ip2_val_b", true);
   const LayerMeta ip2_val_w =
       CheckLayer(weights.ip2_val_w(), "ip2_val_w", true);
-  if (ip1_val_b.elements != 128) {
-    throw Exception(Invalid("ip1_val_b", "T79 requires hidden size 128"));
-  }
-  CheckExpectedInternal("ip1_val_w", ip1_val_w.elements, 128 * 32 * 64);
+  RequirePositiveMultipleOf8("ip1_val_b", ip1_val_b.elements);
+  const uint64_t hidden_value = ip1_val_b.elements;
+  CheckExpectedInternal(
+      "ip1_val_w", ip1_val_w.elements,
+      CheckedMul(hidden_value, CheckedMul(value_channels, 64)));
   CheckExpectedInternal("ip2_val_b", ip2_val_b.elements, 3);
-  CheckExpectedInternal("ip2_val_w", ip2_val_w.elements, 3 * 128);
+  CheckExpectedInternal("ip2_val_w", ip2_val_w.elements,
+                        CheckedMul(3, hidden_value));
 
   const uint64_t moves_channels =
       ValidateConvBlock(weights.moves_left(), "moves_left", channels, true);
-  if (moves_channels != 8) {
-    throw Exception(
-        Invalid("moves_left", "T79 requires 8 moves-left channels"));
-  }
+  RequirePositiveMultipleOf8("moves_left", moves_channels);
   const LayerMeta ip1_mov_b =
       CheckLayer(weights.ip1_mov_b(), "ip1_mov_b", true);
   const LayerMeta ip1_mov_w =
@@ -560,10 +585,13 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
       CheckLayer(weights.ip2_mov_b(), "ip2_mov_b", true);
   const LayerMeta ip2_mov_w =
       CheckLayer(weights.ip2_mov_w(), "ip2_mov_w", true);
-  CheckExpectedInternal("ip1_mov_b", ip1_mov_b.elements, 128);
-  CheckExpectedInternal("ip1_mov_w", ip1_mov_w.elements, 128 * 8 * 64);
+  RequirePositiveMultipleOf8("ip1_mov_b", ip1_mov_b.elements);
+  const uint64_t hidden_moves = ip1_mov_b.elements;
+  CheckExpectedInternal(
+      "ip1_mov_w", ip1_mov_w.elements,
+      CheckedMul(hidden_moves, CheckedMul(moves_channels, 64)));
   CheckExpectedInternal("ip2_mov_b", ip2_mov_b.elements, 1);
-  CheckExpectedInternal("ip2_mov_w", ip2_mov_w.elements, 128);
+  CheckExpectedInternal("ip2_mov_w", ip2_mov_w.elements, hidden_moves);
 }
 
 void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
@@ -581,9 +609,13 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
   if (!policy_head.pol_encoder.empty()) {
     throw Exception(Invalid("policy", "policy encoders are not supported"));
   }
-  const uint64_t channels = 192;
-  if (weights.input.biases.size() != channels ||
-      weights.input.weights.size() != channels * 112 * 9) {
+  if (weights.input.biases.empty()) {
+    throw Exception(Invalid("input", "missing folded input biases"));
+  }
+  const uint64_t channels = weights.input.biases.size();
+  RequireResidualChannels("input", channels);
+  if (weights.input.weights.size() !=
+      CheckedMul(channels, CheckedMul(112, 9))) {
     throw Exception(Invalid("input", "unexpected folded element count"));
   }
   CheckFoldedFloats("input.weights", weights.input.weights, true);
@@ -595,25 +627,25 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
                             9);
     ValidateFoldedConvBlock(block.conv2, prefix + ".conv2", channels, channels,
                             9);
-    if (block.se.b1.size() != 32 || block.se.w1.size() != 32 * channels ||
-        block.se.w2.size() != 2 * channels * 32 ||
-        block.se.b2.size() != 2 * channels) {
-      throw Exception(
-          Invalid(prefix + ".se", "unexpected folded element count"));
-    }
+    ValidateSeUnitShapes(prefix + ".se", channels, block.se.w1.size(),
+                         block.se.b1.size(), block.se.w2.size(),
+                         block.se.b2.size());
     CheckFoldedFloats(prefix + ".se.w1", block.se.w1, true);
     CheckFoldedFloats(prefix + ".se.b1", block.se.b1, false);
     CheckFoldedFloats(prefix + ".se.w2", block.se.w2, true);
     CheckFoldedFloats(prefix + ".se.b2", block.se.b2, false);
   }
-  const uint64_t dm = 192;
-  if (policy_head.ip_pol_w.size() != dm * dm ||
-      policy_head.ip_pol_b.size() != dm ||
-      policy_head.ip2_pol_w.size() != dm * dm ||
-      policy_head.ip2_pol_b.size() != dm ||
-      policy_head.ip3_pol_w.size() != dm * dm ||
+  RequirePositiveMultipleOf8("ip_pol_b", policy_head.ip_pol_b.size());
+  const uint64_t policy_embedding = policy_head.ip_pol_b.size();
+  if (policy_head.ip_pol_w.size() != CheckedMul(policy_embedding, channels)) {
+    throw Exception(Invalid("ip_pol_w", "element count mismatch"));
+  }
+  RequirePositiveMultipleOf8("ip2_pol_b", policy_head.ip2_pol_b.size());
+  const uint64_t dm = policy_head.ip2_pol_b.size();
+  if (policy_head.ip2_pol_w.size() != CheckedMul(dm, policy_embedding) ||
       policy_head.ip3_pol_b.size() != dm ||
-      policy_head.ip4_pol_w.size() != 4 * dm) {
+      policy_head.ip3_pol_w.size() != CheckedMul(dm, policy_embedding) ||
+      policy_head.ip4_pol_w.size() != CheckedMul(4, dm)) {
     throw Exception(
         Invalid("policy", "unexpected folded attention-policy dims"));
   }
@@ -624,10 +656,16 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
   CheckFoldedFloats("ip3_pol_w", policy_head.ip3_pol_w, true);
   CheckFoldedFloats("ip3_pol_b", policy_head.ip3_pol_b, false);
   CheckFoldedFloats("ip4_pol_w", policy_head.ip4_pol_w, true);
-  ValidateFoldedConvBlock(value_head.value, "value", 32, channels, 1);
-  if (value_head.ip1_val_w.size() != 128 * 32 * 64 ||
-      value_head.ip1_val_b.size() != 128 ||
-      value_head.ip2_val_w.size() != 3 * 128 ||
+
+  const uint64_t value_channels = value_head.value.biases.size();
+  RequirePositiveMultipleOf8("value", value_channels);
+  ValidateFoldedConvBlock(value_head.value, "value", value_channels, channels,
+                          1);
+  RequirePositiveMultipleOf8("ip1_val_b", value_head.ip1_val_b.size());
+  const uint64_t hidden_value = value_head.ip1_val_b.size();
+  if (value_head.ip1_val_w.size() !=
+          CheckedMul(hidden_value, CheckedMul(value_channels, 64)) ||
+      value_head.ip2_val_w.size() != CheckedMul(3, hidden_value) ||
       value_head.ip2_val_b.size() != 3) {
     throw Exception(Invalid("value", "unexpected folded head dimensions"));
   }
@@ -635,9 +673,16 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
   CheckFoldedFloats("ip1_val_b", value_head.ip1_val_b, false);
   CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, true);
   CheckFoldedFloats("ip2_val_b", value_head.ip2_val_b, false);
-  ValidateFoldedConvBlock(weights.moves_left, "moves_left", 8, channels, 1);
-  if (weights.ip1_mov_w.size() != 128 * 8 * 64 ||
-      weights.ip1_mov_b.size() != 128 || weights.ip2_mov_w.size() != 128 ||
+
+  const uint64_t moves_channels = weights.moves_left.biases.size();
+  RequirePositiveMultipleOf8("moves_left", moves_channels);
+  ValidateFoldedConvBlock(weights.moves_left, "moves_left", moves_channels,
+                          channels, 1);
+  RequirePositiveMultipleOf8("ip1_mov_b", weights.ip1_mov_b.size());
+  const uint64_t hidden_moves = weights.ip1_mov_b.size();
+  if (weights.ip1_mov_w.size() !=
+          CheckedMul(hidden_moves, CheckedMul(moves_channels, 64)) ||
+      weights.ip2_mov_w.size() != hidden_moves ||
       weights.ip2_mov_b.size() != 1) {
     throw Exception(Invalid("moves_left", "unexpected folded head dimensions"));
   }
@@ -646,17 +691,6 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
   CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, true);
   CheckFoldedFloats("ip2_mov_b", weights.ip2_mov_b, false);
 }
-
-namespace {
-
-constexpr uint64_t kT1Embedding = 256;
-constexpr uint64_t kT1Heads = 8;
-constexpr uint64_t kT1Dff = 1024;
-constexpr uint64_t kT1SmolCompress = 32;
-constexpr uint64_t kT1SmolHidden = 256;
-constexpr uint64_t kT1SmolOutputs = 2048;
-
-}  // namespace
 
 void ValidateT1Weights(const pblczero::Weights& weights) {
   if (weights.encoder().empty()) {
@@ -712,38 +746,68 @@ void ValidateT1Weights(const pblczero::Weights& weights) {
   ValidateUnusedEmptyLayer(weights.ip_emb_ffn_ln_betas(),
                            "ip_emb_ffn_ln_betas");
 
-  const auto require = [](const pblczero::Weights::Layer& layer,
-                          const std::string& name, uint64_t expected) {
-    const LayerMeta meta = CheckLayer(layer, name, true);
+  const auto require_meta = [](const pblczero::Weights::Layer& layer,
+                               const std::string& name) {
+    return CheckLayer(layer, name, true);
+  };
+  const auto check = [](const LayerMeta& meta, const std::string& name,
+                        uint64_t expected) {
     CheckExpectedInternal(name, meta.elements, expected);
-    return meta;
   };
 
-  require(weights.ip_emb_w(), "ip_emb_w", kT1Embedding * (112 + 64));
-  require(weights.ip_emb_b(), "ip_emb_b", kT1Embedding);
-  require(weights.ip_mult_gate(), "ip_mult_gate", 64 * kT1Embedding);
-  require(weights.ip_add_gate(), "ip_add_gate", 64 * kT1Embedding);
-  if (!weights.has_smolgen_w()) {
-    throw Exception(Invalid("smolgen_w", "missing tensor"));
-  }
-  require(weights.smolgen_w(), "smolgen_w", 64 * 64 * kT1Embedding);
+  const LayerMeta ip_emb_w = require_meta(weights.ip_emb_w(), "ip_emb_w");
+  const LayerMeta ip_emb_b = require_meta(weights.ip_emb_b(), "ip_emb_b");
+  RequirePositiveMultipleOf8("ip_emb_b", ip_emb_b.elements);
+  const uint64_t embedding = ip_emb_b.elements;
+  check(ip_emb_w, "ip_emb_w", CheckedMul(embedding, 112 + 64));
+  check(require_meta(weights.ip_mult_gate(), "ip_mult_gate"), "ip_mult_gate",
+        CheckedMul(64, embedding));
+  check(require_meta(weights.ip_add_gate(), "ip_add_gate"), "ip_add_gate",
+        CheckedMul(64, embedding));
 
-  if (weights.headcount() != kT1Heads) {
-    throw Exception(Invalid("headcount", "T1 requires 8 attention heads"));
+  const uint64_t heads = weights.headcount();
+  if (heads == 0) {
+    throw Exception(
+        Invalid("headcount", "attention head count must be positive"));
   }
+  bool have_dims = false;
+  uint64_t d_model = 0;
+  uint64_t depth = 0;
+  uint64_t dff = 0;
+  uint64_t smol_compress = 0;
+  uint64_t smol_hidden = 0;
+  uint64_t smol_outputs = 0;
   for (size_t b = 0; b < weights.encoder().size(); ++b) {
     const auto& enc = weights.encoder(b);
     const std::string prefix = "encoder[" + std::to_string(b) + "]";
     const auto& mha = enc.mha();
-    require(mha.q_w(), prefix + ".mha.q_w", kT1Embedding * kT1Embedding);
-    require(mha.q_b(), prefix + ".mha.q_b", kT1Embedding);
-    require(mha.k_w(), prefix + ".mha.k_w", kT1Embedding * kT1Embedding);
-    require(mha.k_b(), prefix + ".mha.k_b", kT1Embedding);
-    require(mha.v_w(), prefix + ".mha.v_w", kT1Embedding * kT1Embedding);
-    require(mha.v_b(), prefix + ".mha.v_b", kT1Embedding);
-    require(mha.dense_w(), prefix + ".mha.dense_w",
-            kT1Embedding * kT1Embedding);
-    require(mha.dense_b(), prefix + ".mha.dense_b", kT1Embedding);
+    const LayerMeta q_b = require_meta(mha.q_b(), prefix + ".mha.q_b");
+    RequirePositiveMultipleOf8(prefix + ".mha.q_b", q_b.elements);
+    const uint64_t layer_d_model = q_b.elements;
+    const uint64_t layer_depth =
+        (layer_d_model % heads == 0) ? layer_d_model / heads : 0;
+    if (layer_depth == 0 || (layer_depth % 8) != 0 ||
+        layer_depth > kMaxAttentionDepth) {
+      throw Exception(Invalid(prefix + ".mha",
+                              "unsupported attention head depth " +
+                                  std::to_string(layer_depth) +
+                                  " (must be a multiple of 8 <= " +
+                                  std::to_string(kMaxAttentionDepth) + ")"));
+    }
+    check(require_meta(mha.q_w(), prefix + ".mha.q_w"), prefix + ".mha.q_w",
+          CheckedMul(layer_d_model, embedding));
+    check(require_meta(mha.k_w(), prefix + ".mha.k_w"), prefix + ".mha.k_w",
+          CheckedMul(layer_d_model, embedding));
+    check(require_meta(mha.k_b(), prefix + ".mha.k_b"), prefix + ".mha.k_b",
+          layer_d_model);
+    check(require_meta(mha.v_w(), prefix + ".mha.v_w"), prefix + ".mha.v_w",
+          CheckedMul(layer_d_model, embedding));
+    check(require_meta(mha.v_b(), prefix + ".mha.v_b"), prefix + ".mha.v_b",
+          layer_d_model);
+    check(require_meta(mha.dense_w(), prefix + ".mha.dense_w"),
+          prefix + ".mha.dense_w", CheckedMul(embedding, layer_d_model));
+    check(require_meta(mha.dense_b(), prefix + ".mha.dense_b"),
+          prefix + ".mha.dense_b", embedding);
     ValidateUnusedEmptyLayer(mha.rpe_q(), prefix + ".mha.rpe_q");
     ValidateUnusedEmptyLayer(mha.rpe_k(), prefix + ".mha.rpe_k");
     ValidateUnusedEmptyLayer(mha.rpe_v(), prefix + ".mha.rpe_v");
@@ -751,53 +815,137 @@ void ValidateT1Weights(const pblczero::Weights& weights) {
       throw Exception(Invalid(prefix + ".mha.smolgen", "missing tensor"));
     }
     const auto& smol = mha.smolgen();
-    require(smol.compress(), prefix + ".mha.smolgen.compress",
-            kT1SmolCompress * kT1Embedding);
-    require(smol.dense1_w(), prefix + ".mha.smolgen.dense1_w",
-            kT1SmolHidden * 64 * kT1SmolCompress);
-    require(smol.dense1_b(), prefix + ".mha.smolgen.dense1_b", kT1SmolHidden);
-    require(smol.ln1_gammas(), prefix + ".mha.smolgen.ln1_gammas",
-            kT1SmolHidden);
-    require(smol.ln1_betas(), prefix + ".mha.smolgen.ln1_betas", kT1SmolHidden);
-    require(smol.dense2_w(), prefix + ".mha.smolgen.dense2_w",
-            kT1SmolOutputs * kT1SmolHidden);
-    require(smol.dense2_b(), prefix + ".mha.smolgen.dense2_b", kT1SmolOutputs);
-    require(smol.ln2_gammas(), prefix + ".mha.smolgen.ln2_gammas",
-            kT1SmolOutputs);
-    require(smol.ln2_betas(), prefix + ".mha.smolgen.ln2_betas",
-            kT1SmolOutputs);
-    require(enc.ln1_gammas(), prefix + ".ln1_gammas", kT1Embedding);
-    require(enc.ln1_betas(), prefix + ".ln1_betas", kT1Embedding);
-    require(enc.ln2_gammas(), prefix + ".ln2_gammas", kT1Embedding);
-    require(enc.ln2_betas(), prefix + ".ln2_betas", kT1Embedding);
+    const LayerMeta compress =
+        require_meta(smol.compress(), prefix + ".mha.smolgen.compress");
+    if (compress.elements == 0 || (compress.elements % embedding) != 0) {
+      throw Exception(Invalid(prefix + ".mha.smolgen.compress",
+                              "element count is not divisible by embedding"));
+    }
+    const uint64_t layer_compress = compress.elements / embedding;
+    RequirePositiveMultipleOf8(prefix + ".mha.smolgen.compress",
+                               layer_compress);
+    const LayerMeta dense1_b =
+        require_meta(smol.dense1_b(), prefix + ".mha.smolgen.dense1_b");
+    RequirePositiveMultipleOf8(prefix + ".mha.smolgen.dense1_b",
+                               dense1_b.elements);
+    const uint64_t layer_hidden = dense1_b.elements;
+    check(require_meta(smol.dense1_w(), prefix + ".mha.smolgen.dense1_w"),
+          prefix + ".mha.smolgen.dense1_w",
+          CheckedMul(layer_hidden, CheckedMul(64, layer_compress)));
+    check(require_meta(smol.ln1_gammas(), prefix + ".mha.smolgen.ln1_gammas"),
+          prefix + ".mha.smolgen.ln1_gammas", layer_hidden);
+    check(require_meta(smol.ln1_betas(), prefix + ".mha.smolgen.ln1_betas"),
+          prefix + ".mha.smolgen.ln1_betas", layer_hidden);
+    const LayerMeta dense2_b =
+        require_meta(smol.dense2_b(), prefix + ".mha.smolgen.dense2_b");
+    RequirePositiveMultipleOf8(prefix + ".mha.smolgen.dense2_b",
+                               dense2_b.elements);
+    const uint64_t layer_outputs = dense2_b.elements;
+    if ((layer_outputs % heads) != 0 || (((layer_outputs / heads) % 8) != 0)) {
+      throw Exception(
+          Invalid(prefix + ".mha.smolgen.dense2_b",
+                  "outputs per head must be a positive multiple of 8"));
+    }
+    check(require_meta(smol.dense2_w(), prefix + ".mha.smolgen.dense2_w"),
+          prefix + ".mha.smolgen.dense2_w",
+          CheckedMul(layer_outputs, layer_hidden));
+    check(require_meta(smol.ln2_gammas(), prefix + ".mha.smolgen.ln2_gammas"),
+          prefix + ".mha.smolgen.ln2_gammas", layer_outputs);
+    check(require_meta(smol.ln2_betas(), prefix + ".mha.smolgen.ln2_betas"),
+          prefix + ".mha.smolgen.ln2_betas", layer_outputs);
+    check(require_meta(enc.ln1_gammas(), prefix + ".ln1_gammas"),
+          prefix + ".ln1_gammas", embedding);
+    check(require_meta(enc.ln1_betas(), prefix + ".ln1_betas"),
+          prefix + ".ln1_betas", embedding);
+    check(require_meta(enc.ln2_gammas(), prefix + ".ln2_gammas"),
+          prefix + ".ln2_gammas", embedding);
+    check(require_meta(enc.ln2_betas(), prefix + ".ln2_betas"),
+          prefix + ".ln2_betas", embedding);
     const auto& ffn = enc.ffn();
-    require(ffn.dense1_w(), prefix + ".ffn.dense1_w", kT1Dff * kT1Embedding);
-    require(ffn.dense1_b(), prefix + ".ffn.dense1_b", kT1Dff);
-    require(ffn.dense2_w(), prefix + ".ffn.dense2_w", kT1Embedding * kT1Dff);
-    require(ffn.dense2_b(), prefix + ".ffn.dense2_b", kT1Embedding);
+    const LayerMeta dense1_b_ffn =
+        require_meta(ffn.dense1_b(), prefix + ".ffn.dense1_b");
+    RequirePositiveMultipleOf8(prefix + ".ffn.dense1_b", dense1_b_ffn.elements);
+    const uint64_t layer_dff = dense1_b_ffn.elements;
+    check(require_meta(ffn.dense1_w(), prefix + ".ffn.dense1_w"),
+          prefix + ".ffn.dense1_w", CheckedMul(layer_dff, embedding));
+    check(require_meta(ffn.dense2_w(), prefix + ".ffn.dense2_w"),
+          prefix + ".ffn.dense2_w", CheckedMul(embedding, layer_dff));
+    check(require_meta(ffn.dense2_b(), prefix + ".ffn.dense2_b"),
+          prefix + ".ffn.dense2_b", embedding);
+
+    if (!have_dims) {
+      have_dims = true;
+      d_model = layer_d_model;
+      depth = layer_depth;
+      dff = layer_dff;
+      smol_compress = layer_compress;
+      smol_hidden = layer_hidden;
+      smol_outputs = layer_outputs;
+    } else if (layer_d_model != d_model || layer_depth != depth ||
+               layer_dff != dff || layer_compress != smol_compress ||
+               layer_hidden != smol_hidden || layer_outputs != smol_outputs) {
+      throw Exception(Invalid(
+          prefix,
+          "all attention encoder layers must have identical dimensions"));
+    }
+  }
+  const LayerMeta smolgen_w = require_meta(weights.smolgen_w(), "smolgen_w");
+  if (smolgen_w.elements != CheckedMul(64 * 64, smol_outputs / heads)) {
+    throw Exception(
+        Invalid("smolgen_w",
+                "expected " +
+                    std::to_string(CheckedMul(64 * 64, smol_outputs / heads)) +
+                    " elements for headcount " + std::to_string(heads) +
+                    ", got " + std::to_string(smolgen_w.elements)));
   }
 
-  require(weights.ip_pol_w(), "ip_pol_w", kT1Embedding * kT1Embedding);
-  require(weights.ip_pol_b(), "ip_pol_b", kT1Embedding);
-  require(weights.ip2_pol_w(), "ip2_pol_w", kT1Embedding * kT1Embedding);
-  require(weights.ip2_pol_b(), "ip2_pol_b", kT1Embedding);
-  require(weights.ip3_pol_w(), "ip3_pol_w", kT1Embedding * kT1Embedding);
-  require(weights.ip3_pol_b(), "ip3_pol_b", kT1Embedding);
-  require(weights.ip4_pol_w(), "ip4_pol_w", 4 * kT1Embedding);
+  // Attention policy head.
+  const LayerMeta ip_pol_w = require_meta(weights.ip_pol_w(), "ip_pol_w");
+  const LayerMeta ip_pol_b = require_meta(weights.ip_pol_b(), "ip_pol_b");
+  RequirePositiveMultipleOf8("ip_pol_b", ip_pol_b.elements);
+  const uint64_t policy_embedding = ip_pol_b.elements;
+  check(ip_pol_w, "ip_pol_w", CheckedMul(policy_embedding, embedding));
+  const LayerMeta ip2_pol_b = require_meta(weights.ip2_pol_b(), "ip2_pol_b");
+  RequirePositiveMultipleOf8("ip2_pol_b", ip2_pol_b.elements);
+  const uint64_t policy_d_model = ip2_pol_b.elements;
+  check(require_meta(weights.ip2_pol_w(), "ip2_pol_w"), "ip2_pol_w",
+        CheckedMul(policy_d_model, policy_embedding));
+  check(require_meta(weights.ip3_pol_w(), "ip3_pol_w"), "ip3_pol_w",
+        CheckedMul(policy_d_model, policy_embedding));
+  check(require_meta(weights.ip3_pol_b(), "ip3_pol_b"), "ip3_pol_b",
+        policy_d_model);
+  check(require_meta(weights.ip4_pol_w(), "ip4_pol_w"), "ip4_pol_w",
+        CheckedMul(4, policy_d_model));
 
-  require(weights.ip_val_w(), "ip_val_w", 32 * kT1Embedding);
-  require(weights.ip_val_b(), "ip_val_b", 32);
-  require(weights.ip1_val_w(), "ip1_val_w", 128 * 32 * 64);
-  require(weights.ip1_val_b(), "ip1_val_b", 128);
-  require(weights.ip2_val_w(), "ip2_val_w", 3 * 128);
-  require(weights.ip2_val_b(), "ip2_val_b", 3);
+  // Attention-body value/moves heads (FC input is the embedding directly).
+  const LayerMeta ip_val_w = require_meta(weights.ip_val_w(), "ip_val_w");
+  const LayerMeta ip_val_b = require_meta(weights.ip_val_b(), "ip_val_b");
+  RequirePositiveMultipleOf8("ip_val_b", ip_val_b.elements);
+  const uint64_t value_channels = ip_val_b.elements;
+  check(ip_val_w, "ip_val_w", CheckedMul(value_channels, embedding));
+  const LayerMeta ip1_val_b = require_meta(weights.ip1_val_b(), "ip1_val_b");
+  RequirePositiveMultipleOf8("ip1_val_b", ip1_val_b.elements);
+  const uint64_t hidden_value = ip1_val_b.elements;
+  check(require_meta(weights.ip1_val_w(), "ip1_val_w"), "ip1_val_w",
+        CheckedMul(hidden_value, CheckedMul(value_channels, 64)));
+  check(require_meta(weights.ip2_val_b(), "ip2_val_b"), "ip2_val_b", 3);
+  check(require_meta(weights.ip2_val_w(), "ip2_val_w"), "ip2_val_w",
+        CheckedMul(3, hidden_value));
 
-  require(weights.ip_mov_w(), "ip_mov_w", 8 * kT1Embedding);
-  require(weights.ip_mov_b(), "ip_mov_b", 8);
-  require(weights.ip1_mov_w(), "ip1_mov_w", 128 * 8 * 64);
-  require(weights.ip1_mov_b(), "ip1_mov_b", 128);
-  require(weights.ip2_mov_w(), "ip2_mov_w", 128);
-  require(weights.ip2_mov_b(), "ip2_mov_b", 1);
+  const LayerMeta ip_mov_w = require_meta(weights.ip_mov_w(), "ip_mov_w");
+  const LayerMeta ip_mov_b = require_meta(weights.ip_mov_b(), "ip_mov_b");
+  RequirePositiveMultipleOf8("ip_mov_b", ip_mov_b.elements);
+  const uint64_t moves_channels = ip_mov_b.elements;
+  check(ip_mov_w, "ip_mov_w", CheckedMul(moves_channels, embedding));
+  const LayerMeta ip1_mov_b = require_meta(weights.ip1_mov_b(), "ip1_mov_b");
+  RequirePositiveMultipleOf8("ip1_mov_b", ip1_mov_b.elements);
+  const uint64_t hidden_moves = ip1_mov_b.elements;
+  check(require_meta(weights.ip1_mov_w(), "ip1_mov_w"), "ip1_mov_w",
+        CheckedMul(hidden_moves, CheckedMul(moves_channels, 64)));
+  check(require_meta(weights.ip2_mov_b(), "ip2_mov_b"), "ip2_mov_b", 1);
+  check(require_meta(weights.ip2_mov_w(), "ip2_mov_w"), "ip2_mov_w",
+        hidden_moves);
+  (void)depth;
 }
 
 void ValidateFoldedT1Weights(const MultiHeadWeights& weights) {
@@ -808,9 +956,11 @@ void ValidateFoldedT1Weights(const MultiHeadWeights& weights) {
   if (weights.encoder.empty()) {
     throw Exception(Invalid("encoder", "missing attention encoder stack"));
   }
-  if (weights.encoder_head_count != 8) {
-    throw Exception(Invalid("headcount", "T1 requires 8 attention heads"));
+  if (weights.encoder_head_count <= 0) {
+    throw Exception(
+        Invalid("headcount", "attention head count must be positive"));
   }
+  const uint64_t heads = static_cast<uint64_t>(weights.encoder_head_count);
   if (!weights.has_smolgen) {
     throw Exception(Invalid("smolgen_w", "missing tensor"));
   }
@@ -846,78 +996,205 @@ void ValidateFoldedT1Weights(const MultiHeadWeights& weights) {
     CheckExpectedInternal(name, values.size(), expected);
     CheckFoldedFloats(name, values, fp16_range);
   };
-  check("ip_emb_w", weights.ip_emb_w, kT1Embedding * (112 + 64), true);
-  check("ip_emb_b", weights.ip_emb_b, kT1Embedding, false);
-  check("ip_mult_gate", weights.ip_mult_gate, 64 * kT1Embedding, true);
-  check("ip_add_gate", weights.ip_add_gate, 64 * kT1Embedding, true);
-  check("smolgen_w", weights.smolgen_w, 64 * 64 * kT1Embedding, true);
 
+  if (weights.ip_emb_b.empty()) {
+    throw Exception(Invalid("ip_emb_b", "missing folded biases"));
+  }
+  const uint64_t embedding = weights.ip_emb_b.size();
+  RequirePositiveMultipleOf8("ip_emb_b", embedding);
+  check("ip_emb_w", weights.ip_emb_w, CheckedMul(embedding, 112 + 64), true);
+  check("ip_emb_b", weights.ip_emb_b, embedding, false);
+  check("ip_mult_gate", weights.ip_mult_gate, CheckedMul(64, embedding), true);
+  check("ip_add_gate", weights.ip_add_gate, CheckedMul(64, embedding), true);
+
+  bool have_dims = false;
+  uint64_t d_model = 0;
+  uint64_t depth = 0;
+  uint64_t dff = 0;
+  uint64_t smol_compress = 0;
+  uint64_t smol_hidden = 0;
+  uint64_t smol_outputs = 0;
   for (size_t b = 0; b < weights.encoder.size(); ++b) {
     const auto& layer = weights.encoder[b];
     const std::string prefix = "encoder[" + std::to_string(b) + "]";
-    check(prefix + ".mha.q_w", layer.mha.q_w, kT1Embedding * kT1Embedding,
-          true);
-    check(prefix + ".mha.q_b", layer.mha.q_b, kT1Embedding, false);
-    check(prefix + ".mha.k_w", layer.mha.k_w, kT1Embedding * kT1Embedding,
-          true);
-    check(prefix + ".mha.k_b", layer.mha.k_b, kT1Embedding, false);
-    check(prefix + ".mha.v_w", layer.mha.v_w, kT1Embedding * kT1Embedding,
-          true);
-    check(prefix + ".mha.v_b", layer.mha.v_b, kT1Embedding, false);
+    if (layer.mha.q_b.empty()) {
+      throw Exception(Invalid(prefix + ".mha.q_b", "missing folded biases"));
+    }
+    RequirePositiveMultipleOf8(prefix + ".mha.q_b", layer.mha.q_b.size());
+    const uint64_t layer_d_model = layer.mha.q_b.size();
+    const uint64_t layer_depth =
+        (layer_d_model % heads == 0) ? layer_d_model / heads : 0;
+    if (layer_depth == 0 || (layer_depth % 8) != 0 ||
+        layer_depth > kMaxAttentionDepth) {
+      throw Exception(Invalid(prefix + ".mha",
+                              "unsupported attention head depth " +
+                                  std::to_string(layer_depth) +
+                                  " (must be a multiple of 8 <= " +
+                                  std::to_string(kMaxAttentionDepth) + ")"));
+    }
+    check(prefix + ".mha.q_w", layer.mha.q_w,
+          CheckedMul(layer_d_model, embedding), true);
+    check(prefix + ".mha.q_b", layer.mha.q_b, layer_d_model, false);
+    check(prefix + ".mha.k_w", layer.mha.k_w,
+          CheckedMul(layer_d_model, embedding), true);
+    check(prefix + ".mha.k_b", layer.mha.k_b, layer_d_model, false);
+    check(prefix + ".mha.v_w", layer.mha.v_w,
+          CheckedMul(layer_d_model, embedding), true);
+    check(prefix + ".mha.v_b", layer.mha.v_b, layer_d_model, false);
     check(prefix + ".mha.dense_w", layer.mha.dense_w,
-          kT1Embedding * kT1Embedding, true);
-    check(prefix + ".mha.dense_b", layer.mha.dense_b, kT1Embedding, false);
+          CheckedMul(embedding, layer_d_model), true);
+    check(prefix + ".mha.dense_b", layer.mha.dense_b, embedding, false);
     if (!layer.mha.has_smolgen) {
       throw Exception(Invalid(prefix + ".mha.smolgen", "missing tensor"));
     }
     const auto& smol = layer.mha.smolgen;
+    if (smol.compress.size() % embedding != 0) {
+      throw Exception(Invalid(prefix + ".mha.smolgen.compress",
+                              "element count is not divisible by embedding"));
+    }
+    const uint64_t layer_compress = smol.compress.size() / embedding;
+    RequirePositiveMultipleOf8(prefix + ".mha.smolgen.compress",
+                               layer_compress);
+    if (smol.dense1_b.empty()) {
+      throw Exception(
+          Invalid(prefix + ".mha.smolgen.dense1_b", "missing folded biases"));
+    }
+    RequirePositiveMultipleOf8(prefix + ".mha.smolgen.dense1_b",
+                               smol.dense1_b.size());
+    const uint64_t layer_hidden = smol.dense1_b.size();
     check(prefix + ".smolgen.compress", smol.compress,
-          kT1SmolCompress * kT1Embedding, true);
+          CheckedMul(layer_compress, embedding), true);
     check(prefix + ".smolgen.dense1_w", smol.dense1_w,
-          kT1SmolHidden * 64 * kT1SmolCompress, true);
-    check(prefix + ".smolgen.dense1_b", smol.dense1_b, kT1SmolHidden, false);
-    check(prefix + ".smolgen.ln1_gammas", smol.ln1_gammas, kT1SmolHidden,
-          false);
-    check(prefix + ".smolgen.ln1_betas", smol.ln1_betas, kT1SmolHidden, false);
+          CheckedMul(layer_hidden, CheckedMul(64, layer_compress)), true);
+    check(prefix + ".smolgen.dense1_b", smol.dense1_b, layer_hidden, false);
+    check(prefix + ".smolgen.ln1_gammas", smol.ln1_gammas, layer_hidden, false);
+    check(prefix + ".smolgen.ln1_betas", smol.ln1_betas, layer_hidden, false);
+    if (smol.dense2_b.empty()) {
+      throw Exception(
+          Invalid(prefix + ".mha.smolgen.dense2_b", "missing folded biases"));
+    }
+    RequirePositiveMultipleOf8(prefix + ".mha.smolgen.dense2_b",
+                               smol.dense2_b.size());
+    const uint64_t layer_outputs = smol.dense2_b.size();
+    if ((layer_outputs % heads) != 0 || (((layer_outputs / heads) % 8) != 0)) {
+      throw Exception(
+          Invalid(prefix + ".mha.smolgen.dense2_b",
+                  "outputs per head must be a positive multiple of 8"));
+    }
     check(prefix + ".smolgen.dense2_w", smol.dense2_w,
-          kT1SmolOutputs * kT1SmolHidden, true);
-    check(prefix + ".smolgen.dense2_b", smol.dense2_b, kT1SmolOutputs, false);
-    check(prefix + ".smolgen.ln2_gammas", smol.ln2_gammas, kT1SmolOutputs,
+          CheckedMul(layer_outputs, layer_hidden), true);
+    check(prefix + ".smolgen.dense2_b", smol.dense2_b, layer_outputs, false);
+    check(prefix + ".smolgen.ln2_gammas", smol.ln2_gammas, layer_outputs,
           false);
-    check(prefix + ".smolgen.ln2_betas", smol.ln2_betas, kT1SmolOutputs, false);
-    check(prefix + ".ln1_gammas", layer.ln1_gammas, kT1Embedding, false);
-    check(prefix + ".ln1_betas", layer.ln1_betas, kT1Embedding, false);
-    check(prefix + ".ln2_gammas", layer.ln2_gammas, kT1Embedding, false);
-    check(prefix + ".ln2_betas", layer.ln2_betas, kT1Embedding, false);
-    check(prefix + ".ffn.dense1_w", layer.ffn.dense1_w, kT1Dff * kT1Embedding,
-          true);
-    check(prefix + ".ffn.dense1_b", layer.ffn.dense1_b, kT1Dff, false);
-    check(prefix + ".ffn.dense2_w", layer.ffn.dense2_w, kT1Embedding * kT1Dff,
-          true);
-    check(prefix + ".ffn.dense2_b", layer.ffn.dense2_b, kT1Embedding, false);
+    check(prefix + ".smolgen.ln2_betas", smol.ln2_betas, layer_outputs, false);
+    check(prefix + ".ln1_gammas", layer.ln1_gammas, embedding, false);
+    check(prefix + ".ln1_betas", layer.ln1_betas, embedding, false);
+    check(prefix + ".ln2_gammas", layer.ln2_gammas, embedding, false);
+    check(prefix + ".ln2_betas", layer.ln2_betas, embedding, false);
+    if (layer.ffn.dense1_b.empty()) {
+      throw Exception(
+          Invalid(prefix + ".ffn.dense1_b", "missing folded biases"));
+    }
+    RequirePositiveMultipleOf8(prefix + ".ffn.dense1_b",
+                               layer.ffn.dense1_b.size());
+    const uint64_t layer_dff = layer.ffn.dense1_b.size();
+    check(prefix + ".ffn.dense1_w", layer.ffn.dense1_w,
+          CheckedMul(layer_dff, embedding), true);
+    check(prefix + ".ffn.dense1_b", layer.ffn.dense1_b, layer_dff, false);
+    check(prefix + ".ffn.dense2_w", layer.ffn.dense2_w,
+          CheckedMul(embedding, layer_dff), true);
+    check(prefix + ".ffn.dense2_b", layer.ffn.dense2_b, embedding, false);
+
+    if (!have_dims) {
+      have_dims = true;
+      d_model = layer_d_model;
+      depth = layer_depth;
+      dff = layer_dff;
+      smol_compress = layer_compress;
+      smol_hidden = layer_hidden;
+      smol_outputs = layer_outputs;
+    } else if (layer_d_model != d_model || layer_depth != depth ||
+               layer_dff != dff || layer_compress != smol_compress ||
+               layer_hidden != smol_hidden || layer_outputs != smol_outputs) {
+      throw Exception(Invalid(
+          prefix,
+          "all attention encoder layers must have identical dimensions"));
+    }
   }
+  const uint64_t smol_out_per_head = smol_outputs / heads;
+  if (weights.smolgen_w.size() != CheckedMul(64 * 64, smol_out_per_head)) {
+    throw Exception(Invalid(
+        "smolgen_w",
+        "expected " + std::to_string(CheckedMul(64 * 64, smol_out_per_head)) +
+            " elements for headcount " + std::to_string(heads) + ", got " +
+            std::to_string(weights.smolgen_w.size())));
+  }
+  CheckFoldedFloats("smolgen_w", weights.smolgen_w, true);
 
-  check("ip_pol_w", policy_head.ip_pol_w, kT1Embedding * kT1Embedding, true);
-  check("ip_pol_b", policy_head.ip_pol_b, kT1Embedding, false);
-  check("ip2_pol_w", policy_head.ip2_pol_w, kT1Embedding * kT1Embedding, true);
-  check("ip2_pol_b", policy_head.ip2_pol_b, kT1Embedding, false);
-  check("ip3_pol_w", policy_head.ip3_pol_w, kT1Embedding * kT1Embedding, true);
-  check("ip3_pol_b", policy_head.ip3_pol_b, kT1Embedding, false);
-  check("ip4_pol_w", policy_head.ip4_pol_w, 4 * kT1Embedding, true);
+  if (policy_head.ip_pol_b.empty()) {
+    throw Exception(Invalid("ip_pol_b", "missing folded biases"));
+  }
+  RequirePositiveMultipleOf8("ip_pol_b", policy_head.ip_pol_b.size());
+  const uint64_t policy_embedding = policy_head.ip_pol_b.size();
+  check("ip_pol_w", policy_head.ip_pol_w,
+        CheckedMul(policy_embedding, embedding), true);
+  check("ip_pol_b", policy_head.ip_pol_b, policy_embedding, false);
+  if (policy_head.ip2_pol_b.empty()) {
+    throw Exception(Invalid("ip2_pol_b", "missing folded biases"));
+  }
+  RequirePositiveMultipleOf8("ip2_pol_b", policy_head.ip2_pol_b.size());
+  const uint64_t policy_d_model = policy_head.ip2_pol_b.size();
+  check("ip2_pol_w", policy_head.ip2_pol_w,
+        CheckedMul(policy_d_model, policy_embedding), true);
+  check("ip2_pol_b", policy_head.ip2_pol_b, policy_d_model, false);
+  check("ip3_pol_w", policy_head.ip3_pol_w,
+        CheckedMul(policy_d_model, policy_embedding), true);
+  check("ip3_pol_b", policy_head.ip3_pol_b, policy_d_model, false);
+  check("ip4_pol_w", policy_head.ip4_pol_w, CheckedMul(4, policy_d_model),
+        true);
 
-  check("ip_val_w", value_head.ip_val_w, 32 * kT1Embedding, true);
-  check("ip_val_b", value_head.ip_val_b, 32, false);
-  check("ip1_val_w", value_head.ip1_val_w, 128 * 32 * 64, true);
-  check("ip1_val_b", value_head.ip1_val_b, 128, false);
-  check("ip2_val_w", value_head.ip2_val_w, 3 * 128, true);
+  if (value_head.ip_val_b.empty()) {
+    throw Exception(Invalid("ip_val_b", "missing folded biases"));
+  }
+  RequirePositiveMultipleOf8("ip_val_b", value_head.ip_val_b.size());
+  const uint64_t value_channels = value_head.ip_val_b.size();
+  check("ip_val_w", value_head.ip_val_w, CheckedMul(value_channels, embedding),
+        true);
+  check("ip_val_b", value_head.ip_val_b, value_channels, false);
+  if (value_head.ip1_val_b.empty()) {
+    throw Exception(Invalid("ip1_val_b", "missing folded biases"));
+  }
+  RequirePositiveMultipleOf8("ip1_val_b", value_head.ip1_val_b.size());
+  const uint64_t hidden_value = value_head.ip1_val_b.size();
+  check("ip1_val_w", value_head.ip1_val_w,
+        CheckedMul(hidden_value, CheckedMul(value_channels, 64)), true);
+  check("ip1_val_b", value_head.ip1_val_b, hidden_value, false);
+  check("ip2_val_w", value_head.ip2_val_w, CheckedMul(3, hidden_value), true);
   check("ip2_val_b", value_head.ip2_val_b, 3, false);
 
-  check("ip_mov_w", weights.ip_mov_w, 8 * kT1Embedding, true);
-  check("ip_mov_b", weights.ip_mov_b, 8, false);
-  check("ip1_mov_w", weights.ip1_mov_w, 128 * 8 * 64, true);
-  check("ip1_mov_b", weights.ip1_mov_b, 128, false);
-  check("ip2_mov_w", weights.ip2_mov_w, 128, true);
+  if (weights.ip_mov_b.empty()) {
+    throw Exception(Invalid("ip_mov_b", "missing folded biases"));
+  }
+  RequirePositiveMultipleOf8("ip_mov_b", weights.ip_mov_b.size());
+  const uint64_t moves_channels = weights.ip_mov_b.size();
+  check("ip_mov_w", weights.ip_mov_w, CheckedMul(moves_channels, embedding),
+        true);
+  check("ip_mov_b", weights.ip_mov_b, moves_channels, false);
+  if (weights.ip1_mov_b.empty()) {
+    throw Exception(Invalid("ip1_mov_b", "missing folded biases"));
+  }
+  RequirePositiveMultipleOf8("ip1_mov_b", weights.ip1_mov_b.size());
+  const uint64_t hidden_moves = weights.ip1_mov_b.size();
+  check("ip1_mov_w", weights.ip1_mov_w,
+        CheckedMul(hidden_moves, CheckedMul(moves_channels, 64)), true);
+  check("ip1_mov_b", weights.ip1_mov_b, hidden_moves, false);
+  check("ip2_mov_w", weights.ip2_mov_w, hidden_moves, true);
   check("ip2_mov_b", weights.ip2_mov_b, 1, false);
+  (void)depth;
+  (void)d_model;
+  (void)dff;
+  (void)smol_compress;
+  (void)smol_hidden;
 }
 
 void ValidateFoldedT74Weights(const MultiHeadWeights& weights) {
@@ -932,10 +1209,13 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights) {
   }
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
-  const uint64_t channels = 128;
-
-  if (weights.input.biases.size() != channels ||
-      weights.input.weights.size() != channels * 112 * 9) {
+  if (weights.input.biases.empty()) {
+    throw Exception(Invalid("input", "missing folded input biases"));
+  }
+  const uint64_t channels = weights.input.biases.size();
+  RequireResidualChannels("input", channels);
+  if (weights.input.weights.size() !=
+      CheckedMul(channels, CheckedMul(112, 9))) {
     throw Exception(Invalid("input", "unexpected folded element count"));
   }
   CheckFoldedFloats("input.weights", weights.input.weights, true);
@@ -947,12 +1227,9 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights) {
                             9);
     ValidateFoldedConvBlock(block.conv2, prefix + ".conv2", channels, channels,
                             9);
-    if (block.se.b1.size() != 32 || block.se.w1.size() != 32 * channels ||
-        block.se.w2.size() != 2 * channels * 32 ||
-        block.se.b2.size() != 2 * channels) {
-      throw Exception(
-          Invalid(prefix + ".se", "unexpected folded element count"));
-    }
+    ValidateSeUnitShapes(prefix + ".se", channels, block.se.w1.size(),
+                         block.se.b1.size(), block.se.w2.size(),
+                         block.se.b2.size());
     CheckFoldedFloats(prefix + ".se.w1", block.se.w1, true);
     CheckFoldedFloats(prefix + ".se.b1", block.se.b1, false);
     CheckFoldedFloats(prefix + ".se.w2", block.se.w2, true);
@@ -960,28 +1237,48 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights) {
   }
   ValidateFoldedConvBlock(policy_head.policy1, "policy1", channels, channels,
                           9);
-  ValidateFoldedConvBlock(policy_head.policy, "policy", 80, channels, 9);
-  ValidateFoldedConvBlock(value_head.value, "value", 32, channels, 1);
+  const uint64_t policy_channels = policy_head.policy.biases.size();
+  RequirePositiveMultipleOf8("policy", policy_channels);
+  if (policy_channels < 73) {
+    throw Exception(
+        Invalid("policy", "policy conv requires at least 73 output channels"));
+  }
+  ValidateFoldedConvBlock(policy_head.policy, "policy", policy_channels,
+                          channels, 9);
+
+  const uint64_t value_channels = value_head.value.biases.size();
+  RequirePositiveMultipleOf8("value", value_channels);
+  ValidateFoldedConvBlock(value_head.value, "value", value_channels, channels,
+                          1);
+  RequirePositiveMultipleOf8("ip1_val_b", value_head.ip1_val_b.size());
+  const uint64_t hidden_value = value_head.ip1_val_b.size();
+  if (value_head.ip1_val_w.size() !=
+          CheckedMul(hidden_value, CheckedMul(value_channels, 64)) ||
+      value_head.ip2_val_w.size() != CheckedMul(3, hidden_value) ||
+      value_head.ip2_val_b.size() != 3) {
+    throw Exception(Invalid("value", "unexpected folded head dimensions"));
+  }
   CheckFoldedFloats("ip1_val_w", value_head.ip1_val_w, true);
   CheckFoldedFloats("ip1_val_b", value_head.ip1_val_b, false);
   CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, true);
   CheckFoldedFloats("ip2_val_b", value_head.ip2_val_b, false);
-  if (value_head.ip1_val_w.size() != 128 * 32 * 64 ||
-      value_head.ip1_val_b.size() != 128 ||
-      value_head.ip2_val_w.size() != 3 * 128 ||
-      value_head.ip2_val_b.size() != 3) {
-    throw Exception(Invalid("value", "unexpected folded head dimensions"));
+
+  const uint64_t moves_channels = weights.moves_left.biases.size();
+  RequirePositiveMultipleOf8("moves_left", moves_channels);
+  ValidateFoldedConvBlock(weights.moves_left, "moves_left", moves_channels,
+                          channels, 1);
+  RequirePositiveMultipleOf8("ip1_mov_b", weights.ip1_mov_b.size());
+  const uint64_t hidden_moves = weights.ip1_mov_b.size();
+  if (weights.ip1_mov_w.size() !=
+          CheckedMul(hidden_moves, CheckedMul(moves_channels, 64)) ||
+      weights.ip2_mov_w.size() != hidden_moves ||
+      weights.ip2_mov_b.size() != 1) {
+    throw Exception(Invalid("moves_left", "unexpected folded head dimensions"));
   }
-  ValidateFoldedConvBlock(weights.moves_left, "moves_left", 8, channels, 1);
   CheckFoldedFloats("ip1_mov_w", weights.ip1_mov_w, true);
   CheckFoldedFloats("ip1_mov_b", weights.ip1_mov_b, false);
   CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, true);
   CheckFoldedFloats("ip2_mov_b", weights.ip2_mov_b, false);
-  if (weights.ip1_mov_w.size() != 128 * 8 * 64 ||
-      weights.ip1_mov_b.size() != 128 || weights.ip2_mov_w.size() != 128 ||
-      weights.ip2_mov_b.size() != 1) {
-    throw Exception(Invalid("moves_left", "unexpected folded head dimensions"));
-  }
 }
 
 namespace {
@@ -1229,11 +1526,8 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
   const auto& value_head = weights.value_heads.at("winner");
 
   const uint64_t channels = weights.input.biases.size();
-  if (channels != 128) {
-    throw Exception(Invalid("input.biases", "expected C=128"));
-  }
-  if (weights.input.weights.size() != channels * 112 * 9) {
-    throw Exception(Invalid("input.weights", "unexpected element count"));
+  if (channels == 0) {
+    throw Exception(Invalid("input.biases", "missing folded biases"));
   }
   blob.residual_channels = static_cast<uint32_t>(channels);
   tensors.input_w = builder.AppendU32(PackConv3x3F16(
@@ -1254,9 +1548,6 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                        (prefix + ".conv2.weights").c_str(), use_winograd));
     out.conv2_b = builder.AppendF32(block.conv2.biases, channels);
     const uint64_t se_hidden = block.se.b1.size();
-    if (se_hidden != 32) {
-      throw Exception(Invalid(prefix + ".se.b1", "expected SEK=32"));
-    }
     blob.se_hidden = static_cast<uint32_t>(se_hidden);
     out.se_w1 = builder.AppendU32(
         PackGemmF16(block.se.w1, se_hidden, channels, use_winograd));
@@ -1275,9 +1566,6 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
 
   blob.policy_channels =
       static_cast<uint32_t>(policy_head.policy.biases.size());
-  if (blob.policy_channels != 80) {
-    throw Exception(Invalid("policy.biases", "expected 80 channels"));
-  }
   tensors.policy1_w = builder.AppendU32(
       PackConv3x3F16(policy_head.policy1.weights, channels, channels,
                      "policy1.weights", use_winograd));
@@ -1291,9 +1579,6 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
       builder.AppendI32(BuildConvPolicyIndex(blob.policy_channels));
 
   blob.value_channels = static_cast<uint32_t>(value_head.value.biases.size());
-  if (blob.value_channels != 32) {
-    throw Exception(Invalid("value.biases", "expected 32 channels"));
-  }
   if (value_head.value.weights.size() !=
       static_cast<size_t>(blob.value_channels * channels)) {
     throw Exception(Invalid("value.weights", "unexpected element count"));
@@ -1303,29 +1588,24 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
   tensors.value_b =
       builder.AppendF32(value_head.value.biases, blob.value_channels);
 
-  const uint64_t hidden = value_head.ip1_val_b.size();
-  if (hidden != 128) {
-    throw Exception(Invalid("ip1_val_b", "expected hidden size 128"));
-  }
-  blob.hidden_channels = static_cast<uint32_t>(hidden);
-  if (value_head.ip1_val_w.size() != hidden * blob.value_channels * 64) {
+  const uint64_t hidden_value = value_head.ip1_val_b.size();
+  blob.hidden_value_channels = static_cast<uint32_t>(hidden_value);
+  if (value_head.ip1_val_w.size() !=
+      hidden_value * static_cast<uint64_t>(blob.value_channels) * 64) {
     throw Exception(Invalid("ip1_val_w", "unexpected element count"));
   }
   tensors.ip1_val_w = builder.AppendU32(
-      PackGemmF16(ReorderHeadColumns(value_head.ip1_val_w, hidden,
+      PackGemmF16(ReorderHeadColumns(value_head.ip1_val_w, hidden_value,
                                      blob.value_channels, "ip1_val_w"),
-                  hidden, blob.value_channels * 64, transpose_gemm));
-  tensors.ip1_val_b = builder.AppendF32(value_head.ip1_val_b, hidden);
-  if (value_head.ip2_val_w.size() != 3 * hidden) {
+                  hidden_value, blob.value_channels * 64, transpose_gemm));
+  tensors.ip1_val_b = builder.AppendF32(value_head.ip1_val_b, hidden_value);
+  if (value_head.ip2_val_w.size() != 3 * hidden_value) {
     throw Exception(Invalid("ip2_val_w", "unexpected element count"));
   }
   tensors.ip2_val_w = builder.AppendU32(PackF16Pairs(value_head.ip2_val_w));
   tensors.ip2_val_b = builder.AppendF32(value_head.ip2_val_b, 3);
 
   blob.moves_channels = static_cast<uint32_t>(weights.moves_left.biases.size());
-  if (blob.moves_channels != 8) {
-    throw Exception(Invalid("moves_left.biases", "expected 8 channels"));
-  }
   if (weights.moves_left.weights.size() !=
       static_cast<size_t>(blob.moves_channels * channels)) {
     throw Exception(Invalid("moves_left.weights", "unexpected element count"));
@@ -1335,18 +1615,18 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                                                   transpose_gemm));
   tensors.moves_b =
       builder.AppendF32(weights.moves_left.biases, blob.moves_channels);
-  if (weights.ip1_mov_b.size() != hidden) {
-    throw Exception(Invalid("ip1_mov_b", "expected hidden size 128"));
-  }
-  if (weights.ip1_mov_w.size() != hidden * blob.moves_channels * 64) {
+  const uint64_t hidden_moves = weights.ip1_mov_b.size();
+  blob.hidden_moves_channels = static_cast<uint32_t>(hidden_moves);
+  if (weights.ip1_mov_w.size() !=
+      hidden_moves * static_cast<uint64_t>(blob.moves_channels) * 64) {
     throw Exception(Invalid("ip1_mov_w", "unexpected element count"));
   }
   tensors.ip1_mov_w = builder.AppendU32(
-      PackGemmF16(ReorderHeadColumns(weights.ip1_mov_w, hidden,
+      PackGemmF16(ReorderHeadColumns(weights.ip1_mov_w, hidden_moves,
                                      blob.moves_channels, "ip1_mov_w"),
-                  hidden, blob.moves_channels * 64, transpose_gemm));
-  tensors.ip1_mov_b = builder.AppendF32(weights.ip1_mov_b, hidden);
-  if (weights.ip2_mov_w.size() != hidden) {
+                  hidden_moves, blob.moves_channels * 64, transpose_gemm));
+  tensors.ip1_mov_b = builder.AppendF32(weights.ip1_mov_b, hidden_moves);
+  if (weights.ip2_mov_w.size() != hidden_moves) {
     throw Exception(Invalid("ip2_mov_w", "unexpected element count"));
   }
   tensors.ip2_mov_w = builder.AppendU32(PackF16Pairs(weights.ip2_mov_w));
@@ -1371,11 +1651,8 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
   const auto& value_head = weights.value_heads.at("winner");
 
   const uint64_t channels = weights.input.biases.size();
-  if (channels != 192) {
-    throw Exception(Invalid("input.biases", "expected C=192"));
-  }
-  if (weights.input.weights.size() != channels * 112 * 9) {
-    throw Exception(Invalid("input.weights", "unexpected element count"));
+  if (channels == 0) {
+    throw Exception(Invalid("input.biases", "missing folded biases"));
   }
   blob.residual_channels = static_cast<uint32_t>(channels);
   tensors.input_w = builder.AppendU32(PackConv3x3F16(
@@ -1396,9 +1673,6 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                        (prefix + ".conv2.weights").c_str(), use_winograd));
     out.conv2_b = builder.AppendF32(block.conv2.biases, channels);
     const uint64_t se_hidden = block.se.b1.size();
-    if (se_hidden != 32) {
-      throw Exception(Invalid(prefix + ".se.b1", "expected SEK=32"));
-    }
     blob.se_hidden = static_cast<uint32_t>(se_hidden);
     out.se_w1 = builder.AppendU32(
         PackGemmF16(block.se.w1, se_hidden, channels, use_winograd));
@@ -1415,19 +1689,19 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
     }
   }
 
-  const uint64_t dm = policy_head.ip_pol_b.size();
-  if (dm != 192) {
-    throw Exception(Invalid("ip_pol_b", "expected policy DM=192"));
-  }
+  const uint64_t policy_embedding = policy_head.ip_pol_b.size();
+  const uint64_t dm = policy_head.ip2_pol_b.size();
+  blob.policy_embedding_channels = static_cast<uint32_t>(policy_embedding);
   blob.policy_d_model = static_cast<uint32_t>(dm);
-  tensors.policy_embed_w = builder.AppendU32(
-      PackGemmF16(policy_head.ip_pol_w, dm, channels, transpose_gemm));
-  tensors.policy_embed_b = builder.AppendF32(policy_head.ip_pol_b, dm);
+  tensors.policy_embed_w = builder.AppendU32(PackGemmF16(
+      policy_head.ip_pol_w, policy_embedding, channels, transpose_gemm));
+  tensors.policy_embed_b =
+      builder.AppendF32(policy_head.ip_pol_b, policy_embedding);
   tensors.policy_q_w = builder.AppendU32(
-      PackGemmF16(policy_head.ip2_pol_w, dm, dm, transpose_gemm));
+      PackGemmF16(policy_head.ip2_pol_w, dm, policy_embedding, transpose_gemm));
   tensors.policy_q_b = builder.AppendF32(policy_head.ip2_pol_b, dm);
   tensors.policy_k_w = builder.AppendU32(
-      PackGemmF16(policy_head.ip3_pol_w, dm, dm, transpose_gemm));
+      PackGemmF16(policy_head.ip3_pol_w, dm, policy_embedding, transpose_gemm));
   tensors.policy_k_b = builder.AppendF32(policy_head.ip3_pol_b, dm);
   if (transpose_gemm) {
     std::vector<float> qk_w;
@@ -1437,7 +1711,7 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
     qk_w.insert(qk_w.end(), policy_head.ip3_pol_w.begin(),
                 policy_head.ip3_pol_w.end());
     tensors.policy_qk_w =
-        builder.AppendU32(PackGemmF16(qk_w, 2 * dm, dm, true));
+        builder.AppendU32(PackGemmF16(qk_w, 2 * dm, policy_embedding, true));
     std::vector<float> qk_b;
     qk_b.reserve(static_cast<size_t>(2 * dm));
     qk_b.insert(qk_b.end(), policy_head.ip2_pol_b.begin(),
@@ -1450,9 +1724,6 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
   tensors.policy_idx = builder.AppendI32(BuildAttnPolicyIndex());
 
   blob.value_channels = static_cast<uint32_t>(value_head.value.biases.size());
-  if (blob.value_channels != 32) {
-    throw Exception(Invalid("value.biases", "expected 32 channels"));
-  }
   if (value_head.value.weights.size() !=
       static_cast<size_t>(blob.value_channels * channels)) {
     throw Exception(Invalid("value.weights", "unexpected element count"));
@@ -1461,29 +1732,24 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
       value_head.value.weights, blob.value_channels, channels, transpose_gemm));
   tensors.value_b =
       builder.AppendF32(value_head.value.biases, blob.value_channels);
-  const uint64_t hidden = value_head.ip1_val_b.size();
-  if (hidden != 128) {
-    throw Exception(Invalid("ip1_val_b", "expected hidden size 128"));
-  }
-  blob.hidden_channels = static_cast<uint32_t>(hidden);
-  if (value_head.ip1_val_w.size() != hidden * blob.value_channels * 64) {
+  const uint64_t hidden_value = value_head.ip1_val_b.size();
+  blob.hidden_value_channels = static_cast<uint32_t>(hidden_value);
+  if (value_head.ip1_val_w.size() !=
+      hidden_value * static_cast<uint64_t>(blob.value_channels) * 64) {
     throw Exception(Invalid("ip1_val_w", "unexpected element count"));
   }
   tensors.ip1_val_w = builder.AppendU32(
-      PackGemmF16(ReorderHeadColumns(value_head.ip1_val_w, hidden,
+      PackGemmF16(ReorderHeadColumns(value_head.ip1_val_w, hidden_value,
                                      blob.value_channels, "ip1_val_w"),
-                  hidden, blob.value_channels * 64, transpose_gemm));
-  tensors.ip1_val_b = builder.AppendF32(value_head.ip1_val_b, hidden);
-  if (value_head.ip2_val_w.size() != 3 * hidden) {
+                  hidden_value, blob.value_channels * 64, transpose_gemm));
+  tensors.ip1_val_b = builder.AppendF32(value_head.ip1_val_b, hidden_value);
+  if (value_head.ip2_val_w.size() != 3 * hidden_value) {
     throw Exception(Invalid("ip2_val_w", "unexpected element count"));
   }
   tensors.ip2_val_w = builder.AppendU32(PackF16Pairs(value_head.ip2_val_w));
   tensors.ip2_val_b = builder.AppendF32(value_head.ip2_val_b, 3);
 
   blob.moves_channels = static_cast<uint32_t>(weights.moves_left.biases.size());
-  if (blob.moves_channels != 8) {
-    throw Exception(Invalid("moves_left.biases", "expected 8 channels"));
-  }
   if (weights.moves_left.weights.size() !=
       static_cast<size_t>(blob.moves_channels * channels)) {
     throw Exception(Invalid("moves_left.weights", "unexpected element count"));
@@ -1493,18 +1759,18 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                                                   transpose_gemm));
   tensors.moves_b =
       builder.AppendF32(weights.moves_left.biases, blob.moves_channels);
-  if (weights.ip1_mov_b.size() != hidden) {
-    throw Exception(Invalid("ip1_mov_b", "expected hidden size 128"));
-  }
-  if (weights.ip1_mov_w.size() != hidden * blob.moves_channels * 64) {
+  const uint64_t hidden_moves = weights.ip1_mov_b.size();
+  blob.hidden_moves_channels = static_cast<uint32_t>(hidden_moves);
+  if (weights.ip1_mov_w.size() !=
+      hidden_moves * static_cast<uint64_t>(blob.moves_channels) * 64) {
     throw Exception(Invalid("ip1_mov_w", "unexpected element count"));
   }
   tensors.ip1_mov_w = builder.AppendU32(
-      PackGemmF16(ReorderHeadColumns(weights.ip1_mov_w, hidden,
+      PackGemmF16(ReorderHeadColumns(weights.ip1_mov_w, hidden_moves,
                                      blob.moves_channels, "ip1_mov_w"),
-                  hidden, blob.moves_channels * 64, transpose_gemm));
-  tensors.ip1_mov_b = builder.AppendF32(weights.ip1_mov_b, hidden);
-  if (weights.ip2_mov_w.size() != hidden) {
+                  hidden_moves, blob.moves_channels * 64, transpose_gemm));
+  tensors.ip1_mov_b = builder.AppendF32(weights.ip1_mov_b, hidden_moves);
+  if (weights.ip2_mov_w.size() != hidden_moves) {
     throw Exception(Invalid("ip2_mov_w", "unexpected element count"));
   }
   tensors.ip2_mov_w = builder.AppendU32(PackF16Pairs(weights.ip2_mov_w));
@@ -1545,23 +1811,32 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
     return builder.AppendF32(values, expected);
   };
 
-  blob.embedding_channels = static_cast<uint32_t>(kT1Embedding);
-  blob.encoder_heads = 8;
-  blob.encoder_depth = 32;
-  blob.encoder_dff = static_cast<uint32_t>(kT1Dff);
-  blob.smolgen_compress = static_cast<uint32_t>(kT1SmolCompress);
-  blob.smolgen_hidden = static_cast<uint32_t>(kT1SmolHidden);
-  blob.smolgen_outputs = static_cast<uint32_t>(kT1SmolOutputs);
-  blob.value_channels = 32;
-  blob.moves_channels = 8;
-  blob.hidden_channels = 128;
+  const uint64_t embedding = weights.ip_emb_b.size();
+  const uint64_t heads = weights.encoder_head_count;
+  const auto& first_layer = weights.encoder[0];
+  const uint64_t d_model = first_layer.mha.q_b.size();
+  const uint64_t depth = d_model / heads;
+  const uint64_t dff = first_layer.ffn.dense1_b.size();
+  const uint64_t smol_compress =
+      first_layer.mha.smolgen.compress.size() / embedding;
+  const uint64_t smol_hidden = first_layer.mha.smolgen.dense1_b.size();
+  const uint64_t smol_outputs = first_layer.mha.smolgen.dense2_b.size();
+
+  blob.embedding_channels = static_cast<uint32_t>(embedding);
+  blob.encoder_heads = static_cast<uint32_t>(heads);
+  blob.encoder_depth = static_cast<uint32_t>(depth);
+  blob.encoder_d_model = static_cast<uint32_t>(d_model);
+  blob.encoder_dff = static_cast<uint32_t>(dff);
+  blob.smolgen_compress = static_cast<uint32_t>(smol_compress);
+  blob.smolgen_hidden = static_cast<uint32_t>(smol_hidden);
+  blob.smolgen_outputs = static_cast<uint32_t>(smol_outputs);
 
   tensors.ip_emb_w =
-      append_gemm(weights.ip_emb_w, kT1Embedding, 112 + 64, "ip_emb_w");
-  tensors.ip_emb_b = append_f32(weights.ip_emb_b, kT1Embedding, "ip_emb_b");
+      append_gemm(weights.ip_emb_w, embedding, 112 + 64, "ip_emb_w");
+  tensors.ip_emb_b = append_f32(weights.ip_emb_b, embedding, "ip_emb_b");
   const auto pack_gates = [&builder](const std::vector<float>& source,
                                      uint64_t channels, const char* name) {
-    CheckExpectedInternal(name, source.size(), 64 * channels);
+    CheckExpectedInternal(name, source.size(), CheckedMul(64, channels));
     std::vector<float> reordered(64 * channels);
     for (uint64_t hw = 0; hw < 64; ++hw) {
       for (uint64_t c = 0; c < channels; ++c) {
@@ -1572,9 +1847,8 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
     return builder.AppendU32(PackF16Pairs(reordered));
   };
   tensors.gate_mult =
-      pack_gates(weights.ip_mult_gate, kT1Embedding, "ip_mult_gate");
-  tensors.gate_add =
-      pack_gates(weights.ip_add_gate, kT1Embedding, "ip_add_gate");
+      pack_gates(weights.ip_mult_gate, embedding, "ip_mult_gate");
+  tensors.gate_add = pack_gates(weights.ip_add_gate, embedding, "ip_add_gate");
   std::vector<float> pos_encoding(64 * 64);
   for (int hw = 0; hw < 64; ++hw) {
     for (int c = 0; c < 64; ++c) {
@@ -1589,79 +1863,80 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
     EncoderWeightTensors& out = tensors.encoder[b];
     const std::string prefix = "encoder[" + std::to_string(b) + "]";
     std::vector<float> qkv_w;
-    qkv_w.reserve(3 * kT1Embedding * kT1Embedding);
+    qkv_w.reserve(3 * d_model * embedding);
     qkv_w.insert(qkv_w.end(), layer.mha.q_w.begin(), layer.mha.q_w.end());
     qkv_w.insert(qkv_w.end(), layer.mha.k_w.begin(), layer.mha.k_w.end());
     qkv_w.insert(qkv_w.end(), layer.mha.v_w.begin(), layer.mha.v_w.end());
-    out.qkv_w = append_gemm(qkv_w, 3 * kT1Embedding, kT1Embedding,
-                            (prefix + ".qkv_w").c_str());
+    out.qkv_w =
+        append_gemm(qkv_w, 3 * d_model, embedding, (prefix + ".qkv_w").c_str());
     std::vector<float> qkv_b;
-    qkv_b.reserve(3 * kT1Embedding);
+    qkv_b.reserve(3 * d_model);
     qkv_b.insert(qkv_b.end(), layer.mha.q_b.begin(), layer.mha.q_b.end());
     qkv_b.insert(qkv_b.end(), layer.mha.k_b.begin(), layer.mha.k_b.end());
     qkv_b.insert(qkv_b.end(), layer.mha.v_b.begin(), layer.mha.v_b.end());
-    out.qkv_b =
-        append_f32(qkv_b, 3 * kT1Embedding, (prefix + ".qkv_b").c_str());
-    out.dense_w = append_gemm(layer.mha.dense_w, kT1Embedding, kT1Embedding,
+    out.qkv_b = append_f32(qkv_b, 3 * d_model, (prefix + ".qkv_b").c_str());
+    out.dense_w = append_gemm(layer.mha.dense_w, embedding, d_model,
                               (prefix + ".dense_w").c_str());
-    out.dense_b = append_f32(layer.mha.dense_b, kT1Embedding,
-                             (prefix + ".dense_b").c_str());
-    out.ln1_gamma = append_f32(layer.ln1_gammas, kT1Embedding,
+    out.dense_b =
+        append_f32(layer.mha.dense_b, embedding, (prefix + ".dense_b").c_str());
+    out.ln1_gamma = append_f32(layer.ln1_gammas, embedding,
                                (prefix + ".ln1_gammas").c_str());
-    out.ln1_beta = append_f32(layer.ln1_betas, kT1Embedding,
-                              (prefix + ".ln1_betas").c_str());
-    out.ffn1_w = append_gemm(layer.ffn.dense1_w, kT1Dff, kT1Embedding,
+    out.ln1_beta =
+        append_f32(layer.ln1_betas, embedding, (prefix + ".ln1_betas").c_str());
+    out.ffn1_w = append_gemm(layer.ffn.dense1_w, dff, embedding,
                              (prefix + ".ffn.dense1_w").c_str());
-    out.ffn1_b = append_f32(layer.ffn.dense1_b, kT1Dff,
-                            (prefix + ".ffn.dense1_b").c_str());
-    out.ffn2_w = append_gemm(layer.ffn.dense2_w, kT1Embedding, kT1Dff,
+    out.ffn1_b =
+        append_f32(layer.ffn.dense1_b, dff, (prefix + ".ffn.dense1_b").c_str());
+    out.ffn2_w = append_gemm(layer.ffn.dense2_w, embedding, dff,
                              (prefix + ".ffn.dense2_w").c_str());
-    out.ffn2_b = append_f32(layer.ffn.dense2_b, kT1Embedding,
+    out.ffn2_b = append_f32(layer.ffn.dense2_b, embedding,
                             (prefix + ".ffn.dense2_b").c_str());
-    out.ln2_gamma = append_f32(layer.ln2_gammas, kT1Embedding,
+    out.ln2_gamma = append_f32(layer.ln2_gammas, embedding,
                                (prefix + ".ln2_gammas").c_str());
-    out.ln2_beta = append_f32(layer.ln2_betas, kT1Embedding,
-                              (prefix + ".ln2_betas").c_str());
+    out.ln2_beta =
+        append_f32(layer.ln2_betas, embedding, (prefix + ".ln2_betas").c_str());
     const auto& smol = layer.mha.smolgen;
     out.smolgen.compress_w =
-        append_gemm(smol.compress, kT1SmolCompress, kT1Embedding,
+        append_gemm(smol.compress, smol_compress, embedding,
                     (prefix + ".smolgen.compress").c_str());
     out.smolgen.dense1_w =
-        append_gemm(smol.dense1_w, kT1SmolHidden, 64 * kT1SmolCompress,
+        append_gemm(smol.dense1_w, smol_hidden, 64 * smol_compress,
                     (prefix + ".smolgen.dense1_w").c_str());
-    out.smolgen.dense1_b = append_f32(smol.dense1_b, kT1SmolHidden,
+    out.smolgen.dense1_b = append_f32(smol.dense1_b, smol_hidden,
                                       (prefix + ".smolgen.dense1_b").c_str());
-    out.smolgen.ln1_gamma =
-        append_f32(smol.ln1_gammas, kT1SmolHidden,
-                   (prefix + ".smolgen.ln1_gammas").c_str());
-    out.smolgen.ln1_beta = append_f32(smol.ln1_betas, kT1SmolHidden,
+    out.smolgen.ln1_gamma = append_f32(
+        smol.ln1_gammas, smol_hidden, (prefix + ".smolgen.ln1_gammas").c_str());
+    out.smolgen.ln1_beta = append_f32(smol.ln1_betas, smol_hidden,
                                       (prefix + ".smolgen.ln1_betas").c_str());
-    out.smolgen.dense2_w =
-        append_gemm(smol.dense2_w, kT1SmolOutputs, kT1SmolHidden,
-                    (prefix + ".smolgen.dense2_w").c_str());
-    out.smolgen.dense2_b = append_f32(smol.dense2_b, kT1SmolOutputs,
+    out.smolgen.dense2_w = append_gemm(smol.dense2_w, smol_outputs, smol_hidden,
+                                       (prefix + ".smolgen.dense2_w").c_str());
+    out.smolgen.dense2_b = append_f32(smol.dense2_b, smol_outputs,
                                       (prefix + ".smolgen.dense2_b").c_str());
     out.smolgen.ln2_gamma =
-        append_f32(smol.ln2_gammas, kT1SmolOutputs,
+        append_f32(smol.ln2_gammas, smol_outputs,
                    (prefix + ".smolgen.ln2_gammas").c_str());
-    out.smolgen.ln2_beta = append_f32(smol.ln2_betas, kT1SmolOutputs,
+    out.smolgen.ln2_beta = append_f32(smol.ln2_betas, smol_outputs,
                                       (prefix + ".smolgen.ln2_betas").c_str());
   }
-  tensors.smolgen_global_w =
-      append_gemm(weights.smolgen_w, 64 * 64, kT1Embedding, "smolgen_w");
+  tensors.smolgen_global_w = append_gemm(weights.smolgen_w, 64 * 64,
+                                         smol_outputs / heads, "smolgen_w");
 
-  tensors.policy_embed_w =
-      append_gemm(policy_head.ip_pol_w, kT1Embedding, kT1Embedding, "ip_pol_w");
+  const uint64_t policy_embedding = policy_head.ip_pol_b.size();
+  const uint64_t policy_d_model = policy_head.ip2_pol_b.size();
+  blob.policy_embedding_channels = static_cast<uint32_t>(policy_embedding);
+  blob.policy_d_model = static_cast<uint32_t>(policy_d_model);
+  tensors.policy_embed_w = append_gemm(policy_head.ip_pol_w, policy_embedding,
+                                       embedding, "ip_pol_w");
   tensors.policy_embed_b =
-      append_f32(policy_head.ip_pol_b, kT1Embedding, "ip_pol_b");
-  tensors.policy_q_w = append_gemm(policy_head.ip2_pol_w, kT1Embedding,
-                                   kT1Embedding, "ip2_pol_w");
+      append_f32(policy_head.ip_pol_b, policy_embedding, "ip_pol_b");
+  tensors.policy_q_w = append_gemm(policy_head.ip2_pol_w, policy_d_model,
+                                   policy_embedding, "ip2_pol_w");
   tensors.policy_q_b =
-      append_f32(policy_head.ip2_pol_b, kT1Embedding, "ip2_pol_b");
-  tensors.policy_k_w = append_gemm(policy_head.ip3_pol_w, kT1Embedding,
-                                   kT1Embedding, "ip3_pol_w");
+      append_f32(policy_head.ip2_pol_b, policy_d_model, "ip2_pol_b");
+  tensors.policy_k_w = append_gemm(policy_head.ip3_pol_w, policy_d_model,
+                                   policy_embedding, "ip3_pol_w");
   tensors.policy_k_b =
-      append_f32(policy_head.ip3_pol_b, kT1Embedding, "ip3_pol_b");
+      append_f32(policy_head.ip3_pol_b, policy_d_model, "ip3_pol_b");
   if (transpose_gemm) {
     std::vector<float> qk_w;
     qk_w.reserve(policy_head.ip2_pol_w.size() + policy_head.ip3_pol_w.size());
@@ -1670,33 +1945,45 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
     qk_w.insert(qk_w.end(), policy_head.ip3_pol_w.begin(),
                 policy_head.ip3_pol_w.end());
     tensors.policy_qk_w =
-        append_gemm(qk_w, 2 * kT1Embedding, kT1Embedding, "ip_pol_qk_w");
+        append_gemm(qk_w, 2 * policy_d_model, policy_embedding, "ip_pol_qk_w");
     std::vector<float> qk_b;
-    qk_b.reserve(static_cast<size_t>(2 * kT1Embedding));
+    qk_b.reserve(static_cast<size_t>(2 * policy_d_model));
     qk_b.insert(qk_b.end(), policy_head.ip2_pol_b.begin(),
                 policy_head.ip2_pol_b.end());
     qk_b.insert(qk_b.end(), policy_head.ip3_pol_b.begin(),
                 policy_head.ip3_pol_b.end());
-    tensors.policy_qk_b = append_f32(qk_b, 2 * kT1Embedding, "ip_pol_qk_b");
+    tensors.policy_qk_b = append_f32(qk_b, 2 * policy_d_model, "ip_pol_qk_b");
   }
   tensors.policy_ppo_w =
-      append_f16(policy_head.ip4_pol_w, 4 * kT1Embedding, "ip4_pol_w");
+      append_f16(policy_head.ip4_pol_w, 4 * policy_d_model, "ip4_pol_w");
   tensors.policy_idx = builder.AppendI32(BuildAttnPolicyIndex());
 
+  const uint64_t value_channels = value_head.ip_val_b.size();
+  const uint64_t hidden_value = value_head.ip1_val_b.size();
+  blob.value_channels = static_cast<uint32_t>(value_channels);
+  blob.hidden_value_channels = static_cast<uint32_t>(hidden_value);
   tensors.value_w =
-      append_gemm(value_head.ip_val_w, 32, kT1Embedding, "ip_val_w");
-  tensors.value_b = append_f32(value_head.ip_val_b, 32, "ip_val_b");
-  tensors.ip1_val_w =
-      append_gemm(value_head.ip1_val_w, 128, 32 * 64, "ip1_val_w");
-  tensors.ip1_val_b = append_f32(value_head.ip1_val_b, 128, "ip1_val_b");
-  tensors.ip2_val_w = append_f16(value_head.ip2_val_w, 3 * 128, "ip2_val_w");
+      append_gemm(value_head.ip_val_w, value_channels, embedding, "ip_val_w");
+  tensors.value_b = append_f32(value_head.ip_val_b, value_channels, "ip_val_b");
+  tensors.ip1_val_w = append_gemm(value_head.ip1_val_w, hidden_value,
+                                  value_channels * 64, "ip1_val_w");
+  tensors.ip1_val_b =
+      append_f32(value_head.ip1_val_b, hidden_value, "ip1_val_b");
+  tensors.ip2_val_w =
+      append_f16(value_head.ip2_val_w, 3 * hidden_value, "ip2_val_w");
   tensors.ip2_val_b = append_f32(value_head.ip2_val_b, 3, "ip2_val_b");
 
-  tensors.moves_w = append_gemm(weights.ip_mov_w, 8, kT1Embedding, "ip_mov_w");
-  tensors.moves_b = append_f32(weights.ip_mov_b, 8, "ip_mov_b");
-  tensors.ip1_mov_w = append_gemm(weights.ip1_mov_w, 128, 8 * 64, "ip1_mov_w");
-  tensors.ip1_mov_b = append_f32(weights.ip1_mov_b, 128, "ip1_mov_b");
-  tensors.ip2_mov_w = append_f16(weights.ip2_mov_w, 128, "ip2_mov_w");
+  const uint64_t moves_channels = weights.ip_mov_b.size();
+  const uint64_t hidden_moves = weights.ip1_mov_b.size();
+  blob.moves_channels = static_cast<uint32_t>(moves_channels);
+  blob.hidden_moves_channels = static_cast<uint32_t>(hidden_moves);
+  tensors.moves_w =
+      append_gemm(weights.ip_mov_w, moves_channels, embedding, "ip_mov_w");
+  tensors.moves_b = append_f32(weights.ip_mov_b, moves_channels, "ip_mov_b");
+  tensors.ip1_mov_w = append_gemm(weights.ip1_mov_w, hidden_moves,
+                                  moves_channels * 64, "ip1_mov_w");
+  tensors.ip1_mov_b = append_f32(weights.ip1_mov_b, hidden_moves, "ip1_mov_b");
+  tensors.ip2_mov_w = append_f16(weights.ip2_mov_w, hidden_moves, "ip2_mov_w");
   tensors.ip2_mov_b = append_f32(weights.ip2_mov_b, 1, "ip2_mov_b");
 
   blob.bytes = builder.TakeBytes();

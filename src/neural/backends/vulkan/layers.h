@@ -65,7 +65,8 @@ class Conv3x3Layer {
 class SeUnitLayer {
  public:
   SeUnitLayer(Tensor w1, Tensor b1, Tensor w2, Tensor b2, int channels,
-              int se_hidden, ActivationFunction activation);
+              int se_hidden, ActivationFunction activation,
+              bool transposed_weights = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor skip, Tensor output) const;
@@ -78,6 +79,7 @@ class SeUnitLayer {
   int channels_ = 0;
   int se_hidden_ = 0;
   uint32_t activation_ = 0;
+  bool transposed_weights_ = false;
 };
 
 class GemmLayer {
@@ -186,8 +188,9 @@ class EncoderBlockLayer {
  public:
   EncoderBlockLayer(const EncoderWeightTensors& weights,
                     Tensor smolgen_global_w, int channels, int heads, int depth,
-                    int dff, int smolgen_compress, int smolgen_hidden,
-                    int smolgen_outputs, ActivationFunction smolgen_activation,
+                    int d_model, int dff, int smolgen_compress,
+                    int smolgen_hidden, int smolgen_outputs,
+                    ActivationFunction smolgen_activation,
                     ActivationFunction ffn_activation, float ln_eps,
                     float alpha, bool use_slm = false,
                     bool use_fused_attn = false);
@@ -215,6 +218,7 @@ class EncoderBlockLayer {
   int channels_ = 0;
   int heads_ = 0;
   int depth_ = 0;
+  int d_model_ = 0;
   int dff_ = 0;
   int smolgen_compress_ = 0;
   int smolgen_hidden_ = 0;
@@ -282,7 +286,8 @@ class PolicyAttentionHeadLayer {
 
 class HeadsLayer {
  public:
-  HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm, int hidden_size);
+  HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm, int hidden_value,
+             int hidden_moves);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor hv, Tensor hm, Tensor wdl, Tensor mlh,
@@ -293,7 +298,8 @@ class HeadsLayer {
   Tensor bv_;
   Tensor wm_;
   Tensor bm_;
-  int hidden_size_ = 0;
+  int hidden_value_ = 0;
+  int hidden_moves_ = 0;
 };
 
 class ResidualBlockLayer {
@@ -354,7 +360,7 @@ class WinogradResidualBlockLayer {
   WinogradResidualBlockLayer(const ResidualWeightTensors& weights, int channels,
                              int se_hidden, ActivationFunction activation,
                              bool write_v_next);
-  static constexpr uint32_t kDispatchCount = 4;
+  static constexpr uint32_t kDispatchCount = 6;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor skip, Tensor y_out, Tensor v_buf, Tensor m_buf) const;
 
@@ -370,6 +376,8 @@ class WinogradResidualBlockLayer {
   int se_hidden_ = 0;
   uint32_t activation_ = 0;
   bool write_v_next_ = false;
+  bool fused_se_ = false;
+  SeUnitLayer se_unit_;
 };
 
 // Winograd F(4x4, 3x3) convolution policy head (T74, 5 dispatches total;

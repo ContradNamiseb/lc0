@@ -175,6 +175,11 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     ValidateFoldedT74Weights(weights);
   }
 
+  const auto mish_net = file.format().network_format().default_activation() ==
+                        pblczero::NetworkFormat::DEFAULT_ACTIVATION_MISH;
+  const ActivationFunction default_activation =
+      mish_net ? ACTIVATION_MISH : ACTIVATION_RELU;
+
   context_ = &VulkanContext::Get(gpu_id, validation, verbose);
   context_->LoadPipelineCache(pipeline_cache);
   if (subgroup_size_explicit) {
@@ -216,8 +221,97 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     }
   }
   const bool use_slm_gemm = context_->HasNativeFp16();
-  const bool use_fused_attn = use_slm_gemm && subgroup_size_ == 16u;
   use_winograd_ = !attention_body_ && use_slm_gemm;
+  const uint64_t max_range = context_->MaxArenaRange();
+
+  T74WeightBlob blob;
+  T79WeightBlob t79_blob;
+  T1WeightBlob t1_blob;
+  uint64_t weight_bytes = 0;
+  const std::vector<std::byte>* weight_data = nullptr;
+  int channels = 0;
+  int value_channels = 0;
+  int moves_channels = 0;
+  int hidden_value = 0;
+  int hidden_moves = 0;
+  uint32_t se_hidden = 0;
+  int policy_channels = 0;
+  int policy_embedding = 0;
+  int policy_d_model = 0;
+  int encoder_heads = 0;
+  int encoder_depth = 0;
+  int encoder_d_model = 0;
+  int encoder_dff = 0;
+  int smolgen_compress = 0;
+  int smolgen_hidden = 0;
+  int smolgen_outputs = 0;
+  if (attention_body_) {
+    t1_blob = PrepareT1Weights(weights, max_range, context_->ArenaAlignment(),
+                               use_slm_gemm);
+    t1_weights_ = t1_blob.tensors;
+    weight_bytes = t1_blob.bytes_used;
+    weight_data = &t1_blob.bytes;
+    channels = static_cast<int>(t1_blob.embedding_channels);
+    value_channels = static_cast<int>(t1_blob.value_channels);
+    moves_channels = static_cast<int>(t1_blob.moves_channels);
+    hidden_value = static_cast<int>(t1_blob.hidden_value_channels);
+    hidden_moves = static_cast<int>(t1_blob.hidden_moves_channels);
+    policy_embedding = static_cast<int>(t1_blob.policy_embedding_channels);
+    policy_d_model = static_cast<int>(t1_blob.policy_d_model);
+    encoder_heads = static_cast<int>(t1_blob.encoder_heads);
+    encoder_depth = static_cast<int>(t1_blob.encoder_depth);
+    encoder_d_model = static_cast<int>(t1_blob.encoder_d_model);
+    encoder_dff = static_cast<int>(t1_blob.encoder_dff);
+    smolgen_compress = static_cast<int>(t1_blob.smolgen_compress);
+    smolgen_hidden = static_cast<int>(t1_blob.smolgen_hidden);
+    smolgen_outputs = static_cast<int>(t1_blob.smolgen_outputs);
+    if (channels <= 0 || encoder_heads <= 0 || encoder_depth <= 0 ||
+        encoder_d_model <= 0 || encoder_dff <= 0 || value_channels <= 0 ||
+        moves_channels <= 0 || hidden_value <= 0 || hidden_moves <= 0 ||
+        policy_embedding <= 0 || policy_d_model <= 0 || smolgen_compress <= 0 ||
+        smolgen_hidden <= 0 || smolgen_outputs <= 0 ||
+        t1_weights_.encoder.empty()) {
+      throw Exception("Unsupported Vulkan attention-body dimensions.");
+    }
+  } else if (attn_policy_) {
+    t79_blob = PrepareT79Weights(weights, max_range, context_->ArenaAlignment(),
+                                 use_slm_gemm, use_winograd_);
+    t79_weights_ = t79_blob.tensors;
+    weight_bytes = t79_blob.bytes_used;
+    weight_data = &t79_blob.bytes;
+    channels = static_cast<int>(t79_blob.residual_channels);
+    policy_embedding = static_cast<int>(t79_blob.policy_embedding_channels);
+    policy_d_model = static_cast<int>(t79_blob.policy_d_model);
+    value_channels = static_cast<int>(t79_blob.value_channels);
+    moves_channels = static_cast<int>(t79_blob.moves_channels);
+    hidden_value = static_cast<int>(t79_blob.hidden_value_channels);
+    hidden_moves = static_cast<int>(t79_blob.hidden_moves_channels);
+    se_hidden = t79_blob.se_hidden;
+    if (channels <= 0 || policy_embedding <= 0 || policy_d_model <= 0 ||
+        value_channels <= 0 || moves_channels <= 0 || hidden_value <= 0 ||
+        hidden_moves <= 0) {
+      throw Exception("Unsupported Vulkan attention-policy dimensions.");
+    }
+  } else {
+    blob = PrepareT74Weights(weights, max_range, context_->ArenaAlignment(),
+                             use_slm_gemm, use_winograd_);
+    weights_ = blob.tensors;
+    weight_bytes = blob.bytes_used;
+    weight_data = &blob.bytes;
+    channels = static_cast<int>(blob.residual_channels);
+    value_channels = static_cast<int>(blob.value_channels);
+    moves_channels = static_cast<int>(blob.moves_channels);
+    hidden_value = static_cast<int>(blob.hidden_value_channels);
+    hidden_moves = static_cast<int>(blob.hidden_moves_channels);
+    se_hidden = blob.se_hidden;
+    policy_channels = static_cast<int>(blob.policy_channels);
+    if (channels <= 0 || policy_channels <= 0 || value_channels <= 0 ||
+        moves_channels <= 0 || hidden_value <= 0 || hidden_moves <= 0) {
+      throw Exception("Unsupported Vulkan convolution-policy dimensions.");
+    }
+  }
+  const bool use_fused_attn = attention_body_ && use_slm_gemm &&
+                              subgroup_size_ == 16u && encoder_depth == 32;
 
   // Preflight every kernel used by the net before allocating buffers.
   std::vector<KernelId> kernels;
@@ -238,13 +332,22 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       kernels.push_back(KernelId::kAttnAv);
     }
   } else if (use_winograd_) {
-    kernels = {KernelId::kExpandPlanes,
-               KernelId::kWinogradInput,
-               KernelId::kWinogradOutIn,
-               attn_policy_ ? KernelId::kWinogradOutSe192
-                            : KernelId::kWinogradOutSe128,
-               KernelId::kPolicyMap,
+    kernels = {KernelId::kExpandPlanes, KernelId::kWinogradInput,
+               KernelId::kWinogradOutIn, KernelId::kPolicyMap,
                KernelId::kHeadsWdlMlh};
+    const bool fused_se_128 =
+        channels == 128 && se_hidden > 0 &&
+        se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
+    const bool fused_se_192 =
+        channels == 192 && se_hidden > 0 &&
+        se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
+    if (fused_se_128) {
+      kernels.push_back(KernelId::kWinogradOutSe128);
+    } else if (fused_se_192) {
+      kernels.push_back(KernelId::kWinogradOutSe192);
+    } else {
+      kernels.push_back(KernelId::kSeUnit);
+    }
     if (attn_policy_) {
       kernels.push_back(use_slm_gemm ? KernelId::kPolicyAttnQkF16
                                      : KernelId::kPolicyAttnQk);
@@ -270,83 +373,6 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     context_->ValidateKernel(kernel, required_subgroup_size_);
   }
 
-  const uint64_t max_range = context_->MaxArenaRange();
-  const auto mish_net = file.format().network_format().default_activation() ==
-                        pblczero::NetworkFormat::DEFAULT_ACTIVATION_MISH;
-  const ActivationFunction default_activation =
-      mish_net ? ACTIVATION_MISH : ACTIVATION_RELU;
-
-  T74WeightBlob blob;
-  T79WeightBlob t79_blob;
-  T1WeightBlob t1_blob;
-  uint64_t weight_bytes = 0;
-  const std::vector<std::byte>* weight_data = nullptr;
-  int channels = 0;
-  int value_channels = 0;
-  int moves_channels = 0;
-  int hidden = 0;
-  uint32_t se_hidden = 0;
-  int policy_channels = 0;
-  int encoder_heads = 0;
-  int encoder_depth = 0;
-  int encoder_dff = 0;
-  int smolgen_compress = 0;
-  int smolgen_hidden = 0;
-  int smolgen_outputs = 0;
-  if (attention_body_) {
-    t1_blob = PrepareT1Weights(weights, max_range, context_->ArenaAlignment(),
-                               use_slm_gemm);
-    t1_weights_ = t1_blob.tensors;
-    weight_bytes = t1_blob.bytes_used;
-    weight_data = &t1_blob.bytes;
-    channels = static_cast<int>(t1_blob.embedding_channels);
-    value_channels = static_cast<int>(t1_blob.value_channels);
-    moves_channels = static_cast<int>(t1_blob.moves_channels);
-    hidden = static_cast<int>(t1_blob.hidden_channels);
-    encoder_heads = static_cast<int>(t1_blob.encoder_heads);
-    encoder_depth = static_cast<int>(t1_blob.encoder_depth);
-    encoder_dff = static_cast<int>(t1_blob.encoder_dff);
-    smolgen_compress = static_cast<int>(t1_blob.smolgen_compress);
-    smolgen_hidden = static_cast<int>(t1_blob.smolgen_hidden);
-    smolgen_outputs = static_cast<int>(t1_blob.smolgen_outputs);
-    if (channels != 256 || hidden != 128 || value_channels != 32 ||
-        moves_channels != 8 || encoder_heads != 8 || encoder_depth != 32 ||
-        encoder_dff != 1024 || smolgen_compress != 32 ||
-        smolgen_hidden != 256 || smolgen_outputs != 2048 ||
-        t1_weights_.encoder.empty()) {
-      throw Exception("Unsupported Vulkan T1 network dimensions.");
-    }
-  } else if (attn_policy_) {
-    t79_blob = PrepareT79Weights(weights, max_range, context_->ArenaAlignment(),
-                                 use_slm_gemm, use_winograd_);
-    t79_weights_ = t79_blob.tensors;
-    weight_bytes = t79_blob.bytes_used;
-    weight_data = &t79_blob.bytes;
-    channels = static_cast<int>(t79_blob.residual_channels);
-    value_channels = static_cast<int>(t79_blob.value_channels);
-    moves_channels = static_cast<int>(t79_blob.moves_channels);
-    hidden = static_cast<int>(t79_blob.hidden_channels);
-    se_hidden = t79_blob.se_hidden;
-    if (channels != 192 || hidden != 128 || value_channels != 32 ||
-        moves_channels != 8 || se_hidden != 32) {
-      throw Exception("Unsupported Vulkan T79 network dimensions.");
-    }
-  } else {
-    blob = PrepareT74Weights(weights, max_range, context_->ArenaAlignment(),
-                             use_slm_gemm, use_winograd_);
-    weights_ = blob.tensors;
-    weight_bytes = blob.bytes_used;
-    weight_data = &blob.bytes;
-    channels = static_cast<int>(blob.residual_channels);
-    value_channels = static_cast<int>(blob.value_channels);
-    moves_channels = static_cast<int>(blob.moves_channels);
-    hidden = static_cast<int>(blob.hidden_channels);
-    se_hidden = blob.se_hidden;
-    policy_channels = static_cast<int>(blob.policy_channels);
-    if (channels != 128 || hidden != 128) {
-      throw Exception("Unsupported Vulkan T74 network dimensions.");
-    }
-  }
   weights_bytes_ = weight_bytes;
   weights_arena_ = std::make_unique<Arena>(
       *context_, weight_bytes,
@@ -390,47 +416,74 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     const uint64_t smolgen_bytes =
         CheckedMul(CheckedMul(batch, static_cast<uint64_t>(smolgen_outputs)),
                    sizeof(uint16_t));
+    const uint64_t smol_compress_bytes =
+        CheckedMul(CheckedMul(tokens, static_cast<uint64_t>(smolgen_compress)),
+                   sizeof(uint16_t));
+    const uint64_t smol_hidden_bytes =
+        CheckedMul(CheckedMul(batch, static_cast<uint64_t>(smolgen_hidden)),
+                   sizeof(uint16_t));
     t1_planes_ = plan(CheckedMul(tokens, CheckedMul(112, sizeof(float))));
     t1_pre_ = plan(row_bytes(1, 176));
     t1_x_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
     t1_x1_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
-    t1_work_ = plan(row_bytes(1, static_cast<uint64_t>(encoder_dff)));
-    t1_work2_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
-    t1_qkv_ =
-        plan(row_bytes(1, CheckedMul(3, static_cast<uint64_t>(channels))));
+    t1_work_ = plan(
+        row_bytes(1, static_cast<uint64_t>(std::max(encoder_dff, channels))));
+    const int max_work2_channels =
+        std::max({channels, encoder_d_model, value_channels, moves_channels});
+    t1_work2_ = plan(row_bytes(1, static_cast<uint64_t>(max_work2_channels)));
+    t1_qkv_ = plan(
+        row_bytes(1, CheckedMul(3, static_cast<uint64_t>(encoder_d_model))));
     if (!use_fused_attn) {
       t1_prob_ = plan(prob_bytes);
     }
     t1_smol_bias_ = plan(prob_bytes);
-    t1_smol_a_ = plan(smolgen_bytes);
-    t1_smol_b_ = plan(smolgen_bytes);
-    t1_value_hidden_ = plan(CheckedMul(
-        CheckedMul(batch, static_cast<uint64_t>(hidden)), sizeof(uint16_t)));
-    t1_moves_hidden_ = plan(CheckedMul(
-        CheckedMul(batch, static_cast<uint64_t>(hidden)), sizeof(uint16_t)));
-    policy_embed_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
-    policy_qk_ =
-        plan(row_bytes(1, CheckedMul(2, static_cast<uint64_t>(channels))));
+    t1_smol_a_ =
+        plan(std::max({smol_compress_bytes, smol_hidden_bytes, smolgen_bytes}));
+    t1_smol_b_ = plan(std::max(smol_hidden_bytes, smolgen_bytes));
+    t1_value_hidden_ =
+        plan(CheckedMul(CheckedMul(batch, static_cast<uint64_t>(hidden_value)),
+                        sizeof(uint16_t)));
+    t1_moves_hidden_ =
+        plan(CheckedMul(CheckedMul(batch, static_cast<uint64_t>(hidden_moves)),
+                        sizeof(uint16_t)));
+    policy_embed_ = plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
+    policy_qk_ = plan(
+        row_bytes(1, CheckedMul(2, static_cast<uint64_t>(policy_d_model))));
     policy_logits_ =
         plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
   } else {
-    const uint64_t x_bytes = row_bytes(1, 112);
-    const uint64_t c_bytes = row_bytes(1, static_cast<uint64_t>(channels));
-    x_ = plan(x_bytes);
-    act_a_ = plan(c_bytes);
-    act_b_ = plan(c_bytes);
-    act_c_ = plan(c_bytes);
+    const uint64_t scratch_channels =
+        std::max({channels, value_channels, moves_channels,
+                  attn_policy_ ? 0 : policy_channels});
+    const uint64_t state_bytes =
+        row_bytes(1, static_cast<uint64_t>(scratch_channels));
+    const uint64_t hidden_bytes = CheckedMul(
+        CheckedMul(batch,
+                   static_cast<uint64_t>(std::max(hidden_value, hidden_moves))),
+        sizeof(uint16_t));
+    const uint64_t buf_bytes = std::max(state_bytes, hidden_bytes);
+    x_ = plan(row_bytes(1, 112));
+    act_a_ = plan(buf_bytes);
+    act_b_ = plan(buf_bytes);
+    act_c_ = plan(buf_bytes);
     if (use_winograd_) {
-      const uint64_t wino_bytes = CheckedMul(
-          CheckedMul(36u, CheckedMul(batch, 4u)),
-          CheckedMul(static_cast<uint64_t>(channels), sizeof(uint16_t)));
+      // Winograd buffers must fit the input convolution's 112-channel input
+      // transform as well as the widest residual/policy convolution output
+      // (policy_channels can exceed the residual width).
+      const uint64_t wino_channels =
+          std::max({uint64_t{112}, static_cast<uint64_t>(channels),
+                    static_cast<uint64_t>(attn_policy_ ? 0 : policy_channels)});
+      const uint64_t wino_bytes =
+          CheckedMul(CheckedMul(36u, CheckedMul(batch, 4u)),
+                     CheckedMul(wino_channels, sizeof(uint16_t)));
       wino_v_ = plan(wino_bytes);
       wino_m_ = plan(wino_bytes);
     }
     if (attn_policy_) {
-      const uint64_t dm = static_cast<uint64_t>(t79_blob.policy_d_model);
-      policy_embed_ = plan(row_bytes(1, dm));
-      policy_qk_ = plan(row_bytes(1, CheckedMul(2, dm)));
+      policy_embed_ =
+          plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
+      policy_qk_ = plan(
+          row_bytes(1, CheckedMul(2, static_cast<uint64_t>(policy_d_model))));
       policy_logits_ =
           plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
     }
@@ -458,9 +511,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     for (const EncoderWeightTensors& encoder_weights : t1_weights_.encoder) {
       t1_encoders_.push_back(std::make_unique<EncoderBlockLayer>(
           encoder_weights, t1_weights_.smolgen_global_w, channels,
-          encoder_heads, encoder_depth, encoder_dff, smolgen_compress,
-          smolgen_hidden, smolgen_outputs, ACTIVATION_SWISH, ACTIVATION_RELU_2,
-          1e-6f, alpha, use_slm_gemm, use_fused_attn));
+          encoder_heads, encoder_depth, encoder_d_model, encoder_dff,
+          smolgen_compress, smolgen_hidden, smolgen_outputs, ACTIVATION_SWISH,
+          ACTIVATION_RELU_2, 1e-6f, alpha, use_slm_gemm, use_fused_attn));
     }
   } else if (use_winograd_) {
     wino_input_conv_ = std::make_unique<WinogradInputConvLayer>(
@@ -500,9 +553,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   }
 
   if (attn_policy_) {
-    const int dm = attention_body_
-                       ? static_cast<int>(t1_blob.embedding_channels)
-                       : static_cast<int>(t79_blob.policy_d_model);
+    const int dm = policy_d_model;
     const Tensor& policy_embed_w = attention_body_
                                        ? t1_weights_.policy_embed_w
                                        : t79_weights_.policy_embed_w;
@@ -521,9 +572,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
         attention_body_ ? t1_weights_.policy_ppo_w : t79_weights_.policy_ppo_w;
     const Tensor& policy_idx =
         attention_body_ ? t1_weights_.policy_idx : t79_weights_.policy_idx;
-    GemmLayer embed(policy_embed_w, policy_embed_b, dm, dm,
-                    attention_body_ ? ACTIVATION_MISH : ACTIVATION_SELU, 0, 0,
-                    true, use_slm_gemm);
+    GemmLayer embed(policy_embed_w, policy_embed_b, channels, policy_embedding,
+                    attention_body_ ? default_activation : ACTIVATION_SELU, 0,
+                    0, true, use_slm_gemm);
     const Tensor& policy_qk_w =
         attention_body_ ? t1_weights_.policy_qk_w : t79_weights_.policy_qk_w;
     const Tensor& policy_qk_b =
@@ -531,15 +582,15 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     const bool fused_qk = use_slm_gemm && policy_qk_w.bytes != 0;
     PolicyMapLayer map(policy_idx, 64 * 64 + 8 * 24, true);
     if (fused_qk) {
-      GemmLayer qk_gemm(policy_qk_w, policy_qk_b, dm, 2 * dm, ACTIVATION_NONE,
-                        2 * dm, 0, true, use_slm_gemm);
+      GemmLayer qk_gemm(policy_qk_w, policy_qk_b, policy_embedding, 2 * dm,
+                        ACTIVATION_NONE, 2 * dm, 0, true, use_slm_gemm);
       attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer>(
           embed, qk_gemm, qk_gemm, policy_ppo_w, map, dm, use_slm_gemm, true);
     } else {
-      GemmLayer q(policy_q_w, policy_q_b, dm, dm, ACTIVATION_NONE, 2 * dm, 0,
-                  true, use_slm_gemm);
-      GemmLayer k(policy_k_w, policy_k_b, dm, dm, ACTIVATION_NONE, 2 * dm, dm,
-                  true, use_slm_gemm);
+      GemmLayer q(policy_q_w, policy_q_b, policy_embedding, dm, ACTIVATION_NONE,
+                  2 * dm, 0, true, use_slm_gemm);
+      GemmLayer k(policy_k_w, policy_k_b, policy_embedding, dm, ACTIVATION_NONE,
+                  2 * dm, dm, true, use_slm_gemm);
       attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer>(
           embed, q, k, policy_ppo_w, map, dm, use_slm_gemm, false);
     }
@@ -592,18 +643,18 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
 
   GemmLayer value_conv(value_w, value_b, channels, value_channels,
                        default_activation, 0, 0, true, use_slm_gemm);
-  GemmLayer value_fc(ip1_val_w, ip1_val_b, value_channels * 64, hidden,
+  GemmLayer value_fc(ip1_val_w, ip1_val_b, value_channels * 64, hidden_value,
                      default_activation, 0, 0, true, use_slm_gemm);
   value_head_ = std::make_unique<FcHeadLayer>(value_conv, value_fc);
 
   GemmLayer moves_conv(moves_w, moves_b, channels, moves_channels,
                        default_activation, 0, 0, true, use_slm_gemm);
-  GemmLayer moves_fc(ip1_mov_w, ip1_mov_b, moves_channels * 64, hidden,
+  GemmLayer moves_fc(ip1_mov_w, ip1_mov_b, moves_channels * 64, hidden_moves,
                      default_activation, 0, 0, true, use_slm_gemm);
   moves_head_ = std::make_unique<FcHeadLayer>(moves_conv, moves_fc);
 
   heads_ = std::make_unique<HeadsLayer>(ip2_val_w, ip2_val_b, ip2_mov_w,
-                                        ip2_mov_b, hidden);
+                                        ip2_mov_b, hidden_value, hidden_moves);
 
   if (attention_body_) {
     dispatch_count_ =

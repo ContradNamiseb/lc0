@@ -16,11 +16,13 @@
   along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// (7) Head tails: value FC2 (K -> 3 WDL logits) and moves-left FC2 (K -> 1,
+// Head tails: value FC2 (KV -> 3 WDL logits) and moves-left FC2 (KM -> 1,
 // ReLU), one subgroup per batch element using lock-free subgroupAdd (0 SLM,
-// 0 barriers). K = value_hidden_size (128).
+// 0 barriers). Runtime KV/KM dimensions (multiples of 8) allow independent
+// value and moves hidden sizes.
 //
-// Runtime parameters: push { uint NB; uint K; uint WDL_SOFTMAX; } (12 bytes).
+// Runtime parameters: push { uint NB; uint KV; uint KM; uint WDL_SOFTMAX; }
+// (16 bytes).
 // Grid: ceil(NB / (128/SG)), local_size_x = 128.
 #version 450
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -30,7 +32,8 @@
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
   uint NB;           // batch
-  uint K;            // hidden size (128), multiple of 8
+  uint KV;           // value hidden size, multiple of 8
+  uint KM;           // moves hidden size, multiple of 8
   uint WDL_SOFTMAX;  // 1: write (w-l, d); 0: write 3 raw logits
 } pc;
 
@@ -44,49 +47,55 @@ layout(std430, set = 0, binding = 6) writeonly buffer WDL { float wdl_el[]; };
 layout(std430, set = 0, binding = 7) writeonly buffer MLH { float mlh_el[]; };
 
 void main() {
-  if (pc.NB == 0u || pc.K == 0u) return;
+  if (pc.NB == 0u || pc.KV == 0u || pc.KM == 0u) return;
   const uint SG = gl_SubgroupSize;
   const uint lane = gl_SubgroupInvocationID;
   const uint sg = gl_SubgroupID;
   const uint nsub = gl_WorkGroupSize.x / SG;
   const uint n = gl_WorkGroupID.x * nsub + sg;
   if (n >= pc.NB) return;  // subgroup-uniform; no barriers follow
-  const uint kw = pc.K >> 1u;
 
   float pw = 0.0f;
   float pd = 0.0f;
   float pl = 0.0f;
-  float pm = 0.0f;
-  for (uint cv = lane; cv < (pc.K >> 3u); cv += SG) {
-    const uint b = n * kw + cv * 4u;
+  const uint kwv = pc.KV >> 1u;
+  for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
+    const uint b = n * kwv + cv * 4u;
     const uint wb = cv * 4u;
     const vec4 h0 =
         vec4(unpackHalf2x16(hv_el[b]), unpackHalf2x16(hv_el[b + 1u]));
     const vec4 h1 =
         vec4(unpackHalf2x16(hv_el[b + 2u]), unpackHalf2x16(hv_el[b + 3u]));
-    const vec4 m0 =
-        vec4(unpackHalf2x16(hm_el[b]), unpackHalf2x16(hm_el[b + 1u]));
-    const vec4 m1 =
-        vec4(unpackHalf2x16(hm_el[b + 2u]), unpackHalf2x16(hm_el[b + 3u]));
     const vec4 ww =
         vec4(unpackHalf2x16(wv_el[wb]), unpackHalf2x16(wv_el[wb + 1u]));
     const vec4 ww1 =
         vec4(unpackHalf2x16(wv_el[wb + 2u]), unpackHalf2x16(wv_el[wb + 3u]));
-    const vec4 wd = vec4(unpackHalf2x16(wv_el[kw + wb]),
-                         unpackHalf2x16(wv_el[kw + wb + 1u]));
-    const vec4 wd1 = vec4(unpackHalf2x16(wv_el[kw + wb + 2u]),
-                          unpackHalf2x16(wv_el[kw + wb + 3u]));
-    const vec4 wl = vec4(unpackHalf2x16(wv_el[2u * kw + wb]),
-                         unpackHalf2x16(wv_el[2u * kw + wb + 1u]));
-    const vec4 wl1 = vec4(unpackHalf2x16(wv_el[2u * kw + wb + 2u]),
-                          unpackHalf2x16(wv_el[2u * kw + wb + 3u]));
+    const vec4 wd = vec4(unpackHalf2x16(wv_el[kwv + wb]),
+                         unpackHalf2x16(wv_el[kwv + wb + 1u]));
+    const vec4 wd1 = vec4(unpackHalf2x16(wv_el[kwv + wb + 2u]),
+                          unpackHalf2x16(wv_el[kwv + wb + 3u]));
+    const vec4 wl = vec4(unpackHalf2x16(wv_el[2u * kwv + wb]),
+                         unpackHalf2x16(wv_el[2u * kwv + wb + 1u]));
+    const vec4 wl1 = vec4(unpackHalf2x16(wv_el[2u * kwv + wb + 2u]),
+                          unpackHalf2x16(wv_el[2u * kwv + wb + 3u]));
+    pw += dot(h0, ww) + dot(h1, ww1);
+    pd += dot(h0, wd) + dot(h1, wd1);
+    pl += dot(h0, wl) + dot(h1, wl1);
+  }
+
+  float pm = 0.0f;
+  const uint kwm = pc.KM >> 1u;
+  for (uint cv = lane; cv < (pc.KM >> 3u); cv += SG) {
+    const uint b = n * kwm + cv * 4u;
+    const uint wb = cv * 4u;
+    const vec4 m0 =
+        vec4(unpackHalf2x16(hm_el[b]), unpackHalf2x16(hm_el[b + 1u]));
+    const vec4 m1 =
+        vec4(unpackHalf2x16(hm_el[b + 2u]), unpackHalf2x16(hm_el[b + 3u]));
     const vec4 wm =
         vec4(unpackHalf2x16(wm_el[wb]), unpackHalf2x16(wm_el[wb + 1u]));
     const vec4 wm1 =
         vec4(unpackHalf2x16(wm_el[wb + 2u]), unpackHalf2x16(wm_el[wb + 3u]));
-    pw += dot(h0, ww) + dot(h1, ww1);
-    pd += dot(h0, wd) + dot(h1, wd1);
-    pl += dot(h0, wl) + dot(h1, wl1);
     pm += dot(m0, wm) + dot(m1, wm1);
   }
 

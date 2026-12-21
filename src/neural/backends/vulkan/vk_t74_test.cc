@@ -627,6 +627,133 @@ TEST(SeUnitTest, MatchesCpuAtBatches) {
   }
 }
 
+TEST(SeUnitGenericTest, ArbitraryDimsAndTransposedLayout) {
+  struct Config {
+    int c;
+    int sek;
+    bool transposed;
+    int batch;
+  };
+  const Config configs[] = {{96, 16, false, 2},
+                            {96, 16, true, 2},
+                            {64, 8, true, 3},
+                            {192, 48, true, 2}};
+  for (const Config& cfg : configs) {
+    const int c = cfg.c;
+    const int sek = cfg.sek;
+    const int batch = cfg.batch;
+    uint64_t rng = 0x778ULL + c * 31 + sek * 7 + (cfg.transposed ? 3 : 0);
+    const size_t x_count = static_cast<size_t>(batch) * 64 * c;
+    std::vector<uint16_t> x_h(x_count);
+    std::vector<uint16_t> skip_h(x_count);
+    std::vector<uint16_t> w1_h(static_cast<size_t>(sek) * c);
+    std::vector<uint16_t> w2_h(static_cast<size_t>(2) * c * sek);
+    std::vector<float> b1(sek);
+    std::vector<float> b2(2 * c);
+    for (size_t i = 0; i < x_count; ++i) {
+      x_h[i] = RandHalfBits(&rng, -1.0f, 1.0f);
+      skip_h[i] = RandHalfBits(&rng, -0.5f, 0.5f);
+    }
+    for (uint16_t& h : w1_h) h = RandHalfBits(&rng, -0.1f, 0.1f);
+    for (uint16_t& h : w2_h) h = RandHalfBits(&rng, -0.05f, 0.05f);
+    for (float& v : b1) v = RandFloat(&rng, -0.1f, 0.1f);
+    for (float& v : b2) v = RandFloat(&rng, -0.1f, 0.1f);
+    std::vector<uint16_t> gpu_w1 = w1_h;
+    std::vector<uint16_t> gpu_w2 = w2_h;
+    if (cfg.transposed) {
+      gpu_w1.resize(w1_h.size());
+      gpu_w2.resize(w2_h.size());
+      for (int k = 0; k < sek; ++k) {
+        for (int ch = 0; ch < c; ++ch) {
+          gpu_w1[static_cast<size_t>(ch) * sek + k] =
+              w1_h[static_cast<size_t>(k) * c + ch];
+        }
+      }
+      for (int j = 0; j < 2 * c; ++j) {
+        for (int k = 0; k < sek; ++k) {
+          gpu_w2[static_cast<size_t>(k) * (2 * c) + j] =
+              w2_h[static_cast<size_t>(j) * sek + k];
+        }
+      }
+    }
+    const uint64_t cap = PlanCapacity(
+        {static_cast<uint64_t>(x_count) * 2, static_cast<uint64_t>(x_count) * 2,
+         gpu_w1.size() * 2, b1.size() * 4, gpu_w2.size() * 2, b2.size() * 4,
+         static_cast<uint64_t>(x_count) * 2});
+    GpuRunner runner(cap);
+    Arena& arena = runner.Data();
+    Tensor t_x = runner.Allocate(static_cast<uint64_t>(x_count) * 2);
+    Tensor t_s = runner.Allocate(static_cast<uint64_t>(x_count) * 2);
+    Tensor t_w1 = runner.Allocate(gpu_w1.size() * 2);
+    Tensor t_b1 = runner.Allocate(b1.size() * 4);
+    Tensor t_w2 = runner.Allocate(gpu_w2.size() * 2);
+    Tensor t_b2 = runner.Allocate(b2.size() * 4);
+    Tensor t_y = runner.Allocate(static_cast<uint64_t>(x_count) * 2);
+    WriteVector(arena, t_x, PackHalves(x_h));
+    WriteVector(arena, t_s, PackHalves(skip_h));
+    WriteVector(arena, t_w1, PackHalves(gpu_w1));
+    WriteVector(arena, t_b1, b1);
+    WriteVector(arena, t_w2, PackHalves(gpu_w2));
+    WriteVector(arena, t_b2, b2);
+    SeUnitPush push{static_cast<uint32_t>(batch), static_cast<uint32_t>(c),
+                    static_cast<uint32_t>(sek), 1u,
+                    static_cast<uint32_t>(cfg.transposed ? 3u : 1u)};
+    const std::array<BufferSlice, 7> bindings = {
+        arena.Slice(t_x),  arena.Slice(t_s),  arena.Slice(t_w1),
+        arena.Slice(t_b1), arena.Slice(t_w2), arena.Slice(t_b2),
+        arena.Slice(t_y)};
+    runner.Run(KernelId::kSeUnit, static_cast<uint32_t>(batch), 1, 1, &push,
+               sizeof(push), bindings);
+    const std::vector<uint32_t> out_words = ReadVector<uint32_t>(arena, t_y);
+    std::vector<uint16_t> out_h(out_words.size() * 2);
+    for (size_t i = 0; i < out_words.size(); ++i) {
+      out_h[2 * i] = static_cast<uint16_t>(out_words[i] & 0xffffu);
+      out_h[2 * i + 1] = static_cast<uint16_t>(out_words[i] >> 16);
+    }
+    const std::vector<float> out = DecodeHalves(out_h);
+    const std::vector<float> x = DecodeHalves(x_h);
+    const std::vector<float> skip = DecodeHalves(skip_h);
+    const std::vector<float> w1 = DecodeHalves(w1_h);
+    const std::vector<float> w2 = DecodeHalves(w2_h);
+    std::vector<float> expected(x_count);
+    for (int n = 0; n < batch; ++n) {
+      std::vector<float> avg(c, 0.0f);
+      for (int hw = 0; hw < 64; ++hw) {
+        for (int ch = 0; ch < c; ++ch) {
+          avg[ch] += x[(static_cast<size_t>(n) * 64 + hw) * c + ch];
+        }
+      }
+      for (int ch = 0; ch < c; ++ch) avg[ch] /= 64.0f;
+      std::vector<float> hid(sek, 0.0f);
+      for (int k = 0; k < sek; ++k) {
+        float acc = b1[k];
+        for (int ch = 0; ch < c; ++ch) {
+          acc += avg[ch] * w1[static_cast<size_t>(k) * c + ch];
+        }
+        hid[k] = std::max(acc, 0.0f);
+      }
+      std::vector<float> sb(2 * c, 0.0f);
+      for (int j = 0; j < 2 * c; ++j) {
+        float acc = b2[j];
+        for (int k = 0; k < sek; ++k) {
+          acc += hid[k] * w2[static_cast<size_t>(j) * sek + k];
+        }
+        sb[j] = acc;
+      }
+      for (int hw = 0; hw < 64; ++hw) {
+        for (int ch = 0; ch < c; ++ch) {
+          const size_t idx = (static_cast<size_t>(n) * 64 + hw) * c + ch;
+          const float scale = 1.0f / (1.0f + std::exp(-sb[ch]));
+          float val = x[idx] * scale + sb[c + ch] + skip[idx];
+          val = std::max(val, 0.0f);
+          expected[idx] = FP16toFP32(FP32toFP16(val));
+        }
+      }
+    }
+    ExpectCloseVectors(out, expected, 4e-3f, 1e-3f, "se_unit_generic");
+  }
+}
+
 TEST(ResidualActTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     const uint32_t total = static_cast<uint32_t>(batch) * 512u;
@@ -855,7 +982,7 @@ TEST(HeadsWdlMlhTest, MatchesCpuAtBatches) {
     WriteVector(arena, t_bv, bv);
     WriteVector(arena, t_wm, PackHalves(wm_h));
     WriteVector(arena, t_bm, bm);
-    HeadsWdlMlhPush push{static_cast<uint32_t>(batch), hidden, 0u};
+    HeadsWdlMlhPush push{static_cast<uint32_t>(batch), hidden, hidden, 0u};
     const std::array<BufferSlice, 8> bindings = {
         arena.Slice(t_hv),  arena.Slice(t_hm), arena.Slice(t_wv),
         arena.Slice(t_bv),  arena.Slice(t_wm), arena.Slice(t_bm),
@@ -1368,6 +1495,148 @@ TEST(FactoryRejectTest, FormatAndOptionValidationWithoutWeights) {
         static_cast<pblczero::Format::Encoding>(2));
     std::optional<WeightsFile> opt = net;
     EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+  }
+}
+
+std::vector<float> PatternValues(size_t count, uint64_t seed, float scale,
+                                 float offset = 0.0f) {
+  std::vector<float> values(count);
+  uint64_t state = seed;
+  for (size_t i = 0; i < count; ++i) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    const int r = static_cast<int>((state >> 33) % 2001ULL) - 1000;
+    values[i] = offset + scale * (static_cast<float>(r) / 1000.0f);
+  }
+  return values;
+}
+
+void SetLayerPattern(pblczero::Weights::Layer* layer, size_t count,
+                     uint64_t seed, float scale, float offset = 0.0f) {
+  SetLayerF32(layer, PatternValues(count, seed, scale, offset));
+}
+
+void SetConvBlockPattern(pblczero::Weights::ConvBlock* block, int out_channels,
+                         int in_channels, int taps, uint64_t seed,
+                         float scale = 0.02f) {
+  SetLayerPattern(block->mutable_weights(),
+                  static_cast<size_t>(out_channels) * in_channels * taps, seed,
+                  scale);
+  SetLayerPattern(block->mutable_biases(), out_channels, seed + 1, 0.02f);
+}
+
+void SetSeUnitPattern(pblczero::Weights::SEunit* se, int channels, int sek,
+                      uint64_t seed) {
+  SetLayerPattern(se->mutable_w1(), static_cast<size_t>(sek) * channels, seed,
+                  0.02f);
+  SetLayerPattern(se->mutable_b1(), sek, seed + 1, 0.02f);
+  SetLayerPattern(se->mutable_w2(), static_cast<size_t>(2) * channels * sek,
+                  seed + 2, 0.02f);
+  SetLayerPattern(se->mutable_b2(), static_cast<size_t>(2) * channels, seed + 3,
+                  0.02f);
+}
+
+pblczero::Weights MakeGenericT74Weights(int channels, int se_hidden) {
+  constexpr int policy_channels = 88;
+  constexpr int value_channels = 16;
+  constexpr int hidden_value = 64;
+  constexpr int moves_channels = 16;
+  constexpr int hidden_moves = 80;
+  pblczero::Weights weights;
+  SetConvBlockPattern(weights.mutable_input(), channels, 112, 9, 0x7401ULL);
+  for (int b = 0; b < 2; ++b) {
+    auto* residual = weights.add_residual();
+    const uint64_t base = 0x7410ULL + b * 100ULL;
+    SetConvBlockPattern(residual->mutable_conv1(), channels, channels, 9, base);
+    SetConvBlockPattern(residual->mutable_conv2(), channels, channels, 9,
+                        base + 10);
+    SetSeUnitPattern(residual->mutable_se(), channels, se_hidden, base + 20);
+  }
+  SetConvBlockPattern(weights.mutable_policy1(), channels, channels, 9,
+                      0x7501ULL);
+  SetConvBlockPattern(weights.mutable_policy(), policy_channels, channels, 9,
+                      0x7502ULL);
+  SetConvBlockPattern(weights.mutable_value(), value_channels, channels, 1,
+                      0x7601ULL);
+  SetLayerPattern(weights.mutable_ip1_val_w(),
+                  static_cast<size_t>(hidden_value) * value_channels * 64,
+                  0x7602ULL, 0.02f);
+  SetLayerPattern(weights.mutable_ip1_val_b(), hidden_value, 0x7603ULL, 0.02f);
+  SetLayerPattern(weights.mutable_ip2_val_w(), 3 * hidden_value, 0x7604ULL,
+                  0.02f);
+  SetLayerPattern(weights.mutable_ip2_val_b(), 3, 0x7605ULL, 0.02f);
+  SetConvBlockPattern(weights.mutable_moves_left(), moves_channels, channels, 1,
+                      0x7701ULL);
+  SetLayerPattern(weights.mutable_ip1_mov_w(),
+                  static_cast<size_t>(hidden_moves) * moves_channels * 64,
+                  0x7702ULL, 0.02f);
+  SetLayerPattern(weights.mutable_ip1_mov_b(), hidden_moves, 0x7703ULL, 0.02f);
+  SetLayerPattern(weights.mutable_ip2_mov_w(), hidden_moves, 0x7704ULL, 0.02f);
+  SetLayerPattern(weights.mutable_ip2_mov_b(), 1, 0x7705ULL, 0.02f);
+  return weights;
+}
+
+void RunGenericT74NetworkCheck(const WeightsFile& net,
+                               const OptionsDict& vk_options) {
+  auto vk = NetworkFactory::Get()->Create(
+      "vulkan-fp16", std::optional<WeightsFile>(net), vk_options);
+  ASSERT_NE(vk.get(), nullptr);
+  auto comp = vk->NewComputation();
+  for (int sample = 0; sample < 2; ++sample) {
+    InputPlanes planes(kInputPlanes);
+    uint64_t state = 0x9001ULL + sample * 97ULL;
+    for (auto& plane : planes) {
+      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+      plane.mask = (state >> 7) & 0x00000000000000ffULL;
+      plane.value = (sample == 0) ? 1.0f : 0.5f;
+    }
+    comp->AddInput(std::move(planes));
+  }
+  comp->ComputeBlocking();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(std::isfinite(comp->GetQVal(i)));
+    ASSERT_TRUE(std::isfinite(comp->GetDVal(i)));
+    ASSERT_TRUE(std::isfinite(comp->GetMVal(i)));
+    const double q = comp->GetQVal(i);
+    const double d = comp->GetDVal(i);
+    const double w = (1.0 - d + q) / 2.0;
+    const double l = (1.0 - d - q) / 2.0;
+    EXPECT_GE(w, -1e-3);
+    EXPECT_GE(l, -1e-3);
+    EXPECT_NEAR(w + d + l, 1.0, 1e-5);
+    for (int m = 0; m < kNumOutputPolicy; ++m) {
+      ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
+    }
+  }
+}
+
+TEST(GenericT74NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
+  struct Config {
+    int channels;
+    int se_hidden;
+  };
+  const Config configs[] = {{64, 16}, {96, 16}, {96, 72}, {128, 64}};
+  for (const Config& cfg : configs) {
+    pblczero::Weights raw = MakeGenericT74Weights(cfg.channels, cfg.se_hidden);
+    EXPECT_NO_THROW(ValidateT74Weights(raw));
+    MultiHeadWeights folded(raw);
+    EXPECT_NO_THROW(ValidateFoldedT74Weights(folded));
+    const T74WeightBlob blob =
+        PrepareT74Weights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
+    EXPECT_EQ(blob.residual_channels, static_cast<uint32_t>(cfg.channels));
+    EXPECT_EQ(blob.se_hidden, static_cast<uint32_t>(cfg.se_hidden));
+    EXPECT_EQ(blob.policy_channels, 88u);
+    EXPECT_EQ(blob.value_channels, 16u);
+    EXPECT_EQ(blob.moves_channels, 16u);
+    EXPECT_EQ(blob.hidden_value_channels, 64u);
+    EXPECT_EQ(blob.hidden_moves_channels, 80u);
+    WeightsFile net = MakeValidFormatNet();
+    *net.mutable_weights() = raw;
+    OptionsDict vk_options;
+    vk_options.Set<int>("max_batch", 2);
+    vk_options.Set<int>("min_batch", 1);
+    vk_options.Set<int>("opt_batch", 1);
+    vk_options.Set<bool>("debug_checks", true);
+    RunGenericT74NetworkCheck(net, vk_options);
   }
 }
 

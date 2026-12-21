@@ -343,13 +343,13 @@ TEST(T1KernelInfoTest, MatchesShaderMetadata) {
   const ShaderInfo& qk = GetShaderInfo(KernelId::kAttnQkSoftmax);
   EXPECT_STREQ(qk.name, "attn_qk_softmax");
   EXPECT_EQ(qk.local_size_x, 128u);
-  EXPECT_EQ(qk.shared_bytes, 4096u);
+  EXPECT_EQ(qk.shared_bytes, 8192u);
   EXPECT_EQ(qk.binding_count, 3u);
   EXPECT_TRUE(qk.uses_subgroups);
   const ShaderInfo& av = GetShaderInfo(KernelId::kAttnAv);
   EXPECT_STREQ(av.name, "attn_av");
   EXPECT_EQ(av.local_size_x, 64u);
-  EXPECT_EQ(av.shared_bytes, 1024u);
+  EXPECT_EQ(av.shared_bytes, 8192u);
   EXPECT_EQ(av.binding_count, 3u);
   EXPECT_FALSE(av.uses_subgroups);
   const ShaderInfo& sm = GetShaderInfo(KernelId::kSoftmax64);
@@ -361,8 +361,8 @@ TEST(T1KernelInfoTest, MatchesShaderMetadata) {
   EXPECT_EQ(sizeof(InputPreprocessAttnPush), 8u);
   EXPECT_EQ(sizeof(InputGatingPush), 8u);
   EXPECT_EQ(sizeof(LayernormPush), 28u);
-  EXPECT_EQ(sizeof(AttnQkSoftmaxPush), 20u);
-  EXPECT_EQ(sizeof(AttnAvPush), 12u);
+  EXPECT_EQ(sizeof(AttnQkSoftmaxPush), 24u);
+  EXPECT_EQ(sizeof(AttnAvPush), 16u);
   EXPECT_EQ(sizeof(Softmax64Push), 4u);
 }
 
@@ -849,7 +849,7 @@ TEST(T1AttnAvTest, MatchesCpuAtBatches) {
     WriteVector(arena, t_qkv, PackHalves(qkv_h));
     std::array<BufferSlice, 3> bindings = {arena.Slice(t_p), arena.Slice(t_qkv),
                                            arena.Slice(t_o)};
-    AttnAvPush push{static_cast<uint32_t>(batch), heads, hd};
+    AttnAvPush push{static_cast<uint32_t>(batch), heads, hd, depth};
     runner.Run(KernelId::kAttnAv, static_cast<uint32_t>(batch * heads), 1, 1,
                &push, sizeof(push), bindings);
     const std::vector<float> out = DecodeHalves(ReadHalves(arena, t_o));
@@ -1308,8 +1308,8 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
   WriteVector(arena, t_x, pack(x));
   LayerArenas arenas{arena, arena, arena};
   const float alpha = static_cast<float>(std::pow(20.0, -0.25));
-  EncoderBlockLayer layer(tw, smol_global, channels, heads, depth, dff,
-                          smol_compress, smol_hidden, smol_outputs,
+  EncoderBlockLayer layer(tw, smol_global, channels, heads, depth, channels,
+                          dff, smol_compress, smol_hidden, smol_outputs,
                           ACTIVATION_SWISH, ACTIVATION_RELU_2, 1e-6f, alpha);
   runner.RunRecorded([&](CommandRecorder& rec) {
     layer.Eval(rec, arenas, batch, t_x, t_x1, t_work, t_work2, t_qkv, t_prob,
@@ -1510,6 +1510,208 @@ pblczero::Net MakeValidT1FormatNet() {
   return net;
 }
 
+std::vector<float> PatternT1Values(size_t count, uint64_t seed, float scale,
+                                   float offset = 0.0f) {
+  std::vector<float> values(count);
+  uint64_t state = seed;
+  for (size_t i = 0; i < count; ++i) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    const int r = static_cast<int>((state >> 33) % 2001ULL) - 1000;
+    values[i] = offset + scale * (static_cast<float>(r) / 1000.0f);
+  }
+  return values;
+}
+
+void SetT1LayerPattern(pblczero::Weights::Layer* layer, size_t count,
+                       uint64_t seed, float scale, float offset = 0.0f) {
+  SetLayerF32(layer, PatternT1Values(count, seed, scale, offset));
+}
+
+pblczero::Weights MakeGenericT1Weights(int depth) {
+  constexpr int embedding = 96;
+  constexpr int heads = 4;
+  const int d_model = heads * depth;
+  constexpr int dff = 32;
+  constexpr int smol_compress = 16;
+  constexpr int smol_hidden = 32;
+  constexpr int smol_outputs = 64;
+  constexpr int policy_embedding = 48;
+  constexpr int policy_d_model = 24;
+  constexpr int value_channels = 16;
+  constexpr int hidden_value = 24;
+  constexpr int moves_channels = 8;
+  constexpr int hidden_moves = 40;
+  pblczero::Weights weights;
+  SetT1LayerPattern(weights.mutable_ip_emb_w(),
+                    static_cast<size_t>(embedding) * (112 + 64), 0x101ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip_emb_b(), embedding, 0x102ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip_mult_gate(),
+                    static_cast<size_t>(64) * embedding, 0x103ULL, 0.05f, 0.5f);
+  SetT1LayerPattern(weights.mutable_ip_add_gate(),
+                    static_cast<size_t>(64) * embedding, 0x104ULL, 0.02f);
+  weights.set_headcount(heads);
+  for (int b = 0; b < 2; ++b) {
+    auto* enc = weights.add_encoder();
+    auto* mha = enc->mutable_mha();
+    const uint64_t base = 0x200ULL + b * 100ULL;
+    SetT1LayerPattern(mha->mutable_q_w(),
+                      static_cast<size_t>(d_model) * embedding, base + 1,
+                      0.02f);
+    SetT1LayerPattern(mha->mutable_q_b(), d_model, base + 2, 0.02f);
+    SetT1LayerPattern(mha->mutable_k_w(),
+                      static_cast<size_t>(d_model) * embedding, base + 3,
+                      0.02f);
+    SetT1LayerPattern(mha->mutable_k_b(), d_model, base + 4, 0.02f);
+    SetT1LayerPattern(mha->mutable_v_w(),
+                      static_cast<size_t>(d_model) * embedding, base + 5,
+                      0.02f);
+    SetT1LayerPattern(mha->mutable_v_b(), d_model, base + 6, 0.02f);
+    SetT1LayerPattern(mha->mutable_dense_w(),
+                      static_cast<size_t>(embedding) * d_model, base + 7,
+                      0.02f);
+    SetT1LayerPattern(mha->mutable_dense_b(), embedding, base + 8, 0.02f);
+    auto* smol = mha->mutable_smolgen();
+    SetT1LayerPattern(smol->mutable_compress(),
+                      static_cast<size_t>(smol_compress) * embedding, base + 9,
+                      0.02f);
+    SetT1LayerPattern(smol->mutable_dense1_w(),
+                      static_cast<size_t>(smol_hidden) * 64 * smol_compress,
+                      base + 10, 0.02f);
+    SetT1LayerPattern(smol->mutable_dense1_b(), smol_hidden, base + 11, 0.02f);
+    SetT1LayerPattern(smol->mutable_ln1_gammas(), smol_hidden, base + 12, 0.1f,
+                      1.0f);
+    SetT1LayerPattern(smol->mutable_ln1_betas(), smol_hidden, base + 13, 0.02f);
+    SetT1LayerPattern(smol->mutable_dense2_w(),
+                      static_cast<size_t>(smol_outputs) * smol_hidden,
+                      base + 14, 0.02f);
+    SetT1LayerPattern(smol->mutable_dense2_b(), smol_outputs, base + 15, 0.02f);
+    SetT1LayerPattern(smol->mutable_ln2_gammas(), smol_outputs, base + 16, 0.1f,
+                      1.0f);
+    SetT1LayerPattern(smol->mutable_ln2_betas(), smol_outputs, base + 17,
+                      0.02f);
+    SetT1LayerPattern(enc->mutable_ln1_gammas(), embedding, base + 18, 0.1f,
+                      1.0f);
+    SetT1LayerPattern(enc->mutable_ln1_betas(), embedding, base + 19, 0.02f);
+    auto* ffn = enc->mutable_ffn();
+    SetT1LayerPattern(ffn->mutable_dense1_w(),
+                      static_cast<size_t>(dff) * embedding, base + 20, 0.02f);
+    SetT1LayerPattern(ffn->mutable_dense1_b(), dff, base + 21, 0.02f);
+    SetT1LayerPattern(ffn->mutable_dense2_w(),
+                      static_cast<size_t>(embedding) * dff, base + 22, 0.02f);
+    SetT1LayerPattern(ffn->mutable_dense2_b(), embedding, base + 23, 0.02f);
+    SetT1LayerPattern(enc->mutable_ln2_gammas(), embedding, base + 24, 0.1f,
+                      1.0f);
+    SetT1LayerPattern(enc->mutable_ln2_betas(), embedding, base + 25, 0.02f);
+  }
+  SetT1LayerPattern(weights.mutable_smolgen_w(),
+                    static_cast<size_t>(64 * 64) * (smol_outputs / heads),
+                    0x301ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip_pol_w(),
+                    static_cast<size_t>(policy_embedding) * embedding, 0x302ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip_pol_b(), policy_embedding, 0x303ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip2_pol_w(),
+                    static_cast<size_t>(policy_d_model) * policy_embedding,
+                    0x304ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip2_pol_b(), policy_d_model, 0x305ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip3_pol_w(),
+                    static_cast<size_t>(policy_d_model) * policy_embedding,
+                    0x306ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip3_pol_b(), policy_d_model, 0x307ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip4_pol_w(), 4 * policy_d_model, 0x308ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip_val_w(),
+                    static_cast<size_t>(value_channels) * embedding, 0x401ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip_val_b(), value_channels, 0x402ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip1_val_w(),
+                    static_cast<size_t>(hidden_value) * value_channels * 64,
+                    0x403ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip1_val_b(), hidden_value, 0x404ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip2_val_w(), 3 * hidden_value, 0x405ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip2_val_b(), 3, 0x406ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip_mov_w(),
+                    static_cast<size_t>(moves_channels) * embedding, 0x501ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip_mov_b(), moves_channels, 0x502ULL,
+                    0.02f);
+  SetT1LayerPattern(weights.mutable_ip1_mov_w(),
+                    static_cast<size_t>(hidden_moves) * moves_channels * 64,
+                    0x503ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip1_mov_b(), hidden_moves, 0x504ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip2_mov_w(), hidden_moves, 0x505ULL, 0.02f);
+  SetT1LayerPattern(weights.mutable_ip2_mov_b(), 1, 0x506ULL, 0.02f);
+  return weights;
+}
+
+TEST(GenericT1NetworkTest, NonDefaultDimensionsComputeFinite) {
+  for (int depth : {16, 32, 64}) {
+    pblczero::Weights raw = MakeGenericT1Weights(depth);
+    EXPECT_NO_THROW(ValidateT1Weights(raw));
+    MultiHeadWeights folded(raw);
+    EXPECT_NO_THROW(ValidateFoldedT1Weights(folded));
+    const T1WeightBlob blob =
+        PrepareT1Weights(folded, (uint64_t{1} << 30) - 64, 64, true);
+    EXPECT_EQ(blob.embedding_channels, 96u);
+    EXPECT_EQ(blob.encoder_heads, 4u);
+    EXPECT_EQ(blob.encoder_depth, static_cast<uint32_t>(depth));
+    EXPECT_EQ(blob.encoder_d_model, static_cast<uint32_t>(4 * depth));
+    EXPECT_EQ(blob.encoder_dff, 32u);
+    EXPECT_EQ(blob.smolgen_compress, 16u);
+    EXPECT_EQ(blob.smolgen_hidden, 32u);
+    EXPECT_EQ(blob.smolgen_outputs, 64u);
+    EXPECT_EQ(blob.policy_embedding_channels, 48u);
+    EXPECT_EQ(blob.policy_d_model, 24u);
+    EXPECT_EQ(blob.value_channels, 16u);
+    EXPECT_EQ(blob.moves_channels, 8u);
+    EXPECT_EQ(blob.hidden_value_channels, 24u);
+    EXPECT_EQ(blob.hidden_moves_channels, 40u);
+    WeightsFile net = MakeValidT1FormatNet();
+    *net.mutable_weights() = raw;
+    OptionsDict vk_options;
+    vk_options.Set<int>("max_batch", 2);
+    vk_options.Set<int>("min_batch", 1);
+    vk_options.Set<int>("opt_batch", 1);
+    vk_options.Set<bool>("debug_checks", true);
+    auto vk = NetworkFactory::Get()->Create(
+        "vulkan-fp16", std::optional<WeightsFile>(net), vk_options);
+    ASSERT_NE(vk.get(), nullptr);
+    auto comp = vk->NewComputation();
+    for (int sample = 0; sample < 2; ++sample) {
+      InputPlanes planes(kInputPlanes);
+      uint64_t state = 0x9201ULL + sample * 97ULL;
+      for (auto& plane : planes) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        plane.mask = (state >> 7) & 0x00000000000000ffULL;
+        plane.value = (sample == 0) ? 1.0f : 0.5f;
+      }
+      comp->AddInput(std::move(planes));
+    }
+    comp->ComputeBlocking();
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(std::isfinite(comp->GetQVal(i)));
+      ASSERT_TRUE(std::isfinite(comp->GetDVal(i)));
+      ASSERT_TRUE(std::isfinite(comp->GetMVal(i)));
+      const double q = comp->GetQVal(i);
+      const double d = comp->GetDVal(i);
+      const double w = (1.0 - d + q) / 2.0;
+      const double l = (1.0 - d - q) / 2.0;
+      EXPECT_GE(w, -1e-3);
+      EXPECT_GE(l, -1e-3);
+      EXPECT_NEAR(w + d + l, 1.0, 1e-5);
+      for (int m = 0; m < kNumOutputPolicy; ++m) {
+        ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
+      }
+    }
+  }
+}
+
 TEST(T1LayerValidationTest, RejectsInvalidLayerArguments) {
   const Tensor dummy{0, 4096};
   EXPECT_THROW(InputPreprocessAttnLayer(160), Exception);
@@ -1520,8 +1722,10 @@ TEST(T1LayerValidationTest, RejectsInvalidLayerArguments) {
   EXPECT_THROW(LayernormLayer(dummy, dummy, dummy, 256, ACTIVATION_NONE, false,
                               true, 0.0f, 1.0f),
                Exception);
-  EXPECT_THROW(AttnQkSoftmaxLayer(8, 16, 128, true), Exception);
-  EXPECT_THROW(AttnAvLayer(8, 16, 128), Exception);
+  EXPECT_NO_THROW(AttnQkSoftmaxLayer(8, 16, 128, true));
+  EXPECT_NO_THROW(AttnAvLayer(8, 16, 128));
+  EXPECT_THROW(AttnQkSoftmaxLayer(8, 12, 96, true), Exception);
+  EXPECT_THROW(AttnAvLayer(8, 72, 576), Exception);
   EXPECT_THROW(GemmLayer(dummy, dummy, 250, 256, ACTIVATION_NONE), Exception);
 }
 
@@ -1675,8 +1879,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
       ValidateT1Weights(weights);
       FAIL() << "headcount 4 should be rejected";
     } catch (const Exception& e) {
-      EXPECT_NE(std::string(e.what()).find("T1 requires 8 attention heads"),
-                std::string::npos)
+      EXPECT_NE(std::string(e.what()).find("smolgen_w"), std::string::npos)
           << e.what();
     }
   }
@@ -1737,7 +1940,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
       ValidateT1Weights(weights);
       FAIL() << "wrong value channels should be rejected";
     } catch (const Exception& e) {
-      EXPECT_NE(std::string(e.what()).find("ip_val_b"), std::string::npos)
+      EXPECT_NE(std::string(e.what()).find("ip_val_w"), std::string::npos)
           << e.what();
     }
   }

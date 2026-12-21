@@ -20,53 +20,40 @@
 // (batch, head, query).
 //
 // Reads Q and K straight out of the fused QKV projection [NB][64][3*HD] fp16
-// produced by gemm_f16_tiled.comp with W = concat(q_w, k_w, v_w) [3*HD][K] and
-// bias q_b|k_b|v_b. No head-split transpose is needed because head slices are
-// strided reads.
+// produced by GEMM with W = concat(q_w, k_w, v_w) [3*HD][K] and bias
+// q_b|k_b|v_b. Head slices are strided reads. Runtime head depth D (multiple
+// of 8, 8..MAXD; MAXD=64) is passed in the push constants so one pipeline
+// serves any normal attention-body depth.
 //
-// There is no attention mask in lc0: dense 64x64 attention per head (proto has
-// no window/mask field; the "swa" in the T1 filename has no mask semantics).
-// A mask hook is marked below for reference. Mirrors CUDA
-// softmax_opt_64_kernel's fp16 logit overflow clamp (+/-131008) and smolgen
-// bias add; a NaN logit is mapped to -131008 before clamp so it behaves like a
-// masked entry instead of undefined clamp(NaN).
+// Mirrors CUDA softmax_opt_64_kernel's fp16 logit overflow clamp (+/-131008)
+// and smolgen bias add; a NaN logit maps to -131008 before clamp.
 //
-// Design (fits 32 KB shared): one workgroup per (batch, head) and tile of nsub
-// query rows (nsub = 128/SG). The workgroup cooperatively loads the whole K
-// head [64][D] fp16 into shared memory (64*D/2 uint = 4 KB at D=32) -> barrier()
-// -> each subgroup g owns query row s = WorkGroupID.y*nsub + g; each lane owns
-// 64/(2*SG) consecutive key PAIRS so the softmax output is written as fp16
-// pairs and read as fp16 by attn_av.comp. Global P layout: [NB*H][64][32] uint
-// (64 fp16 words per query row); bias layout is identical.
-// Barrier placement: load K -> barrier() -> read K for dots, write P (global).
-// K is not overwritten, so only ONE barrier is required (reached by dead
-// workgroups too; live check happens after it).
-//
-// Runtime parameters (push, 20 bytes): uint NB, H, HD, FLAGS; float SCALE;
-//   D is a compile-time define (32 for T1; must satisfy D%8==0, D<=64).
+// Shared K tile: 64 rows x (MAXD/2) uint words = 8192 B at MAXD=64.
+// Runtime parameters (push, 24 bytes): uint NB, H, HD, D, FLAGS; float SCALE.
 //   FLAGS bit0 = add smolgen bias (read bias binding; otherwise bind a dummy).
 //   Grid: x = NB*H, y = 64 / (128/SG) = SG/2 (4/8/16 for SG 8/16/32).
-//   Requires SG in {8,16,32} so 2*SG divides 64 (Wave64 npairs=0 is guarded).
+//   Requires SG in {8,16,32} so 2*SG divides 64.
 //
-// Build: glslc --target-env=vulkan1.3 -O -I . -DD=32 -o built/attn_qk_softmax.spv
+// Build: glslc --target-env=vulkan1.3 -O -I . -o built/attn_qk_softmax.spv
 //          attn_qk_softmax.comp
 #version 450
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #include "lc0_common.glsl"
 
-#ifndef D
-#define D 32
+#ifndef MAXD
+#define MAXD 64
 #endif
-#if ((D % 8) != 0) || (D < 8) || (D > 64)
-#error "D must be a multiple of 8 in [8, 64]"
+#if (MAXD % 8) != 0 || MAXD < 8
+#error "MAXD must be a positive multiple of 8"
 #endif
 
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
   uint NB;       // batch
-  uint H;        // heads (8)
-  uint HD;       // d_model = H * D (256)
+  uint H;        // heads
+  uint HD;       // d_model = H * D
+  uint D;        // head depth, multiple of 8 in [8, MAXD]
   uint FLAGS;    // bit0: add smolgen bias (fp16 buffer)
   float SCALE;   // 1 / sqrt(D)
 } pc;
@@ -75,7 +62,7 @@ layout(std430, set = 0, binding = 0) readonly buffer QKV  { uint qkv_el[]; };   
 layout(std430, set = 0, binding = 1) readonly buffer Bias { uint bias_el[]; };  // [NB*H][64][64] fp16
 layout(std430, set = 0, binding = 2) writeonly buffer P    { uint p_el[]; };    // [NB*H][64][64] fp16
 
-shared uint ksh[64][D / 2];     // the whole K for this (batch, head): 4 KB at D=32
+shared uint ksh[64][MAXD / 2];   // the whole K for this (batch, head)
 
 float safe_logit(float x) {
   if (isnan(x)) return -131008.0f;  // NaN -> masked entry
@@ -84,10 +71,11 @@ float safe_logit(float x) {
 
 void main() {
   const uint SG = gl_SubgroupSize;
-  // Wave64 would make npairs = 64 / (2 * 64) == 0 and read uninitialized
-  // scores. All invocations in a workgroup have the same subgroup size, so
-  // this early return is workgroup-uniform and safe before the barrier.
+  // All invocations in a workgroup have the same subgroup size, so this
+  // early return is workgroup-uniform and safe before the barrier.
   if (!((SG == 8u) || (SG == 16u) || (SG == 32u))) return;
+  const uint D = pc.D;
+  if (D == 0u || D > uint(MAXD) || (D & 7u) != 0u) return;  // uniform guard
   const uint lane = gl_SubgroupInvocationID;
   const uint sg = gl_SubgroupID;
   const uint nsub = gl_WorkGroupSize.x / SG;
@@ -107,9 +95,9 @@ void main() {
     const uint w = i - j * kwords;
     ksh[j][w] = live ? qkv_el[kBase + j * tokPitch + w] : 0u;
   }
-  barrier();                                    // (1) K tile visible to every subgroup
+  barrier();                                    // (1) K tile visible
 
-  const uint s = gl_WorkGroupID.y * nsub + sg;  // query row owned by this subgroup
+  const uint s = gl_WorkGroupID.y * nsub + sg;  // query row owned by subgroup
   if (!live || s >= 64u) return;                // after the barrier; no further barriers
 
   const uint qbase = (n * 64u + s) * tokPitch + ((h * D) >> 1);

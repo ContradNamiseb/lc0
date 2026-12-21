@@ -42,6 +42,7 @@ layout(push_constant) uniform PC {
   uint NB;
   uint H;
   uint HD;
+  uint DEPTH;   // head depth (must be 32 for attn_fused)
   uint FLAGS;   // bit0: add smolgen bias
   float SCALE;  // 1 / sqrt(32)
 } pc;
