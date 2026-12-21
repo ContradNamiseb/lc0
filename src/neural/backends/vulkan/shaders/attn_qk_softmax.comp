@@ -21,9 +21,12 @@
 //
 // Reads Q and K straight out of the fused QKV projection [NB][64][3*HD] fp16
 // produced by GEMM with W = concat(q_w, k_w, v_w) [3*HD][K] and bias
-// q_b|k_b|v_b. Head slices are strided reads. Runtime head depth D (multiple
-// of 8, 8..MAXD; MAXD=64) is passed in the push constants so one pipeline
-// serves any normal attention-body depth.
+// q_b|k_b|v_b. Head slices are strided reads.
+//
+// Runtime head depth D is any positive multiple of 8 (host validation caps it
+// at the Vulkan attention limit, e.g. 1024). D is processed in shared-memory
+// tiles of MAXD=64 dimensions so the workgroup footprint stays 8192 B and the
+// shader works on devices with the Vulkan-minimum 16 KiB shared memory.
 //
 // Mirrors CUDA softmax_opt_64_kernel's fp16 logit overflow clamp (+/-131008)
 // and smolgen bias add; a NaN logit maps to -131008 before clamp.
@@ -53,7 +56,7 @@ layout(push_constant) uniform PC {
   uint NB;       // batch
   uint H;        // heads
   uint HD;       // d_model = H * D
-  uint D;        // head depth, multiple of 8 in [8, MAXD]
+  uint D;        // head depth, multiple of 8
   uint FLAGS;    // bit0: add smolgen bias (fp16 buffer)
   float SCALE;   // 1 / sqrt(D)
 } pc;
@@ -62,7 +65,7 @@ layout(std430, set = 0, binding = 0) readonly buffer QKV  { uint qkv_el[]; };   
 layout(std430, set = 0, binding = 1) readonly buffer Bias { uint bias_el[]; };  // [NB*H][64][64] fp16
 layout(std430, set = 0, binding = 2) writeonly buffer P    { uint p_el[]; };    // [NB*H][64][64] fp16
 
-shared uint ksh[64][MAXD / 2];   // the whole K for this (batch, head)
+shared uint ksh[64][MAXD / 2];   // one D-chunk of K for this (batch, head)
 
 float safe_logit(float x) {
   if (isnan(x)) return -131008.0f;  // NaN -> masked entry
@@ -75,7 +78,7 @@ void main() {
   // early return is workgroup-uniform and safe before the barrier.
   if (!((SG == 8u) || (SG == 16u) || (SG == 32u))) return;
   const uint D = pc.D;
-  if (D == 0u || D > uint(MAXD) || (D & 7u) != 0u) return;  // uniform guard
+  if (D == 0u || (D & 7u) != 0u) return;  // uniform guard
   const uint lane = gl_SubgroupInvocationID;
   const uint sg = gl_SubgroupID;
   const uint nsub = gl_WorkGroupSize.x / SG;
@@ -84,64 +87,82 @@ void main() {
   const uint n = live ? bhn / pc.H : 0u;
   const uint h = live ? bhn - n * pc.H : 0u;
   const uint tokPitch = (3u * pc.HD) >> 1;      // fp16 words per token
-  const uint kBase = (n * 64u) * tokPitch + (pc.HD >> 1) + ((h * D) >> 1);
-
-  // Cooperative K load (64 rows x D/2 words), visible to all subgroups after
-  // the barrier.
-  const uint kwords = D >> 1;
-  const uint totalW = 64u * kwords;
-  for (uint i = gl_LocalInvocationIndex; i < totalW; i += gl_WorkGroupSize.x) {
-    const uint j = i / kwords;
-    const uint w = i - j * kwords;
-    ksh[j][w] = live ? qkv_el[kBase + j * tokPitch + w] : 0u;
-  }
-  barrier();                                    // (1) K tile visible
-
-  const uint s = gl_WorkGroupID.y * nsub + sg;  // query row owned by subgroup
-  if (!live || s >= 64u) return;                // after the barrier; no further barriers
-
-  const uint qbase = (n * 64u + s) * tokPitch + ((h * D) >> 1);
+  const uint headW = (h * D) >> 1;              // word offset of this head
+  const uint kBase =
+      (n * 64u) * tokPitch + (pc.HD >> 1) + headW;
+  const uint s = gl_WorkGroupID.y * nsub + sg;
+  const uint queryRowBase = (n * 64u + s) * tokPitch + headW;
   const uint npairs = 64u / (2u * SG);          // pairs of keys per lane (1..4)
   float sc[8];
+  for (uint i = 0u; i < 2u * npairs; ++i) sc[i] = 0.0f;
+
+  for (uint d0 = 0u; d0 < D; d0 += uint(MAXD)) {
+    const uint chunk = min(uint(MAXD), D - d0);
+    const uint kwords = chunk >> 1;
+    const uint totalW = 64u * kwords;
+    for (uint i = gl_LocalInvocationIndex; i < totalW;
+         i += gl_WorkGroupSize.x) {
+      const uint j = i / kwords;
+      const uint w = i - j * kwords;
+      ksh[j][w] =
+          live ? qkv_el[kBase + (d0 >> 1) + j * tokPitch + w] : 0u;
+    }
+    barrier();                                    // K chunk visible
+    if (live && s < 64u) {
+      const uint qbase = queryRowBase + (d0 >> 1);
+      for (uint kk = 0u; kk < npairs; ++kk) {
+        const uint j0 = (kk * SG + lane) * 2u;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (uint d8 = 0u; d8 < (chunk >> 3); ++d8) {
+          const uint qb = qbase + d8 * 4u;
+          const vec4 q0 =
+              vec4(unpackHalf2x16(qkv_el[qb]), unpackHalf2x16(qkv_el[qb + 1u]));
+          const vec4 q1 = vec4(unpackHalf2x16(qkv_el[qb + 2u]),
+                               unpackHalf2x16(qkv_el[qb + 3u]));
+          const uint k0b = d8 * 4u;
+          const vec4 k00 = vec4(unpackHalf2x16(ksh[j0][k0b]),
+                                unpackHalf2x16(ksh[j0][k0b + 1u]));
+          const vec4 k01 = vec4(unpackHalf2x16(ksh[j0][k0b + 2u]),
+                                unpackHalf2x16(ksh[j0][k0b + 3u]));
+          const vec4 k10 = vec4(unpackHalf2x16(ksh[j0 + 1u][k0b]),
+                                unpackHalf2x16(ksh[j0 + 1u][k0b + 1u]));
+          const vec4 k11 = vec4(unpackHalf2x16(ksh[j0 + 1u][k0b + 2u]),
+                                unpackHalf2x16(ksh[j0 + 1u][k0b + 3u]));
+          a0 += dot(q0, k00) + dot(q1, k01);
+          a1 += dot(q0, k10) + dot(q1, k11);
+        }
+        sc[2u * kk] += a0;
+        sc[2u * kk + 1u] += a1;
+      }
+    }
+    barrier();                                    // safe to overwrite K chunk
+  }
+
+  if (!live || s >= 64u) return;                 // after final barrier
+
   float mx = -1.0e38f;
-  for (uint kk = 0; kk < npairs; ++kk) {
-    const uint j0 = (kk * SG + lane) * 2u;      // even key index; j1 = j0 + 1
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-    for (uint d8 = 0; d8 < (D >> 3); ++d8) {
-      const uint qb = qbase + d8 * 4u;
-      const vec4 q0 = vec4(unpackHalf2x16(qkv_el[qb]), unpackHalf2x16(qkv_el[qb + 1u]));
-      const vec4 q1 = vec4(unpackHalf2x16(qkv_el[qb + 2u]), unpackHalf2x16(qkv_el[qb + 3u]));
-      const uint k0b = d8 * 4u;
-      const vec4 k00 = vec4(unpackHalf2x16(ksh[j0][k0b]), unpackHalf2x16(ksh[j0][k0b + 1u]));
-      const vec4 k01 = vec4(unpackHalf2x16(ksh[j0][k0b + 2u]), unpackHalf2x16(ksh[j0][k0b + 3u]));
-      const vec4 k10 = vec4(unpackHalf2x16(ksh[j0 + 1u][k0b]), unpackHalf2x16(ksh[j0 + 1u][k0b + 1u]));
-      const vec4 k11 = vec4(unpackHalf2x16(ksh[j0 + 1u][k0b + 2u]), unpackHalf2x16(ksh[j0 + 1u][k0b + 3u]));
-      a0 += dot(q0, k00) + dot(q1, k01);
-      a1 += dot(q0, k10) + dot(q1, k11);
+  for (uint i = 0u; i < 2u * npairs; ++i) {
+    float a = sc[i] * pc.SCALE;
+    if ((pc.FLAGS & 1u) != 0u) {                 // smolgen bias, fp16 pair
+      const uint kk = i >> 1u;
+      const uint j = (kk * SG + lane) * 2u + (i & 1u);
+      const uint b = (bhn * 64u + s) * 32u + (j >> 1u);
+      const vec2 bv = unpackHalf2x16(bias_el[b]);
+      a += ((j & 1u) != 0u) ? bv.y : bv.x;
     }
-    a0 *= pc.SCALE;
-    a1 *= pc.SCALE;
-    if ((pc.FLAGS & 1u) != 0u) {                // smolgen bias, fp16 pair
-      const vec2 bv = unpackHalf2x16(bias_el[(bhn * 64u + s) * 32u + (j0 >> 1)]);
-      a0 += bv.x;
-      a1 += bv.y;
-    }
-    // mask hook (unused by lc0): e.g. if (mask) a0 = -1.0e38f;
-    a0 = safe_logit(a0);
-    a1 = safe_logit(a1);
-    sc[2u * kk] = a0;
-    sc[2u * kk + 1u] = a1;
-    mx = max(mx, max(a0, a1));
+    a = safe_logit(a);
+    sc[i] = a;
+    mx = max(mx, a);
   }
   mx = subgroupMax(mx);
   float sum = 0.0f;
-  for (uint i = 0; i < 2u * npairs; ++i) {
+  for (uint i = 0u; i < 2u * npairs; ++i) {
     sc[i] = exp(sc[i] - mx);
     sum += sc[i];
   }
   sum = 1.0f / subgroupAdd(sum);
-  for (uint kk = 0; kk < npairs; ++kk) {
+  for (uint kk = 0u; kk < npairs; ++kk) {
     const uint j0 = (kk * SG + lane) * 2u;
     p_el[(bhn * 64u + s) * 32u + (j0 >> 1)] =
         packHalf2x16Clamped(vec2(sc[2u * kk] * sum, sc[2u * kk + 1u] * sum));

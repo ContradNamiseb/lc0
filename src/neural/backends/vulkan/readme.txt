@@ -51,15 +51,19 @@ Supported networks (LINEAR16 / fp16 weights only):
   of 8, >= 73; e.g. 80), value/moves channels (multiples of 8) and independent
   value/moves FC hidden sizes (multiples of 8).
 - T79 family (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_ATTENTION`, e.g.
-  791556/T79: C=192, attention policy embedding/DM=192): the same generalized
+  791556/T79: C=192, attention policy embedding/DM=192; T78 x5570: C=512,
+  20 blocks, policy encoder stack, 2 heads x depth 256): the same generalized
   SE residual tower, attention policy head with independent policy embedding
-  size and attention d_model (each positive multiple of 8), promotion logits
-  (ip4_pol_w [4][d_model]) and policy map; generalized value/moves heads.
+  size and attention d_model (each positive multiple of 8), optional policy
+  encoder stack (uniform d_model/DFF, heads dividing d_model into depth
+  multiples of 8 up to 1024, SELU FFN, LN eps 1e-6, alpha 1, no smolgen),
+  promotion logits (ip4_pol_w [4][d_model]) and policy map; generalized
+  value/moves heads.
 - T1 family (`NETWORK_ATTENTIONBODY_WITH_HEADFORMAT` + `INPUT_EMBEDDING_PE_MAP`
   + `POLICY_ATTENTION`, e.g. t1-256x10-distilled-swa-2432500): arbitrary
   embedding width (multiple of 8), arbitrary non-empty encoder stack with
   headcount dividing d_model into head depths that are multiples of 8 in
-  [8, 64] (reference: 8 heads, d_model=256, head depth 32), arbitrary DFF
+  [8, 1024] (reference: 8 heads, d_model=256, head depth 32), arbitrary DFF
   (multiple of 8), smolgen compress/hidden/outputs (multiples of 8, with
   outputs divisible by heads and outputs/heads a multiple of 8), Mish
   embedding/attention policy, RELU_2 FFN, SWISH smolgen chain, input gating,
@@ -77,13 +81,13 @@ Supported networks (LINEAR16 / fp16 weights only):
   default activation RELU (T74) or MISH (T79/T1); attention-policy requires
   MISH; attention-body requires PE_MAP input embedding, RELU_2 FFN and SWISH
   smolgen. Value classical, non-`"winner"` value heads, policy non-vanilla
-  heads, policy encoder stacks, missing moves-left, multi_stream, INT8/unknown
-  weight encodings, malformed/partial batch-norm tensors, non-finite or
-  post-fold out-of-FP16-range weights, and unsupported formats are rejected.
-  Factory checks happen before GPU work.
+  heads, T1 policy encoder stacks/smolgen policy encoders, missing moves-left,
+  multi_stream, INT8/unknown weight encodings, malformed/partial batch-norm
+  tensors, non-finite or post-fold out-of-FP16-range weights, and unsupported
+  formats are rejected. Factory checks happen before GPU work.
 - Shader limits (surfaced as clean validation errors): SE C <= 1024, SE K <=
-  128; attention head depth in [8, 64] and multiple of 8; all GEMM/conv widths
-  and hidden sizes positive multiples of 8; conv-policy channels >= 73;
+  128; attention head depth in [8, 1024] and multiple of 8; all GEMM/conv
+  widths and hidden sizes positive multiples of 8; conv-policy channels >= 73;
   encoder block dimensions uniform across the stack.
 
 Options (all options are read unconditionally and type-checked; defaults):
@@ -211,8 +215,10 @@ Precision/layout notes:
   `policy_attn_qk_f16`, single-pass `layernorm_f16`, fused `attn_fused` when
   head depth is 32 (zero [NB*H][64][64] DRAM buffer), and fused/dynamic SE
   unit kernels; replay cache and 2-slot pipelining remove per-batch
-  descriptor/command-record overhead. `attn_qk_softmax`/`attn_av` take runtime
-  head depth (multiple of 8 <= 64) for non-32-depth attention nets.
+  descriptor/command-record overhead. `attn_qk_softmax` tiles runtime head
+  depth (multiple of 8 <= 1024) through its 8 KiB shared K tile, and `attn_av`
+  tiles output depth in 32-channel workgroups (4 KiB shared V tile) for
+  arbitrary runtime depth (including T78 policy encoders at depth 256).
 - Extended parity (`vk_extended_check`, 33 cases) gates Q/D <= 2e-2, legal
   policy softmax <= 1e-2, top1_mismatch==0, finite/wdl_sum/legal and
   `!r.kl_negative` (`kl_neg==0`); worst raw_pol/M/KL divergence are reported
@@ -245,7 +251,7 @@ Build and tests:
   default-options B=1/2 (33 lines). The gtest suites also build synthetic
   non-default-dimension nets for all three families (e.g. T74 C=64/96/128 with
   SE K=16/64/72, T79 C=64/160/192 with SE K=16/24/40 and policy d_model 48,
-  T1 head depths 16/32/64 with embedding 96 != d_model, policy embedding 48 /
+  T1 head depths 16/32/64/128 with embedding 96 != d_model, policy embedding 48 /
   d_model 24, independent value/moves hidden sizes) and the generic SE unit
   kernel covers non-transposed/transposed layouts at arbitrary C/K;
   representative synthetic variants (T74 C=96/C128+K64, T79 C=160, T1 head

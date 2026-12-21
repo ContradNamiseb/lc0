@@ -262,6 +262,33 @@ class PromotionLogitsLayer {
   int dm_ = 0;
 };
 
+class PolicyEncoderBlockLayer {
+ public:
+  PolicyEncoderBlockLayer(const PolicyEncoderWeightTensors& weights,
+                          int embedding, int heads, int depth, int d_model,
+                          int dff, ActivationFunction ffn_activation,
+                          float ln_eps, float alpha, bool use_slm = false);
+  static constexpr uint32_t kDispatchCount = 8;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor x, Tensor x1, Tensor work, Tensor work2, Tensor qkv,
+            Tensor prob, uint32_t subgroup_size) const;
+
+ private:
+  GemmLayer qkv_;
+  AttnQkSoftmaxLayer attn_qk_;
+  AttnAvLayer attn_av_;
+  GemmLayer dense_;
+  LayernormLayer ln1_;
+  GemmLayer ffn1_;
+  GemmLayer ffn2_;
+  LayernormLayer ln2_;
+  int embedding_ = 0;
+  int heads_ = 0;
+  int depth_ = 0;
+  int d_model_ = 0;
+  int dff_ = 0;
+};
+
 class PolicyAttentionHeadLayer {
  public:
   PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q, GemmLayer k,
@@ -271,6 +298,12 @@ class PolicyAttentionHeadLayer {
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor embed, Tensor qk, Tensor logits, Tensor output,
             uint32_t subgroup_size, bool emit_barrier = true) const;
+  void EvalEmbed(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+                 Tensor input, Tensor embed, uint32_t subgroup_size) const;
+  void EvalAttention(CommandRecorder& recorder, const LayerArenas& arenas,
+                     int n, Tensor embed, Tensor qk, Tensor logits,
+                     Tensor output, uint32_t subgroup_size,
+                     bool emit_barrier = true) const;
 
  private:
   GemmLayer embed_;

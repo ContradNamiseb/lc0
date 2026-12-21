@@ -55,7 +55,7 @@ const ShaderInfo& GetShaderInfo(KernelId kernel) {
            true, false},
           {"attn_qk_softmax", kAttnQkSoftmaxSpv, std::size(kAttnQkSoftmaxSpv),
            128, 8192, 3, true, false},
-          {"attn_av", kAttnAvSpv, std::size(kAttnAvSpv), 64, 8192, 3, false,
+          {"attn_av", kAttnAvSpv, std::size(kAttnAvSpv), 64, 4096, 3, false,
            false},
           {"softmax64", kSoftmax64Spv, std::size(kSoftmax64Spv), 128, 0, 2,
            true, false},

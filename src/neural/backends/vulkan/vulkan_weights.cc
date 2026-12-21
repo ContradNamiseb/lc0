@@ -467,10 +467,6 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
     throw Exception(
         "Attention encoder body is not supported by the vulkan backend yet.");
   }
-  if (!weights.pol_encoder().empty()) {
-    throw Exception(
-        "Policy encoder stack is not supported by the vulkan backend yet.");
-  }
   if (weights.has_policy_heads()) {
     throw Exception(
         "Multi-head policy_heads is not supported by the vulkan backend yet.");
@@ -554,6 +550,96 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
                         CheckedMul(dm, policy_embedding));
   CheckExpectedInternal("ip4_pol_w", ip4_pol_w.elements, CheckedMul(4, dm));
 
+  if (!weights.pol_encoder().empty()) {
+    if (weights.pol_headcount() <= 0) {
+      throw Exception(Invalid("pol_encoder_head_count",
+                              "policy encoder head count must be positive"));
+    }
+    const uint64_t heads = static_cast<uint64_t>(weights.pol_headcount());
+    bool have_dims = false;
+    uint64_t encoder_d_model = 0;
+    uint64_t encoder_depth = 0;
+    uint64_t encoder_dff = 0;
+    for (size_t e = 0; e < weights.pol_encoder().size(); ++e) {
+      const auto& enc = weights.pol_encoder(e);
+      const auto& mha = enc.mha();
+      const auto& ffn = enc.ffn();
+      const std::string prefix = "pol_encoder[" + std::to_string(e) + "]";
+      if (mha.has_smolgen()) {
+        throw Exception(Invalid(prefix + ".mha.smolgen",
+                                "smolgen is not supported in policy encoders"));
+      }
+      if (mha.has_rpe_q() || mha.has_rpe_k() || mha.has_rpe_v()) {
+        throw Exception(Invalid(prefix + ".mha.rpe", "RPE is not supported"));
+      }
+      const auto require_meta = [&](const pblczero::Weights::Layer& layer,
+                                    const std::string& name) {
+        return CheckLayer(layer, name, true);
+      };
+      const auto check = [](const LayerMeta& meta, const std::string& name,
+                            uint64_t expected) {
+        CheckExpectedInternal(name, meta.elements, expected);
+      };
+      const LayerMeta q_b = require_meta(mha.q_b(), prefix + ".mha.q_b");
+      RequirePositiveMultipleOf8(prefix + ".mha.q_b", q_b.elements);
+      const uint64_t layer_d_model = q_b.elements;
+      const uint64_t layer_depth =
+          (layer_d_model % heads == 0) ? layer_d_model / heads : 0;
+      if (layer_depth == 0 || (layer_depth % 8) != 0 ||
+          layer_depth > kMaxAttentionDepth) {
+        throw Exception(Invalid(prefix + ".mha",
+                                "unsupported attention head depth " +
+                                    std::to_string(layer_depth) +
+                                    " (must be a multiple of 8 <= " +
+                                    std::to_string(kMaxAttentionDepth) + ")"));
+      }
+      check(require_meta(mha.q_w(), prefix + ".mha.q_w"), prefix + ".mha.q_w",
+            CheckedMul(layer_d_model, policy_embedding));
+      check(require_meta(mha.k_b(), prefix + ".mha.k_b"), prefix + ".mha.k_b",
+            layer_d_model);
+      check(require_meta(mha.k_w(), prefix + ".mha.k_w"), prefix + ".mha.k_w",
+            CheckedMul(layer_d_model, policy_embedding));
+      check(require_meta(mha.v_b(), prefix + ".mha.v_b"), prefix + ".mha.v_b",
+            layer_d_model);
+      check(require_meta(mha.v_w(), prefix + ".mha.v_w"), prefix + ".mha.v_w",
+            CheckedMul(layer_d_model, policy_embedding));
+      check(require_meta(mha.dense_w(), prefix + ".mha.dense_w"),
+            prefix + ".mha.dense_w",
+            CheckedMul(policy_embedding, layer_d_model));
+      check(require_meta(mha.dense_b(), prefix + ".mha.dense_b"),
+            prefix + ".mha.dense_b", policy_embedding);
+      check(require_meta(enc.ln1_gammas(), prefix + ".ln1_gammas"),
+            prefix + ".ln1_gammas", policy_embedding);
+      check(require_meta(enc.ln1_betas(), prefix + ".ln1_betas"),
+            prefix + ".ln1_betas", policy_embedding);
+      const LayerMeta dense1_b =
+          require_meta(ffn.dense1_b(), prefix + ".ffn.dense1_b");
+      RequirePositiveMultipleOf8(prefix + ".ffn.dense1_b", dense1_b.elements);
+      const uint64_t layer_dff = dense1_b.elements;
+      check(require_meta(ffn.dense1_w(), prefix + ".ffn.dense1_w"),
+            prefix + ".ffn.dense1_w", CheckedMul(layer_dff, policy_embedding));
+      check(require_meta(ffn.dense2_w(), prefix + ".ffn.dense2_w"),
+            prefix + ".ffn.dense2_w", CheckedMul(policy_embedding, layer_dff));
+      check(require_meta(ffn.dense2_b(), prefix + ".ffn.dense2_b"),
+            prefix + ".ffn.dense2_b", policy_embedding);
+      check(require_meta(enc.ln2_gammas(), prefix + ".ln2_gammas"),
+            prefix + ".ln2_gammas", policy_embedding);
+      check(require_meta(enc.ln2_betas(), prefix + ".ln2_betas"),
+            prefix + ".ln2_betas", policy_embedding);
+      if (!have_dims) {
+        have_dims = true;
+        encoder_d_model = layer_d_model;
+        encoder_depth = layer_depth;
+        encoder_dff = layer_dff;
+      } else if (layer_d_model != encoder_d_model ||
+                 layer_depth != encoder_depth || layer_dff != encoder_dff) {
+        throw Exception(Invalid(
+            prefix,
+            "all policy encoder layers must have identical dimensions"));
+      }
+    }
+  }
+
   const uint64_t value_channels =
       ValidateConvBlock(weights.value(), "value", channels, true);
   RequirePositiveMultipleOf8("value", value_channels);
@@ -606,9 +692,6 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
   }
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
-  if (!policy_head.pol_encoder.empty()) {
-    throw Exception(Invalid("policy", "policy encoders are not supported"));
-  }
   if (weights.input.biases.empty()) {
     throw Exception(Invalid("input", "missing folded input biases"));
   }
@@ -656,6 +739,90 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights) {
   CheckFoldedFloats("ip3_pol_w", policy_head.ip3_pol_w, true);
   CheckFoldedFloats("ip3_pol_b", policy_head.ip3_pol_b, false);
   CheckFoldedFloats("ip4_pol_w", policy_head.ip4_pol_w, true);
+
+  if (!policy_head.pol_encoder.empty()) {
+    if (policy_head.pol_encoder_head_count <= 0) {
+      throw Exception(Invalid("pol_encoder_head_count",
+                              "policy encoder head count must be positive"));
+    }
+    const uint64_t heads =
+        static_cast<uint64_t>(policy_head.pol_encoder_head_count);
+    bool have_dims = false;
+    uint64_t encoder_d_model = 0;
+    uint64_t encoder_depth = 0;
+    uint64_t encoder_dff = 0;
+    for (size_t e = 0; e < policy_head.pol_encoder.size(); ++e) {
+      const auto& layer = policy_head.pol_encoder[e];
+      const std::string prefix = "pol_encoder[" + std::to_string(e) + "]";
+      if (layer.mha.has_smolgen) {
+        throw Exception(Invalid(prefix + ".mha.smolgen",
+                                "smolgen is not supported in policy encoders"));
+      }
+      const auto check = [&](const std::string& name,
+                             const std::vector<float>& values,
+                             uint64_t expected, bool fp16_range) {
+        CheckExpectedInternal(name, values.size(), expected);
+        CheckFoldedFloats(name, values, fp16_range);
+      };
+      if (layer.mha.q_b.empty()) {
+        throw Exception(Invalid(prefix + ".mha.q_b", "missing folded biases"));
+      }
+      RequirePositiveMultipleOf8(prefix + ".mha.q_b", layer.mha.q_b.size());
+      const uint64_t layer_d_model = layer.mha.q_b.size();
+      const uint64_t layer_depth =
+          (layer_d_model % heads == 0) ? layer_d_model / heads : 0;
+      if (layer_depth == 0 || (layer_depth % 8) != 0 ||
+          layer_depth > kMaxAttentionDepth) {
+        throw Exception(Invalid(prefix + ".mha",
+                                "unsupported attention head depth " +
+                                    std::to_string(layer_depth) +
+                                    " (must be a multiple of 8 <= " +
+                                    std::to_string(kMaxAttentionDepth) + ")"));
+      }
+      check(prefix + ".mha.q_w", layer.mha.q_w,
+            CheckedMul(layer_d_model, policy_embedding), true);
+      check(prefix + ".mha.q_b", layer.mha.q_b, layer_d_model, false);
+      check(prefix + ".mha.k_w", layer.mha.k_w,
+            CheckedMul(layer_d_model, policy_embedding), true);
+      check(prefix + ".mha.k_b", layer.mha.k_b, layer_d_model, false);
+      check(prefix + ".mha.v_w", layer.mha.v_w,
+            CheckedMul(layer_d_model, policy_embedding), true);
+      check(prefix + ".mha.v_b", layer.mha.v_b, layer_d_model, false);
+      check(prefix + ".mha.dense_w", layer.mha.dense_w,
+            CheckedMul(policy_embedding, layer_d_model), true);
+      check(prefix + ".mha.dense_b", layer.mha.dense_b, policy_embedding,
+            false);
+      check(prefix + ".ln1_gammas", layer.ln1_gammas, policy_embedding, false);
+      check(prefix + ".ln1_betas", layer.ln1_betas, policy_embedding, false);
+      if (layer.ffn.dense1_b.empty()) {
+        throw Exception(
+            Invalid(prefix + ".ffn.dense1_b", "missing folded biases"));
+      }
+      RequirePositiveMultipleOf8(prefix + ".ffn.dense1_b",
+                                 layer.ffn.dense1_b.size());
+      const uint64_t layer_dff = layer.ffn.dense1_b.size();
+      check(prefix + ".ffn.dense1_w", layer.ffn.dense1_w,
+            CheckedMul(layer_dff, policy_embedding), true);
+      check(prefix + ".ffn.dense1_b", layer.ffn.dense1_b, layer_dff, false);
+      check(prefix + ".ffn.dense2_w", layer.ffn.dense2_w,
+            CheckedMul(policy_embedding, layer_dff), true);
+      check(prefix + ".ffn.dense2_b", layer.ffn.dense2_b, policy_embedding,
+            false);
+      check(prefix + ".ln2_gammas", layer.ln2_gammas, policy_embedding, false);
+      check(prefix + ".ln2_betas", layer.ln2_betas, policy_embedding, false);
+      if (!have_dims) {
+        have_dims = true;
+        encoder_d_model = layer_d_model;
+        encoder_depth = layer_depth;
+        encoder_dff = layer_dff;
+      } else if (layer_d_model != encoder_d_model ||
+                 layer_depth != encoder_depth || layer_dff != encoder_dff) {
+        throw Exception(Invalid(
+            prefix,
+            "all policy encoder layers must have identical dimensions"));
+      }
+    }
+  }
 
   const uint64_t value_channels = value_head.value.biases.size();
   RequirePositiveMultipleOf8("value", value_channels);
@@ -1722,6 +1889,48 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
   }
   tensors.policy_ppo_w = builder.AppendU32(PackF16Pairs(policy_head.ip4_pol_w));
   tensors.policy_idx = builder.AppendI32(BuildAttnPolicyIndex());
+
+  if (!policy_head.pol_encoder.empty()) {
+    const uint64_t heads =
+        static_cast<uint64_t>(policy_head.pol_encoder_head_count);
+    const uint64_t pe_d_model = policy_head.pol_encoder[0].mha.q_b.size();
+    const uint64_t pe_dff = policy_head.pol_encoder[0].ffn.dense1_b.size();
+    blob.policy_encoder_heads = static_cast<uint32_t>(heads);
+    blob.policy_encoder_depth = static_cast<uint32_t>(pe_d_model / heads);
+    blob.policy_encoder_d_model = static_cast<uint32_t>(pe_d_model);
+    blob.policy_encoder_dff = static_cast<uint32_t>(pe_dff);
+    tensors.policy_encoder.resize(policy_head.pol_encoder.size());
+    for (size_t e = 0; e < policy_head.pol_encoder.size(); ++e) {
+      const auto& layer = policy_head.pol_encoder[e];
+      PolicyEncoderWeightTensors& out = tensors.policy_encoder[e];
+      std::vector<float> qkv_w;
+      qkv_w.reserve(3 * layer.mha.q_w.size());
+      qkv_w.insert(qkv_w.end(), layer.mha.q_w.begin(), layer.mha.q_w.end());
+      qkv_w.insert(qkv_w.end(), layer.mha.k_w.begin(), layer.mha.k_w.end());
+      qkv_w.insert(qkv_w.end(), layer.mha.v_w.begin(), layer.mha.v_w.end());
+      out.qkv_w = builder.AppendU32(
+          PackGemmF16(qkv_w, 3 * pe_d_model, policy_embedding, transpose_gemm));
+      std::vector<float> qkv_b;
+      qkv_b.reserve(3 * layer.mha.q_b.size());
+      qkv_b.insert(qkv_b.end(), layer.mha.q_b.begin(), layer.mha.q_b.end());
+      qkv_b.insert(qkv_b.end(), layer.mha.k_b.begin(), layer.mha.k_b.end());
+      qkv_b.insert(qkv_b.end(), layer.mha.v_b.begin(), layer.mha.v_b.end());
+      out.qkv_b = builder.AppendF32(qkv_b, 3 * pe_d_model);
+      out.dense_w = builder.AppendU32(PackGemmF16(
+          layer.mha.dense_w, policy_embedding, pe_d_model, transpose_gemm));
+      out.dense_b = builder.AppendF32(layer.mha.dense_b, policy_embedding);
+      out.ln1_gamma = builder.AppendF32(layer.ln1_gammas, policy_embedding);
+      out.ln1_beta = builder.AppendF32(layer.ln1_betas, policy_embedding);
+      out.ffn1_w = builder.AppendU32(PackGemmF16(
+          layer.ffn.dense1_w, pe_dff, policy_embedding, transpose_gemm));
+      out.ffn1_b = builder.AppendF32(layer.ffn.dense1_b, pe_dff);
+      out.ffn2_w = builder.AppendU32(PackGemmF16(
+          layer.ffn.dense2_w, policy_embedding, pe_dff, transpose_gemm));
+      out.ffn2_b = builder.AppendF32(layer.ffn.dense2_b, policy_embedding);
+      out.ln2_gamma = builder.AppendF32(layer.ln2_gammas, policy_embedding);
+      out.ln2_beta = builder.AppendF32(layer.ln2_betas, policy_embedding);
+    }
+  }
 
   blob.value_channels = static_cast<uint32_t>(value_head.value.biases.size());
   if (value_head.value.weights.size() !=

@@ -483,11 +483,13 @@ void AttnAvLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                         static_cast<uint32_t>(channels_),
                         static_cast<uint32_t>(depth_)};
   const uint64_t bhn = CheckedMul(batch, static_cast<uint64_t>(heads_));
+  const uint32_t grid_y =
+      static_cast<uint32_t>(DivUp(static_cast<uint64_t>(depth_), 32u));
   const std::array<BufferSlice, 3> bindings = {
       arenas.activations.Slice(prob), arenas.activations.Slice(qkv),
       arenas.activations.Slice(output)};
-  recorder.Dispatch(KernelId::kAttnAv, static_cast<uint32_t>(bhn), 1, 1, push,
-                    bindings);
+  recorder.Dispatch(KernelId::kAttnAv, static_cast<uint32_t>(bhn), grid_y, 1,
+                    push, bindings);
 }
 
 void Softmax64Layer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
@@ -676,6 +678,54 @@ void PromotionLogitsLayer::Eval(CommandRecorder& recorder,
                     push, bindings);
 }
 
+PolicyEncoderBlockLayer::PolicyEncoderBlockLayer(
+    const PolicyEncoderWeightTensors& weights, int embedding, int heads,
+    int depth, int d_model, int dff, ActivationFunction ffn_activation,
+    float ln_eps, float alpha, bool use_slm)
+    : qkv_(weights.qkv_w, weights.qkv_b, embedding, 3 * d_model,
+           ACTIVATION_NONE, 0, 0, true, use_slm),
+      attn_qk_(heads, depth, d_model, /*has_bias=*/false),
+      attn_av_(heads, depth, d_model),
+      dense_(weights.dense_w, Tensor{}, d_model, embedding, ACTIVATION_NONE, 0,
+             0, false, use_slm),
+      ln1_(weights.dense_b, weights.ln1_gamma, weights.ln1_beta, embedding,
+           ACTIVATION_NONE, true, true, ln_eps, alpha, use_slm),
+      ffn1_(weights.ffn1_w, weights.ffn1_b, embedding, dff, ffn_activation, 0,
+            0, true, use_slm),
+      ffn2_(weights.ffn2_w, Tensor{}, dff, embedding, ACTIVATION_NONE, 0, 0,
+            false, use_slm),
+      ln2_(weights.ffn2_b, weights.ln2_gamma, weights.ln2_beta, embedding,
+           ACTIVATION_NONE, true, true, ln_eps, alpha, use_slm),
+      embedding_(embedding),
+      heads_(heads),
+      depth_(depth),
+      d_model_(d_model),
+      dff_(dff) {
+  if (embedding_ <= 0 || (embedding_ % 8) != 0 || heads_ <= 0 || depth_ <= 0 ||
+      depth_ > static_cast<int>(kMaxAttentionDepth) || (depth_ % 8) != 0 ||
+      d_model_ <= 0 || (d_model_ % 8) != 0 || d_model_ != heads_ * depth_ ||
+      dff_ <= 0 || (dff_ % 8) != 0) {
+    throw Exception("Unsupported Vulkan policy encoder dimensions.");
+  }
+}
+
+void PolicyEncoderBlockLayer::Eval(CommandRecorder& recorder,
+                                   const LayerArenas& arenas, int n, Tensor x,
+                                   Tensor x1, Tensor work, Tensor work2,
+                                   Tensor qkv, Tensor prob,
+                                   uint32_t subgroup_size) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const int tokens = static_cast<int>(CheckedMul(static_cast<uint64_t>(n), 64));
+  qkv_.Eval(recorder, arenas, tokens, x, qkv, subgroup_size);
+  attn_qk_.Eval(recorder, arenas, n, qkv, qkv, prob, subgroup_size);
+  attn_av_.Eval(recorder, arenas, n, prob, qkv, work2);
+  dense_.Eval(recorder, arenas, tokens, work2, work, subgroup_size);
+  ln1_.Eval(recorder, arenas, tokens, work, x, x1, subgroup_size);
+  ffn1_.Eval(recorder, arenas, tokens, x1, work, subgroup_size);
+  ffn2_.Eval(recorder, arenas, tokens, work, work2, subgroup_size);
+  ln2_.Eval(recorder, arenas, tokens, work2, x1, x, subgroup_size);
+}
+
 PolicyAttentionHeadLayer::PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q,
                                                    GemmLayer k, Tensor ppo,
                                                    PolicyMapLayer map, int dm,
@@ -695,16 +745,24 @@ PolicyAttentionHeadLayer::PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q,
   }
 }
 
-void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
-                                    const LayerArenas& arenas, int n,
-                                    Tensor input, Tensor embed, Tensor qk,
-                                    Tensor logits, Tensor output,
-                                    uint32_t subgroup_size,
-                                    bool emit_barrier) const {
+void PolicyAttentionHeadLayer::EvalEmbed(CommandRecorder& recorder,
+                                         const LayerArenas& arenas, int n,
+                                         Tensor input, Tensor embed,
+                                         uint32_t subgroup_size) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint64_t rows = CheckedMul(static_cast<uint64_t>(n), 64);
   embed_.Eval(recorder, arenas, static_cast<int>(rows), input, embed,
               subgroup_size);
+}
+
+void PolicyAttentionHeadLayer::EvalAttention(CommandRecorder& recorder,
+                                             const LayerArenas& arenas, int n,
+                                             Tensor embed, Tensor qk,
+                                             Tensor logits, Tensor output,
+                                             uint32_t subgroup_size,
+                                             bool emit_barrier) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const uint64_t rows = CheckedMul(static_cast<uint64_t>(n), 64);
   if (fused_qk_) {
     q_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
   } else {
@@ -718,6 +776,17 @@ void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
                  1.0f / std::sqrt(static_cast<float>(dm_)));
   promo_layer_.Eval(recorder, arenas, n, qk, ppo_, logits);
   map_.Eval(recorder, arenas, n, logits, output, emit_barrier);
+}
+
+void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
+                                    const LayerArenas& arenas, int n,
+                                    Tensor input, Tensor embed, Tensor qk,
+                                    Tensor logits, Tensor output,
+                                    uint32_t subgroup_size,
+                                    bool emit_barrier) const {
+  EvalEmbed(recorder, arenas, n, input, embed, subgroup_size);
+  EvalAttention(recorder, arenas, n, embed, qk, logits, output, subgroup_size,
+                emit_barrier);
 }
 
 HeadsLayer::HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm,

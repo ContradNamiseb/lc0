@@ -1040,7 +1040,7 @@ TEST(T79ValidatorTest, RejectsSmuggledFieldsAndAsymmetricBn) {
   {
     pblczero::Weights weights = MakeMinimalT79Weights();
     weights.add_pol_encoder();
-    expect_rejection(weights, "Policy encoder stack");
+    expect_rejection(weights, "pol_encoder_head_count");
   }
   {
     pblczero::Weights weights = MakeMinimalT79Weights();
@@ -1287,6 +1287,52 @@ pblczero::Weights MakeGenericT79Weights(int channels, int se_hidden) {
   return weights;
 }
 
+void AddT79PolicyEncoder(pblczero::Weights* weights, int policy_embedding,
+                         int heads, int depth, int dff, int layers = 1) {
+  const int d_model = heads * depth;
+  weights->set_pol_headcount(heads);
+  for (int l = 0; l < layers; ++l) {
+    auto* enc = weights->add_pol_encoder();
+    auto* mha = enc->mutable_mha();
+    const uint64_t base = 0x7d00ULL + static_cast<uint64_t>(l) * 100ULL;
+    SetT79LayerPattern(mha->mutable_q_w(),
+                       static_cast<size_t>(d_model) * policy_embedding,
+                       base + 1, 0.02f);
+    SetT79LayerPattern(mha->mutable_q_b(), d_model, base + 2, 0.02f);
+    SetT79LayerPattern(mha->mutable_k_w(),
+                       static_cast<size_t>(d_model) * policy_embedding,
+                       base + 3, 0.02f);
+    SetT79LayerPattern(mha->mutable_k_b(), d_model, base + 4, 0.02f);
+    SetT79LayerPattern(mha->mutable_v_w(),
+                       static_cast<size_t>(d_model) * policy_embedding,
+                       base + 5, 0.02f);
+    SetT79LayerPattern(mha->mutable_v_b(), d_model, base + 6, 0.02f);
+    SetT79LayerPattern(mha->mutable_dense_w(),
+                       static_cast<size_t>(policy_embedding) * d_model,
+                       base + 7, 0.02f);
+    SetT79LayerPattern(mha->mutable_dense_b(), policy_embedding, base + 8,
+                       0.02f);
+    SetT79LayerPattern(enc->mutable_ln1_gammas(), policy_embedding, base + 9,
+                       0.1f, 1.0f);
+    SetT79LayerPattern(enc->mutable_ln1_betas(), policy_embedding, base + 10,
+                       0.02f);
+    auto* ffn = enc->mutable_ffn();
+    SetT79LayerPattern(ffn->mutable_dense1_w(),
+                       static_cast<size_t>(dff) * policy_embedding, base + 11,
+                       0.02f);
+    SetT79LayerPattern(ffn->mutable_dense1_b(), dff, base + 12, 0.02f);
+    SetT79LayerPattern(ffn->mutable_dense2_w(),
+                       static_cast<size_t>(policy_embedding) * dff, base + 13,
+                       0.02f);
+    SetT79LayerPattern(ffn->mutable_dense2_b(), policy_embedding, base + 14,
+                       0.02f);
+    SetT79LayerPattern(enc->mutable_ln2_gammas(), policy_embedding, base + 15,
+                       0.1f, 1.0f);
+    SetT79LayerPattern(enc->mutable_ln2_betas(), policy_embedding, base + 16,
+                       0.02f);
+  }
+}
+
 TEST(GenericT79NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
   struct Config {
     int channels;
@@ -1345,6 +1391,110 @@ TEST(GenericT79NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
         ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
       }
     }
+  }
+}
+
+TEST(GenericT79NetworkTest, PoliciesWithPolicyEncodersValidatePackAndRun) {
+  pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+  AddT79PolicyEncoder(&raw, 72, 2, 256, 64, 2);
+  EXPECT_NO_THROW(ValidateT79Weights(raw));
+  MultiHeadWeights folded(raw);
+  EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
+  const T79WeightBlob blob =
+      PrepareT79Weights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
+  EXPECT_EQ(blob.policy_embedding_channels, 72u);
+  EXPECT_EQ(blob.policy_d_model, 48u);
+  EXPECT_EQ(blob.policy_encoder_heads, 2u);
+  EXPECT_EQ(blob.policy_encoder_depth, 256u);
+  EXPECT_EQ(blob.policy_encoder_d_model, 512u);
+  EXPECT_EQ(blob.policy_encoder_dff, 64u);
+  ASSERT_EQ(blob.tensors.policy_encoder.size(), 2u);
+  EXPECT_GT(blob.tensors.policy_encoder[0].qkv_w.bytes, 0u);
+  EXPECT_GT(blob.tensors.policy_encoder[1].qkv_w.bytes, 0u);
+
+  WeightsFile net = MakeValidT79FormatNet();
+  *net.mutable_weights() = raw;
+  OptionsDict vk_options;
+  vk_options.Set<int>("max_batch", 2);
+  vk_options.Set<int>("min_batch", 1);
+  vk_options.Set<int>("opt_batch", 1);
+  vk_options.Set<bool>("debug_checks", true);
+  auto vk = NetworkFactory::Get()->Create(
+      "vulkan-fp16", std::optional<WeightsFile>(net), vk_options);
+  ASSERT_NE(vk.get(), nullptr);
+  auto comp = vk->NewComputation();
+  for (int sample = 0; sample < 2; ++sample) {
+    InputPlanes planes(kInputPlanes);
+    uint64_t state = 0x9301ULL + sample * 97ULL;
+    for (auto& plane : planes) {
+      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+      plane.mask = (state >> 7) & 0x00000000000000ffULL;
+      plane.value = (sample == 0) ? 1.0f : 0.5f;
+    }
+    comp->AddInput(std::move(planes));
+  }
+  comp->ComputeBlocking();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(std::isfinite(comp->GetQVal(i)));
+    ASSERT_TRUE(std::isfinite(comp->GetDVal(i)));
+    ASSERT_TRUE(std::isfinite(comp->GetMVal(i)));
+    for (int m = 0; m < kNumOutputPolicy; ++m) {
+      ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
+    }
+  }
+}
+
+TEST(T79PolicyEncoderValidatorTest, RejectsMalformedPolicyEncoderFields) {
+  const auto expect_raw_reject = [](const pblczero::Weights& weights,
+                                    const std::string& needle) {
+    try {
+      ValidateT79Weights(weights);
+      FAIL() << "Expected rejection: " << needle;
+    } catch (const Exception& e) {
+      EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
+          << e.what();
+    }
+  };
+  {
+    pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+    AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
+    raw.set_pol_headcount(0);
+    expect_raw_reject(raw, "pol_encoder_head_count");
+  }
+  {
+    pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+    AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
+    raw.set_pol_headcount(3);
+    expect_raw_reject(raw, "attention head depth");
+  }
+  {
+    pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+    AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
+    raw.mutable_pol_encoder(0)->mutable_mha()->mutable_smolgen();
+    expect_raw_reject(raw, "smolgen");
+  }
+  {
+    pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+    AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
+    raw.mutable_pol_encoder(0)->mutable_mha()->mutable_q_w()->set_encoding(
+        static_cast<pblczero::Weights::Layer::Encoding>(5));
+    expect_raw_reject(raw, "INT8");
+  }
+  {
+    pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+    AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
+    MultiHeadWeights folded(raw);
+    EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
+    folded.policy_heads.at("vanilla").pol_encoder[0].mha.has_smolgen = true;
+    EXPECT_THROW(ValidateFoldedT79Weights(folded), Exception);
+  }
+  {
+    pblczero::Weights raw = MakeGenericT79Weights(64, 16);
+    AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
+    SetT79LayerPattern(raw.mutable_pol_encoder(0)->mutable_mha()->mutable_q_b(),
+                       504, 0x7d99ULL, 0.02f);
+    const MultiHeadWeights folded(raw);
+    EXPECT_THROW(ValidateFoldedT79Weights(folded), Exception);
   }
 }
 

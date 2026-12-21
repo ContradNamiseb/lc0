@@ -238,6 +238,10 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   int policy_channels = 0;
   int policy_embedding = 0;
   int policy_d_model = 0;
+  int policy_encoder_heads = 0;
+  int policy_encoder_depth = 0;
+  int policy_encoder_d_model = 0;
+  int policy_encoder_dff = 0;
   int encoder_heads = 0;
   int encoder_depth = 0;
   int encoder_d_model = 0;
@@ -282,6 +286,10 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     channels = static_cast<int>(t79_blob.residual_channels);
     policy_embedding = static_cast<int>(t79_blob.policy_embedding_channels);
     policy_d_model = static_cast<int>(t79_blob.policy_d_model);
+    policy_encoder_heads = static_cast<int>(t79_blob.policy_encoder_heads);
+    policy_encoder_depth = static_cast<int>(t79_blob.policy_encoder_depth);
+    policy_encoder_d_model = static_cast<int>(t79_blob.policy_encoder_d_model);
+    policy_encoder_dff = static_cast<int>(t79_blob.policy_encoder_dff);
     value_channels = static_cast<int>(t79_blob.value_channels);
     moves_channels = static_cast<int>(t79_blob.moves_channels);
     hidden_value = static_cast<int>(t79_blob.hidden_value_channels);
@@ -291,6 +299,11 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
         value_channels <= 0 || moves_channels <= 0 || hidden_value <= 0 ||
         hidden_moves <= 0) {
       throw Exception("Unsupported Vulkan attention-policy dimensions.");
+    }
+    if (!t79_weights_.policy_encoder.empty() &&
+        (policy_encoder_heads <= 0 || policy_encoder_depth <= 0 ||
+         policy_encoder_d_model <= 0 || policy_encoder_dff <= 0)) {
+      throw Exception("Unsupported Vulkan policy encoder dimensions.");
     }
   } else {
     blob = PrepareT74Weights(weights, max_range, context_->ArenaAlignment(),
@@ -352,6 +365,12 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       kernels.push_back(use_slm_gemm ? KernelId::kPolicyAttnQkF16
                                      : KernelId::kPolicyAttnQk);
       kernels.push_back(KernelId::kPromotionLogits);
+      if (!t79_weights_.policy_encoder.empty()) {
+        kernels.push_back(use_slm_gemm ? KernelId::kLayernormF16
+                                       : KernelId::kLayernorm);
+        kernels.push_back(KernelId::kAttnQkSoftmax);
+        kernels.push_back(KernelId::kAttnAv);
+      }
     }
   } else {
     kernels = {KernelId::kExpandPlanes, KernelId::kConv3x3Direct,
@@ -359,6 +378,11 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     if (attn_policy_) {
       kernels.push_back(KernelId::kPolicyAttnQk);
       kernels.push_back(KernelId::kPromotionLogits);
+      if (!t79_weights_.policy_encoder.empty()) {
+        kernels.push_back(KernelId::kLayernorm);
+        kernels.push_back(KernelId::kAttnQkSoftmax);
+        kernels.push_back(KernelId::kAttnAv);
+      }
     }
   }
   if (use_slm_gemm) {
@@ -486,6 +510,21 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
           row_bytes(1, CheckedMul(2, static_cast<uint64_t>(policy_d_model))));
       policy_logits_ =
           plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
+      if (!t79_weights_.policy_encoder.empty()) {
+        policy_encoder_x1_ =
+            plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
+        const uint64_t work_channels = static_cast<uint64_t>(
+            std::max(policy_embedding, policy_encoder_dff));
+        policy_encoder_work_ = plan(row_bytes(1, work_channels));
+        const uint64_t work2_channels = static_cast<uint64_t>(
+            std::max(policy_embedding, policy_encoder_d_model));
+        policy_encoder_work2_ = plan(row_bytes(1, work2_channels));
+        policy_encoder_qkv_ = plan(row_bytes(
+            1, CheckedMul(3, static_cast<uint64_t>(policy_encoder_d_model))));
+        policy_encoder_prob_ = plan(CheckedMul(
+            CheckedMul(batch, static_cast<uint64_t>(policy_encoder_heads)),
+            CheckedMul(64 * 64, sizeof(uint16_t))));
+      }
     }
   }
   const uint64_t activation_capacity = planner.Used();
@@ -594,6 +633,16 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer>(
           embed, q, k, policy_ppo_w, map, dm, use_slm_gemm, false);
     }
+    if (!t79_weights_.policy_encoder.empty()) {
+      policy_encoders_.reserve(t79_weights_.policy_encoder.size());
+      for (const PolicyEncoderWeightTensors& enc :
+           t79_weights_.policy_encoder) {
+        policy_encoders_.push_back(std::make_unique<PolicyEncoderBlockLayer>(
+            enc, policy_embedding, policy_encoder_heads, policy_encoder_depth,
+            policy_encoder_d_model, policy_encoder_dff, ACTIVATION_SELU, 1e-6f,
+            1.0f, use_slm_gemm));
+      }
+    }
   } else if (use_winograd_) {
     PolicyMapLayer policy_map(weights_.policy_idx, policy_channels * 64);
     wino_policy_head_ = std::make_unique<WinogradPolicyHeadLayer>(
@@ -672,6 +721,8 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
                           WinogradResidualBlockLayer::kDispatchCount +
                       (attn_policy_ ? PolicyAttentionHeadLayer::kDispatchCount
                                     : WinogradPolicyHeadLayer::kDispatchCount) +
+                      static_cast<uint32_t>(policy_encoders_.size()) *
+                          PolicyEncoderBlockLayer::kDispatchCount +
                       2 * FcHeadLayer::kDispatchCount +
                       HeadsLayer::kDispatchCount;
   } else {
@@ -681,6 +732,8 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
             ResidualBlockLayer::kDispatchCount +
         (attn_policy_ ? PolicyAttentionHeadLayer::kDispatchCount
                       : PolicyHeadLayer::kDispatchCount) +
+        static_cast<uint32_t>(policy_encoders_.size()) *
+            PolicyEncoderBlockLayer::kDispatchCount +
         2 * FcHeadLayer::kDispatchCount + HeadsLayer::kDispatchCount;
   }
 
@@ -831,6 +884,25 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
   Tensor cur = act_a_;
   Tensor alt = act_b_;
   const Tensor third = act_c_;
+  const auto eval_policy_attention = [&](Tensor residual_input) {
+    if (policy_encoders_.empty()) {
+      attn_policy_head_->Eval(recorder, arenas, batch, residual_input,
+                              policy_embed_, policy_qk_, policy_logits_,
+                              io->Policy(), subgroup_size_,
+                              /*emit_barrier=*/false);
+      return;
+    }
+    attn_policy_head_->EvalEmbed(recorder, arenas, batch, residual_input,
+                                 policy_embed_, subgroup_size_);
+    for (const auto& encoder : policy_encoders_) {
+      encoder->Eval(recorder, arenas, batch, policy_embed_, policy_encoder_x1_,
+                    policy_encoder_work_, policy_encoder_work2_,
+                    policy_encoder_qkv_, policy_encoder_prob_, subgroup_size_);
+    }
+    attn_policy_head_->EvalAttention(recorder, arenas, batch, policy_embed_,
+                                     policy_qk_, policy_logits_, io->Policy(),
+                                     subgroup_size_, /*emit_barrier=*/false);
+  };
   expand_->Eval(recorder, arenas, batch, io->Masks(), io->InputValues(), x_);
   if (use_winograd_) {
     wino_input_conv_->Eval(recorder, arenas, batch, x_, wino_v_, wino_m_, cur);
@@ -839,9 +911,7 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
       std::swap(cur, alt);
     }
     if (attn_policy_) {
-      attn_policy_head_->Eval(recorder, arenas, batch, cur, policy_embed_,
-                              policy_qk_, policy_logits_, io->Policy(),
-                              subgroup_size_, /*emit_barrier=*/false);
+      eval_policy_attention(cur);
     } else {
       wino_policy_head_->Eval(recorder, arenas, batch, wino_v_, wino_m_, alt,
                               io->Policy());
@@ -853,9 +923,7 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
       std::swap(cur, alt);
     }
     if (attn_policy_) {
-      attn_policy_head_->Eval(recorder, arenas, batch, cur, policy_embed_,
-                              policy_qk_, policy_logits_, io->Policy(),
-                              subgroup_size_, /*emit_barrier=*/false);
+      eval_policy_attention(cur);
     } else {
       policy_head_->Eval(recorder, arenas, batch, cur, alt, third, io->Policy(),
                          subgroup_size_);

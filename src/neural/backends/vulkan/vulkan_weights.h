@@ -31,7 +31,7 @@ namespace vulkan_backend {
 inline constexpr uint32_t kMaxSeChannels = 1024;
 inline constexpr uint32_t kMaxSeHidden = 128;
 inline constexpr uint32_t kMaxWinogradFusedSeHidden = 64;
-inline constexpr uint32_t kMaxAttentionDepth = 64;
+inline constexpr uint32_t kMaxAttentionDepth = 1024;
 
 // Strict A3/A4 weight validation on the raw protobuf message, before any
 // MultiHeadWeights folding or GPU allocation. Rejects INT8 (raw encoding 5),
@@ -95,6 +95,21 @@ struct T74WeightBlob {
   uint32_t se_hidden = 0;
 };
 
+struct PolicyEncoderWeightTensors {
+  Tensor qkv_w;
+  Tensor qkv_b;
+  Tensor dense_w;
+  Tensor dense_b;
+  Tensor ln1_gamma;
+  Tensor ln1_beta;
+  Tensor ffn1_w;
+  Tensor ffn1_b;
+  Tensor ffn2_w;
+  Tensor ffn2_b;
+  Tensor ln2_gamma;
+  Tensor ln2_beta;
+};
+
 struct T79WeightTensors {
   Tensor input_w;
   Tensor input_b;
@@ -109,6 +124,7 @@ struct T79WeightTensors {
   Tensor policy_qk_b;
   Tensor policy_ppo_w;
   Tensor policy_idx;
+  std::vector<PolicyEncoderWeightTensors> policy_encoder;
   Tensor value_w;
   Tensor value_b;
   Tensor ip1_val_w;
@@ -130,6 +146,10 @@ struct T79WeightBlob {
   uint32_t residual_channels = 0;
   uint32_t policy_embedding_channels = 0;
   uint32_t policy_d_model = 0;
+  uint32_t policy_encoder_heads = 0;
+  uint32_t policy_encoder_depth = 0;
+  uint32_t policy_encoder_d_model = 0;
+  uint32_t policy_encoder_dff = 0;
   uint32_t value_channels = 0;
   uint32_t moves_channels = 0;
   uint32_t hidden_value_channels = 0;
