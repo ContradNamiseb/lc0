@@ -1,0 +1,92 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "neural/network_legacy.h"
+#include "vulkan_buffer.h"
+
+namespace lczero {
+namespace vulkan_backend {
+
+// Strict A3/A4 weight validation on the raw protobuf message, before any
+// MultiHeadWeights folding or GPU allocation. Rejects INT8 (raw encoding 5),
+// unknown encodings, malformed dims/sizes, NaN/Inf weights/biases/scales,
+// zero/negative BN stddivs, and shapes that do not match the supported T74
+// LINEAR16 net. Throws lczero::Exception with a specific message.
+void ValidateT74Weights(const pblczero::Weights& weights);
+void ValidateExpectedElements(const std::string& name, int64_t got,
+                              int64_t expected);
+
+struct ResidualWeightTensors {
+  Tensor conv1_w;
+  Tensor conv1_b;
+  Tensor conv2_w;
+  Tensor conv2_b;
+  Tensor se_w1;
+  Tensor se_b1;
+  Tensor se_w2;
+  Tensor se_b2;
+};
+
+struct T74WeightTensors {
+  Tensor input_w;
+  Tensor input_b;
+  std::vector<ResidualWeightTensors> residual;
+  Tensor policy1_w;
+  Tensor policy1_b;
+  Tensor policy_w;
+  Tensor policy_b;
+  Tensor policy_idx;
+  Tensor value_w;
+  Tensor value_b;
+  Tensor ip1_val_w;
+  Tensor ip1_val_b;
+  Tensor ip2_val_w;
+  Tensor ip2_val_b;
+  Tensor moves_w;
+  Tensor moves_b;
+  Tensor ip1_mov_w;
+  Tensor ip1_mov_b;
+  Tensor ip2_mov_w;
+  Tensor ip2_mov_b;
+};
+
+struct T74WeightBlob {
+  T74WeightTensors tensors;
+  std::vector<std::byte> bytes;
+  uint64_t bytes_used = 0;
+  uint32_t policy_channels = 0;
+  uint32_t residual_channels = 0;
+  uint32_t value_channels = 0;
+  uint32_t moves_channels = 0;
+  uint32_t hidden_channels = 0;
+  uint32_t se_hidden = 0;
+};
+
+// Repacks/repairs the T74 weights into fp16 packed words and fp32 biases,
+// assigning 64-byte-aligned offsets through a BumpAllocator whose max_range is
+// capped at max_range (<1 GiB). bytes_used == blob.bytes.size() <= max_range.
+T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
+                                uint64_t max_range, uint64_t alignment = 64);
+
+}  // namespace vulkan_backend
+}  // namespace lczero

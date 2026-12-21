@@ -1,0 +1,91 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include <cstdint>
+
+namespace lczero {
+namespace vulkan_backend {
+
+// Push-constant blocks matching the GLSL shaders byte for byte. Static sizes
+// are checked in Dispatch against the reserved 64-byte push-constant range.
+
+struct ExpandPlanesPush {
+  uint32_t n;
+  uint32_t layout;
+  uint32_t cpad;
+};
+static_assert(sizeof(ExpandPlanesPush) == 12);
+
+struct GemmF16TiledPush {
+  uint32_t m;
+  uint32_t kpad;
+  uint32_t nlog;
+  uint32_t npad;
+  uint32_t act;
+  uint32_t flags;
+  uint32_t rows_per_w;
+  float out_scale;
+};
+static_assert(sizeof(GemmF16TiledPush) == 32);
+
+struct Conv3x3DirectPush {
+  uint32_t nb;
+  uint32_t cpad;
+  uint32_t nlog;
+  uint32_t npad;
+  uint32_t act;
+  uint32_t flags;
+};
+static_assert(sizeof(Conv3x3DirectPush) == 24);
+
+struct SeUnitPush {
+  uint32_t nb;
+  uint32_t c;
+  uint32_t sek;
+  uint32_t act;
+  uint32_t flags;
+};
+static_assert(sizeof(SeUnitPush) == 20);
+
+struct ResidualActPush {
+  uint32_t total;
+  uint32_t nrow;
+  uint32_t act;
+  uint32_t mode;
+};
+static_assert(sizeof(ResidualActPush) == 16);
+
+struct PolicyMapPush {
+  uint32_t n;
+  uint32_t used;
+  uint32_t in_f32;
+  uint32_t outsz;
+};
+static_assert(sizeof(PolicyMapPush) == 16);
+
+struct HeadsWdlMlhPush {
+  uint32_t nb;
+  uint32_t k;
+  uint32_t wdl_softmax;
+};
+static_assert(sizeof(HeadsWdlMlhPush) == 12);
+
+}  // namespace vulkan_backend
+}  // namespace lczero

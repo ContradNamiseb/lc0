@@ -1,0 +1,57 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "vulkan_pipeline.h"
+
+#include "shaders.h"
+
+namespace lczero {
+namespace vulkan_backend {
+
+namespace {
+
+template <size_t N>
+constexpr uint32_t ArrayWords(const uint32_t (&)[N]) {
+  return static_cast<uint32_t>(N);
+}
+
+}  // namespace
+
+const ShaderInfo& GetShaderInfo(KernelId kernel) {
+  static const ShaderInfo shaders[] = {
+      {"expand_planes", kExpandPlanesSpv, ArrayWords(kExpandPlanesSpv), 256, 0,
+       3},
+      {"conv3x3_direct", kConv3x3DirectSpv, ArrayWords(kConv3x3DirectSpv), 128,
+       18432, 5},
+      {"se_unit", kSeUnitSpv, ArrayWords(kSeUnitSpv), 128, 14336, 7},
+      {"gemm_f16_tiled", kGemmF16TiledSpv, ArrayWords(kGemmF16TiledSpv), 128,
+       18432, 5},
+      {"residual_act", kResidualActSpv, ArrayWords(kResidualActSpv), 256, 0, 4},
+      {"policy_map", kPolicyMapSpv, ArrayWords(kPolicyMapSpv), 256, 0, 3},
+      {"heads_wdl_mlh", kHeadsWdlMlhSpv, ArrayWords(kHeadsWdlMlhSpv), 128, 2048,
+       8},
+  };
+  const uint32_t index = static_cast<uint32_t>(kernel);
+  if (index >= static_cast<uint32_t>(KernelId::kCount)) {
+    throw Exception("Unknown Vulkan kernel id.");
+  }
+  return shaders[index];
+}
+
+}  // namespace vulkan_backend
+}  // namespace lczero

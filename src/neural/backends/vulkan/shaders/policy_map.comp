@@ -1,0 +1,80 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// (6) Policy map: convolution policy 73x8x8 (T74) or attention policy
+//     64x64 + 8x24 -> 1858 raw policy logits (fp32).
+//
+// Mirrors CUDA policyMap_kernel
+// (upstream 33195d50:src/neural/backends/cuda/common_kernels.cu:714-745) and DX
+// PolicyMap.hlsl:46-62: output[n][idx[e]] = input[n][e], e in [0, USED).
+//
+// Index conventions (host contract):
+//   * convolution policy (T74): the last conv produces 80 channels (73 used, 7
+//     zero padding) in NHWC [N][64][80] = N*5120 elements. The host widens
+//     kConvPolicyMap (src/neural/tables/policy_map.h, 73*64 shorts, C-major
+//     c*64+hw) to the 5120-entry HWC-ordered table exactly like CUDA
+//     PolicyMapLayer::LoadWeights (layers.cc:818-890):
+//       idx[hw*80 + c] = c < 73 ? kConvPolicyMap[c*64 + hw] : -1.
+//     With that table the input read is linear: elem = n*USED + e.
+//   * attention policy (T1/T79): input is the 4288-float vector from
+//     policy_attn_qk + promotion_logits; IN_F32=1, USED=4288.
+//   * policy softmax is NOT done here; lc0 hands raw logits to search which
+//     softmaxes over legal moves on the CPU.
+//
+// Runtime parameters: push { uint N; uint USED; uint IN_F32; uint OUTSZ; }
+// (16 bytes). IN_F32=1: input is float32 [N][USED]; 0: fp16 pairs [N][USED/2].
+// Output is always fp32 [N][OUTSZ] (1858).
+// Host requirements: IN_F32=0 requires USED even; USED multiple of 2 for the
+// pair input; out index table contains values in [-1, OUTSZ).
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
+//          -o built/policy_map.spv policy_map.comp
+#version 450
+#include "lc0_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+  uint N;
+  uint USED;    // 5120 for conv policy (80*64 padded), 4288 for attention
+  uint IN_F32;  // 1 fp32, 0 fp16 pairs
+  uint OUTSZ;   // 1858
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer In { uint in_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Idx { int idx_el[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { float out_el[]; };
+
+void main() {
+  if (pc.N == 0u || pc.USED == 0u || pc.OUTSZ == 0u) return;
+  const uint i = gl_GlobalInvocationID.x;
+  const uint n = i / pc.USED;
+  if (n >= pc.N) return;
+  const uint e = i - n * pc.USED;
+  const int j = idx_el[e];
+  if (j >= 0 && uint(j) < pc.OUTSZ) {
+    const uint elem = n * pc.USED + e;
+    float x;
+    if (pc.IN_F32 != 0u) {
+      x = uintBitsToFloat(in_el[elem]);
+    } else {
+      const vec2 h = unpackHalf2x16(in_el[elem >> 1]);
+      x = ((elem & 1u) != 0u) ? h.y : h.x;
+    }
+    out_el[n * pc.OUTSZ + uint(j)] = x;
+  }
+}

@@ -59,9 +59,9 @@ namespace {
 const std::uint32_t kWeightMagic = 0x1c0;
 
 std::string DecompressGzip(const std::string& filename) {
-  const int kStartingSize = 8 * 1024 * 1024;  // 8M
+  const int starting_size = 8 * 1024 * 1024;  // 8M
   std::string buffer;
-  buffer.resize(kStartingSize);
+  buffer.resize(starting_size);
   int bytes_read = 0;
 
   // Read whole file into a buffer.
@@ -86,16 +86,24 @@ std::string DecompressGzip(const std::string& filename) {
   if (!file) {
     throw Exception("Cannot process file " + filename);
   }
+  constexpr size_t max_decompressed_size = 256 * 1024 * 1024;
   while (true) {
     const int sz =
         gzread(file, &buffer[bytes_read], buffer.size() - bytes_read);
     if (sz < 0) {
       int errnum;
-      throw Exception(gzerror(file, &errnum));
+      const std::string error = gzerror(file, &errnum);
+      gzclose(file);
+      throw Exception(error);
     }
     if (sz == static_cast<int>(buffer.size()) - bytes_read) {
       bytes_read = buffer.size();
-      buffer.resize(buffer.size() * 2);
+      if (buffer.size() >= max_decompressed_size) {
+        gzclose(file);
+        throw Exception(
+            "Invalid weight file: decompressed size exceeds limit.");
+      }
+      buffer.resize(std::min(buffer.size() * 2, max_decompressed_size));
     } else {
       bytes_read += sz;
       buffer.resize(bytes_read);
@@ -108,53 +116,55 @@ std::string DecompressGzip(const std::string& filename) {
 }
 
 void FixOlderWeightsFile(WeightsFile* file) {
-  using nf = pblczero::NetworkFormat;
+  using NetworkFormat = pblczero::NetworkFormat;
   auto network_format = file->format().network_format().network();
   const auto has_network_format = file->format().has_network_format();
 
   auto* net = file->mutable_format()->mutable_network_format();
   if (!has_network_format) {
     // Older protobufs don't have format definition.
-    net->set_input(nf::INPUT_CLASSICAL_112_PLANE);
-    net->set_output(nf::OUTPUT_CLASSICAL);
-    net->set_network(nf::NETWORK_CLASSICAL_WITH_HEADFORMAT);
-    net->set_value(nf::VALUE_CLASSICAL);
-    net->set_policy(nf::POLICY_CLASSICAL);
-  } else if (network_format == nf::NETWORK_CLASSICAL) {
+    net->set_input(NetworkFormat::INPUT_CLASSICAL_112_PLANE);
+    net->set_output(NetworkFormat::OUTPUT_CLASSICAL);
+    net->set_network(NetworkFormat::NETWORK_CLASSICAL_WITH_HEADFORMAT);
+    net->set_value(NetworkFormat::VALUE_CLASSICAL);
+    net->set_policy(NetworkFormat::POLICY_CLASSICAL);
+  } else if (network_format == NetworkFormat::NETWORK_CLASSICAL) {
     // Populate policyFormat and valueFormat fields in old protobufs
     // without these fields.
-    net->set_network(nf::NETWORK_CLASSICAL_WITH_HEADFORMAT);
-    net->set_value(nf::VALUE_CLASSICAL);
-    net->set_policy(nf::POLICY_CLASSICAL);
-  } else if (network_format == nf::NETWORK_SE) {
-    net->set_network(nf::NETWORK_SE_WITH_HEADFORMAT);
-    net->set_value(nf::VALUE_CLASSICAL);
-    net->set_policy(nf::POLICY_CLASSICAL);
-  } else if (network_format == nf::NETWORK_SE_WITH_HEADFORMAT &&
+    net->set_network(NetworkFormat::NETWORK_CLASSICAL_WITH_HEADFORMAT);
+    net->set_value(NetworkFormat::VALUE_CLASSICAL);
+    net->set_policy(NetworkFormat::POLICY_CLASSICAL);
+  } else if (network_format == NetworkFormat::NETWORK_SE) {
+    net->set_network(NetworkFormat::NETWORK_SE_WITH_HEADFORMAT);
+    net->set_value(NetworkFormat::VALUE_CLASSICAL);
+    net->set_policy(NetworkFormat::POLICY_CLASSICAL);
+  } else if (network_format == NetworkFormat::NETWORK_SE_WITH_HEADFORMAT &&
              file->weights().encoder().size() > 0) {
     // Attention body network made with old protobuf.
     auto* net = file->mutable_format()->mutable_network_format();
-    net->set_network(nf::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT);
+    net->set_network(NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT);
     if (file->weights().has_smolgen_w()) {
       // Need to override activation defaults for smolgen.
-      net->set_ffn_activation(nf::ACTIVATION_RELU_2);
-      net->set_smolgen_activation(nf::ACTIVATION_SWISH);
+      net->set_ffn_activation(NetworkFormat::ACTIVATION_RELU_2);
+      net->set_smolgen_activation(NetworkFormat::ACTIVATION_SWISH);
     }
-  } else if (network_format == nf::NETWORK_AB_LEGACY_WITH_MULTIHEADFORMAT) {
-    net->set_network(nf::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT);
+  } else if (network_format ==
+             NetworkFormat::NETWORK_AB_LEGACY_WITH_MULTIHEADFORMAT) {
+    net->set_network(NetworkFormat::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT);
   }
 
   // Get updated network format.
   if (file->format().network_format().network() ==
-      nf::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT) {
+      NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT) {
     auto weights = file->weights();
     if (weights.has_policy_heads() && weights.has_value_heads()) {
       CERR << "Weights file has multihead format, updating format flag";
-      net->set_network(nf::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT);
-      net->set_input_embedding(nf::INPUT_EMBEDDING_PE_DENSE);
+      net->set_network(
+          NetworkFormat::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT);
+      net->set_input_embedding(NetworkFormat::INPUT_EMBEDDING_PE_DENSE);
     }
     if (!file->format().network_format().has_input_embedding()) {
-      net->set_input_embedding(nf::INPUT_EMBEDDING_PE_MAP);
+      net->set_input_embedding(NetworkFormat::INPUT_EMBEDDING_PE_MAP);
     }
   }
 }
@@ -314,7 +324,7 @@ std::optional<WeightsFile> LoadWeights(std::string_view location) {
 }
 
 std::string DiscoverWeightsFile() {
-  const int kMinFileSize = 500000;  // 500 KB
+  const int min_file_size = 500000;  // 500 KB
 
   std::vector<std::string> data_dirs = {CommandLine::BinaryDirectory()};
   const std::string user_data_path = GetUserDataDirectory();
@@ -327,12 +337,12 @@ std::string DiscoverWeightsFile() {
 
   for (const auto& dir : data_dirs) {
     // Open all files in <dir> amd <dir>/networks,
-    // ones which are >= kMinFileSize are candidates.
+    // ones which are >= min_file_size are candidates.
     std::vector<std::pair<time_t, std::string> > time_and_filename;
     for (const auto& path : {"", "/networks"}) {
       for (const auto& file : GetFileList(dir + path)) {
         const std::string filename = dir + path + "/" + file;
-        if (GetFileSize(filename) < kMinFileSize) continue;
+        if (GetFileSize(filename) < min_file_size) continue;
         time_and_filename.emplace_back(GetFileTime(filename), filename);
       }
     }

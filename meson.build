@@ -1257,6 +1257,41 @@ if get_option('gtest')
         dependencies: vk_common_test_deps
       ), args: '--gtest_output=xml:vk_common_test.xml', timeout: 90,
       suite: 'vulkan')
+
+    vk_t74_test_deps = [gtest, vulkan_header_dep]
+    if host_machine.system() != 'windows'
+      vk_t74_test_deps += vulkan_dl_dep
+    endif
+    test('VkT74',
+      executable('vk_t74_test',
+                 'src/neural/backends/vulkan/vk_t74_test.cc',
+                 'src/neural/network_legacy.cc',
+                 'src/utils/weights_adapter.cc',
+                 common_files,
+                 vulkan_backend_files,
+                 vulkan_shader_headers,
+        include_directories: includes,
+        dependencies: deps + vk_t74_test_deps
+      ), args: '--gtest_output=xml:vk_t74_test.xml', timeout: 600,
+      suite: 'vulkan')
+
+    if get_option('blas')
+      vk_extended_check_sources = [
+        'src/neural/backends/vulkan/vk_extended_check.cc',
+        'src/neural/network_legacy.cc',
+        'src/utils/weights_adapter.cc',
+        'src/utils/numa.cc',
+      ] + common_files + vulkan_backend_files + blas_files + shared_files + vulkan_shader_headers
+      if get_option('ispc') and ispc.found()
+        vk_extended_check_sources += iscp_gen.process('src/neural/backends/blas/winograd_transform.ispc')
+        vk_extended_check_sources += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
+        vk_extended_check_sources += iscp_gen.process('src/neural/backends/shared/activation.ispc')
+      endif
+      executable('vk_extended_check', vk_extended_check_sources,
+        include_directories: includes,
+        dependencies: deps + vulkan_header_dep
+      )
+    endif
   endif
 endif
 

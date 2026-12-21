@@ -1,0 +1,125 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "inputs_outputs.h"
+#include "layers.h"
+#include "neural/loader.h"
+#include "neural/network.h"
+
+namespace lczero {
+namespace vulkan_backend {
+
+class VulkanNetworkComputation;
+
+class VulkanNetwork : public Network {
+ public:
+  VulkanNetwork(const WeightsFile& file, const OptionsDict& options);
+  ~VulkanNetwork() override;
+  VulkanNetwork(const VulkanNetwork&) = delete;
+  VulkanNetwork& operator=(const VulkanNetwork&) = delete;
+
+  const NetworkCapabilities& GetCapabilities() const override {
+    return capabilities_;
+  }
+  std::unique_ptr<NetworkComputation> NewComputation() override;
+  bool IsCpu() const override { return false; }
+  int GetMiniBatchSize() const override { return opt_batch_size_; }
+  int GetThreads() const override { return 1; }
+  int GetPreferredBatchStep() const override;
+
+ private:
+  friend class VulkanNetworkComputation;
+
+  std::unique_lock<std::mutex> LockEval();
+  std::unique_ptr<InputsOutputs> GetInputsOutputs();
+  void ReleaseInputsOutputs(std::unique_ptr<InputsOutputs> resource);
+  void ForwardEval(CommandRecorder& recorder, InputsOutputs* io, int batch);
+  void FinishEval(InputsOutputs* io, int batch);
+
+  NetworkCapabilities capabilities_;
+  VulkanContext* context_ = nullptr;
+  std::unique_ptr<Arena> weights_arena_;
+  std::unique_ptr<Arena> activations_arena_;
+  T74WeightTensors weights_;
+  Tensor x_;
+  Tensor act_a_;
+  Tensor act_b_;
+  Tensor act_c_;
+  std::unique_ptr<ExpandPlanesLayer> expand_;
+  std::unique_ptr<Conv3x3Layer> input_conv_;
+  std::vector<std::unique_ptr<ResidualBlockLayer>> blocks_;
+  std::unique_ptr<PolicyHeadLayer> policy_head_;
+  std::unique_ptr<FcHeadLayer> value_head_;
+  std::unique_ptr<FcHeadLayer> moves_head_;
+  std::unique_ptr<HeadsLayer> heads_;
+  int max_batch_size_ = 0;
+  int min_batch_size_ = 0;
+  int opt_batch_size_ = 0;
+  bool wdl_ = false;
+  bool moves_left_ = false;
+  uint32_t subgroup_size_ = 32;
+  uint32_t required_subgroup_size_ = 0;
+  uint32_t dispatch_count_ = 0;
+  uint64_t timeout_ns_ = kDefaultWaitTimeoutNs;
+  bool debug_checks_ = false;
+  mutable std::mutex lock_;
+  mutable std::mutex inputs_outputs_lock_;
+  std::list<std::unique_ptr<InputsOutputs>> free_inputs_outputs_;
+};
+
+class VulkanNetworkComputation : public NetworkComputation {
+ public:
+  VulkanNetworkComputation(VulkanNetwork* network, bool wdl, bool moves_left);
+  ~VulkanNetworkComputation() override;
+  VulkanNetworkComputation(const VulkanNetworkComputation&) = delete;
+  VulkanNetworkComputation& operator=(const VulkanNetworkComputation&) = delete;
+
+  void AddInput(InputPlanes&& input) override;
+  void ComputeBlocking() override;
+  int GetBatchSize() const override { return batch_size_; }
+  float GetQVal(int sample) const override;
+  float GetDVal(int sample) const override;
+  float GetPVal(int sample, int move_id) const override;
+  float GetMVal(int sample) const override;
+
+ private:
+  std::unique_ptr<InputsOutputs> io_;
+  int batch_size_ = 0;
+  bool wdl_ = false;
+  bool moves_left_ = false;
+  VulkanNetwork* network_ = nullptr;
+};
+
+std::unique_ptr<Network> MakeVulkanNetworkFp16(
+    const std::optional<WeightsFile>& weights, const OptionsDict& options);
+std::unique_ptr<Network> MakeVulkanNetworkAuto(
+    const std::optional<WeightsFile>& weights, const OptionsDict& options);
+std::unique_ptr<Network> MakeVulkanInt8Reject(
+    const std::optional<WeightsFile>& weights, const OptionsDict& options);
+
+}  // namespace vulkan_backend
+}  // namespace lczero

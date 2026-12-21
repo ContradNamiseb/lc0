@@ -1,0 +1,286 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// (2) Tiled GEMM, fp16 storage / fp32 accumulate -- the performance kernel.
+//
+// C[M][N] = act(OUT_SCALE * A[M][K] * W[N][K]^T (+ bias[N]) (+ skip[M][N]))
+//
+// Layout (host contract, all "channel-last"):
+//   A      [M][KPAD] fp16, KPAD = K rounded up to a multiple of 8
+//   W      [NLOG][KPAD] fp16, lc0-native order W[out][in] (K contiguous), zero
+//          padded columns/rows (NLOG = ceil8(N) >= N)
+//   bias   [NLOG] fp32 (host converts fp16 weights once at load)
+//   skip,C [M][NPAD] fp16 pairs (or fp32 bits when FLAGS bit2), NPAD >= NLOG
+//          and a multiple of 8
+//   OUT_SCALE multiplies the accumulator before bias/skip/activation.
+//
+// Work decomposition ("lanes along K"):
+//   workgroup = 128 invocations = nsub = 128/SG subgroups; it computes rows
+//   [m0, m0+TM) x the nsub*TN columns it owns; one subgroup owns TN=8 adjacent
+//   columns. Inside a subgroup lane l owns K slice [kb+8l, kb+8l+8): each
+//   load is one 16-byte uvec4 fetch (4 uint words = 8 fp16 values) and the
+//   subgroup reads 512 contiguous bytes. TM*TN accumulators live in scalar
+//   registers (loops are explicitly unrolled so no Function-memory arrays are
+//   generated); partials are combined once at the end (REDUCE_MODE 1: one
+//   shared-memory transpose round; 0: subgroupAdd).
+//   Shared memory (REDUCE_MODE=1): part[128][32] + redv[128][4] = 18432 B.
+//   Grid: x = ceil(M/TM), y = ceil(NLOG / ((128/SG)*TN)); with required SG=32,
+//   TN=8 -> 32 columns per workgroup. ROWS_PER_W: 0 = one W for all rows; else
+//   W is [M/ROWS_PER_W][NLOG][KPAD].
+//   TM/TN are compile-time structural defines (this build: TM=2, TN=8).
+//
+// Runtime parameters (push, 32 bytes):
+//   uint M, KPAD, NLOG, NPAD, ACT, FLAGS, ROWS_PER_W; float OUT_SCALE;
+//   FLAGS bit0 bias, bit1 skip (fp16 pairs), bit2 fp32 output.
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -DTM=2 -DTN=8 -DREDUCE_MODE=1
+//          -o built/gemm_f16_tiled.spv gemm_f16_tiled.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "lc0_common.glsl"
+
+#ifndef TM
+#define TM 2
+#endif
+#ifndef TN
+#define TN 8
+#endif
+#ifndef REDUCE_MODE
+#define REDUCE_MODE 1
+#endif
+#if TM != 2
+#error "gemm_f16_tiled explicitly unrolled variant requires TM=2"
+#endif
+#if TN != 8
+#error "gemm_f16_tiled explicitly unrolled variant requires TN=8"
+#endif
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint M;
+  uint KPAD;
+  uint NLOG;
+  uint NPAD;
+  uint ACT;
+  uint FLAGS;
+  uint ROWS_PER_W;
+  float OUT_SCALE;
+} pc;
+
+// uvec4 loads require 16-byte alignment: row pitch KPAD/2 words is always a
+// multiple of 4 because KPAD is a multiple of 8.
+layout(std430, set = 0, binding = 0) readonly buffer A { uvec4 a_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { uvec4 w_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Bias { float bias_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Skip { uint skip_el[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { uint c_el[]; };
+
+#if REDUCE_MODE == 1
+shared float part[128][32];
+shared float redv[128][4];
+#endif
+
+#define UPDATE_TN(IDX, AC0, AC1) \
+  { \
+    const uint n_ = n0 + uint(IDX); \
+    vec4 b0_ = vec4(0.0f, 0.0f, 0.0f, 0.0f); \
+    vec4 b1_ = vec4(0.0f, 0.0f, 0.0f, 0.0f); \
+    if (n_ < nlog && kvalid) { \
+      const uvec4 wv_ = w_el[wbase_vec + n_ * kw + ks]; \
+      b0_ = vec4(unpackHalf2x16(wv_.x), unpackHalf2x16(wv_.y)); \
+      b1_ = vec4(unpackHalf2x16(wv_.z), unpackHalf2x16(wv_.w)); \
+    } \
+    AC0 += dot(a00, b0_) + dot(a01, b1_); \
+    AC1 += dot(a10, b0_) + dot(a11, b1_); \
+  }
+
+void main() {
+  const uint M = pc.M;
+  const uint nlog = pc.NLOG;
+  if (M == 0u || nlog == 0u) return;
+  const uint SG = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint nsub = gl_WorkGroupSize.x / SG;
+  const uint tid = sg * SG + lane;
+  const uint NC = nsub * 8u;
+  const uint m0 = gl_WorkGroupID.x * 2u;
+  const uint n0 = gl_WorkGroupID.y * NC + sg * 8u;
+  const uint kw = pc.KPAD >> 3;  // uvec4 slices (8 half values) per row
+  const uint rows_per_w = pc.ROWS_PER_W;
+  const uint safe_rows = max(rows_per_w, 1u);
+  const uint wbase_vec =
+      (rows_per_w == 0u) ? 0u : (m0 / safe_rows) * nlog * kw;
+
+  float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
+  float acc04 = 0.0f, acc05 = 0.0f, acc06 = 0.0f, acc07 = 0.0f;
+  float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
+  float acc14 = 0.0f, acc15 = 0.0f, acc16 = 0.0f, acc17 = 0.0f;
+  const uint row0 = m0;
+  const uint row1 = m0 + 1u;
+
+  for (uint kb = 0; kb < pc.KPAD; kb += SG * 8u) {
+    const uint ks = kb / 8u + lane;
+    const bool kvalid = ks < kw;
+    uvec4 ar0 = uvec4(0u, 0u, 0u, 0u);
+    uvec4 ar1 = uvec4(0u, 0u, 0u, 0u);
+    if (row0 < M && kvalid) ar0 = a_el[row0 * kw + ks];
+    if (row1 < M && kvalid) ar1 = a_el[row1 * kw + ks];
+    const vec4 a00 = vec4(unpackHalf2x16(ar0.x), unpackHalf2x16(ar0.y));
+    const vec4 a01 = vec4(unpackHalf2x16(ar0.z), unpackHalf2x16(ar0.w));
+    const vec4 a10 = vec4(unpackHalf2x16(ar1.x), unpackHalf2x16(ar1.y));
+    const vec4 a11 = vec4(unpackHalf2x16(ar1.z), unpackHalf2x16(ar1.w));
+    UPDATE_TN(0u, acc00, acc10)
+    UPDATE_TN(1u, acc01, acc11)
+    UPDATE_TN(2u, acc02, acc12)
+    UPDATE_TN(3u, acc03, acc13)
+    UPDATE_TN(4u, acc04, acc14)
+    UPDATE_TN(5u, acc05, acc15)
+    UPDATE_TN(6u, acc06, acc16)
+    UPDATE_TN(7u, acc07, acc17)
+  }
+
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+  float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+  bool store = false;
+  uint row = 0;
+  uint nc0 = 0;
+#if REDUCE_MODE == 1
+  part[tid][0] = acc00;
+  part[tid][1] = acc01;
+  part[tid][2] = acc02;
+  part[tid][3] = acc03;
+  part[tid][4] = acc04;
+  part[tid][5] = acc05;
+  part[tid][6] = acc06;
+  part[tid][7] = acc07;
+  part[tid][8] = acc10;
+  part[tid][9] = acc11;
+  part[tid][10] = acc12;
+  part[tid][11] = acc13;
+  part[tid][12] = acc14;
+  part[tid][13] = acc15;
+  part[tid][14] = acc16;
+  part[tid][15] = acc17;
+  barrier();
+  const uint sgBase = sg * SG;
+  for (uint i = lane; i < 16u; i += SG) {
+    float s = 0.0f;
+    for (uint j = 0; j < SG; ++j) s += part[sgBase + j][i];
+    redv[tid][i / SG] = s;
+  }
+  barrier();
+  if (lane < 2u) {
+    store = true;
+    row = m0 + lane;
+    nc0 = n0;
+    const uint i0 = lane * 8u;
+    v0 = redv[sgBase + (i0 % SG)][i0 / SG];
+    v1 = redv[sgBase + ((i0 + 1u) % SG)][(i0 + 1u) / SG];
+    v2 = redv[sgBase + ((i0 + 2u) % SG)][(i0 + 2u) / SG];
+    v3 = redv[sgBase + ((i0 + 3u) % SG)][(i0 + 3u) / SG];
+    v4 = redv[sgBase + ((i0 + 4u) % SG)][(i0 + 4u) / SG];
+    v5 = redv[sgBase + ((i0 + 5u) % SG)][(i0 + 5u) / SG];
+    v6 = redv[sgBase + ((i0 + 6u) % SG)][(i0 + 6u) / SG];
+    v7 = redv[sgBase + ((i0 + 7u) % SG)][(i0 + 7u) / SG];
+  }
+#else
+  acc00 = subgroupAdd(acc00);
+  acc01 = subgroupAdd(acc01);
+  acc02 = subgroupAdd(acc02);
+  acc03 = subgroupAdd(acc03);
+  acc04 = subgroupAdd(acc04);
+  acc05 = subgroupAdd(acc05);
+  acc06 = subgroupAdd(acc06);
+  acc07 = subgroupAdd(acc07);
+  acc10 = subgroupAdd(acc10);
+  acc11 = subgroupAdd(acc11);
+  acc12 = subgroupAdd(acc12);
+  acc13 = subgroupAdd(acc13);
+  acc14 = subgroupAdd(acc14);
+  acc15 = subgroupAdd(acc15);
+  acc16 = subgroupAdd(acc16);
+  acc17 = subgroupAdd(acc17);
+  if (lane == 0u) {
+    store = true;
+    row = m0;
+    nc0 = n0;
+    v0 = acc00;
+    v1 = acc01;
+    v2 = acc02;
+    v3 = acc03;
+    v4 = acc04;
+    v5 = acc05;
+    v6 = acc06;
+    v7 = acc07;
+  } else if (lane == 1u) {
+    store = true;
+    row = m0 + 1u;
+    nc0 = n0;
+    v0 = acc10;
+    v1 = acc11;
+    v2 = acc12;
+    v3 = acc13;
+    v4 = acc14;
+    v5 = acc15;
+    v6 = acc16;
+    v7 = acc17;
+  }
+#endif
+
+  if (store && row < M && nc0 < nlog) {
+    const uint flags = pc.FLAGS;
+    const uint act = pc.ACT;
+#define EPI(COL, VAL) \
+  { \
+    float x_ = VAL * pc.OUT_SCALE; \
+    if ((flags & 1u) != 0u) x_ += bias_el[nc0 + uint(COL)]; \
+    if ((flags & 2u) != 0u) { \
+      const vec2 s_ = unpackHalf2x16( \
+          skip_el[row * (pc.NPAD >> 1) + ((nc0 + uint(COL)) >> 1)]); \
+      x_ += (((nc0 + uint(COL)) & 1u) != 0u) ? s_.y : s_.x; \
+    } \
+    VAL = activate(x_, act); \
+  }
+    EPI(0u, v0)
+    EPI(1u, v1)
+    EPI(2u, v2)
+    EPI(3u, v3)
+    EPI(4u, v4)
+    EPI(5u, v5)
+    EPI(6u, v6)
+    EPI(7u, v7)
+    if ((flags & 4u) != 0u) {
+      c_el[row * pc.NPAD + nc0 + 0u] = floatBitsToUint(v0);
+      c_el[row * pc.NPAD + nc0 + 1u] = floatBitsToUint(v1);
+      c_el[row * pc.NPAD + nc0 + 2u] = floatBitsToUint(v2);
+      c_el[row * pc.NPAD + nc0 + 3u] = floatBitsToUint(v3);
+      c_el[row * pc.NPAD + nc0 + 4u] = floatBitsToUint(v4);
+      c_el[row * pc.NPAD + nc0 + 5u] = floatBitsToUint(v5);
+      c_el[row * pc.NPAD + nc0 + 6u] = floatBitsToUint(v6);
+      c_el[row * pc.NPAD + nc0 + 7u] = floatBitsToUint(v7);
+    } else {
+      const uint dst = row * (pc.NPAD >> 1) + (nc0 >> 1);
+      c_el[dst + 0u] = packHalf2x16Clamped(vec2(v0, v1));
+      c_el[dst + 1u] = packHalf2x16Clamped(vec2(v2, v3));
+      c_el[dst + 2u] = packHalf2x16Clamped(vec2(v4, v5));
+      c_el[dst + 3u] = packHalf2x16Clamped(vec2(v6, v7));
+    }
+  }
+}

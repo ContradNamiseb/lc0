@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'src/neural/backends/vulkan/**'
+      - 'src/neural/loader.cc'
       - 'scripts/spv_header.py'
       - 'meson.build'
       - 'meson_options.txt'
@@ -12,6 +13,7 @@ on:
   pull_request:
     paths:
       - 'src/neural/backends/vulkan/**'
+      - 'src/neural/loader.cc'
       - 'scripts/spv_header.py'
       - 'meson.build'
       - 'meson_options.txt'
@@ -66,7 +68,7 @@ jobs:
             -Dvulkan=true -Dgtest=true -Dnative_arch=false
 
       - name: Build
-        run: ninja -C build lc0 vk_common_test
+        run: ninja -C build lc0 vk_common_test vk_t74_test vk_extended_check
 
       - name: Validate SPIR-V shaders
         run: |
@@ -81,11 +83,16 @@ jobs:
           set -o pipefail
           vulkaninfo --summary
           ./build/vk_common_test 2>&1 | tee vk_common_test.log
-          if grep -Eq 'Validation Error|VUID-' vk_common_test.log; then
+          ./build/vk_t74_test 2>&1 | tee vk_t74_test.log
+          if grep -Eq 'Validation Error|VUID-' vk_common_test.log vk_t74_test.log; then
             echo "Vulkan validation errors detected" >&2
             exit 1
           fi
-          meson test -C build --suite vulkan --print-errorlogs
+          meson test -C build --suite vulkan --print-errorlogs 2>&1 | tee meson_test.log
+          if grep -Eq 'Validation Error|VUID-' meson_test.log; then
+            echo "Vulkan validation errors detected in meson test" >&2
+            exit 1
+          fi
 
   windows-build:
     runs-on: windows-2022

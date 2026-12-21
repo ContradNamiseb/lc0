@@ -1,0 +1,145 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// (7) Head tails: value FC2 (K -> 3 WDL logits) and moves-left FC2 (K -> 1,
+// ReLU), one subgroup per batch element. K = value_hidden_size (128 for
+// T74). Hidden [NB][K] fp16 tensors already include bias + activation from the
+// preceding GEMM (ip1_val / ip1_mov). Weights WV are [3][K] fp16 pairs, WM is
+// [1][K] fp16 pairs; biases BV [3] and BM [1] are fp32.
+//
+// Mirrors CUDA ValueHead::Eval FC2 + finishEval WDL softmax
+// (network_cuda.cc:1058-1085). WDL_SOFTMAX=0 writes raw [w,d,l] logits
+// [NB][3] so the host performs CUDA's exact CPU softmax in finishEval;
+// WDL_SOFTMAX=1 writes (w-l,d) [NB][2] directly.
+// Moves-left final FC has bias + ReLU (CUDA FCMov2, layers.cc:664-667).
+//
+// Runtime parameters: push { uint NB; uint K; uint WDL_SOFTMAX; } (12 bytes).
+// Requirements: K % 8 == 0, K % 16 == 0 for the packed weight rows read as
+// pairs; host requires local_size_x=128 and SG in {8,16,32}; grid.x =
+// ceil(NB / (128/SG)).
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
+//          -o built/heads_wdl_mlh.spv heads_wdl_mlh.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#include "lc0_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint NB;           // batch
+  uint K;            // hidden size (128), multiple of 8
+  uint WDL_SOFTMAX;  // 1: write (w-l, d); 0: write 3 raw logits
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer HV { uint hv_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer HM { uint hm_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WV { uint wv_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BV { float bv_el[]; };
+layout(std430, set = 0, binding = 4) readonly buffer WM { uint wm_el[]; };
+layout(std430, set = 0, binding = 5) readonly buffer BM { float bm_el[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer WDL { float wdl_el[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer MLH { float mlh_el[]; };
+
+shared float part[128][4];  // lane partials: w, d, l, moves
+
+void main() {
+  if (pc.NB == 0u || pc.K == 0u) return;
+  const uint SG = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint nsub = gl_WorkGroupSize.x / SG;
+  const uint n = gl_WorkGroupID.x * nsub + sg;  // batch element
+  const bool ok = n < pc.NB;
+  const uint row = ok ? n : 0u;
+  const uint tid = sg * SG + lane;
+  const uint kw = pc.K >> 1;
+
+  float pw = 0.0f;
+  float pd = 0.0f;
+  float pl = 0.0f;
+  float pm = 0.0f;
+  for (uint cv = lane; cv < (pc.K >> 3); cv += SG) {
+    const uint b = row * kw + cv * 4u;
+    const uint wb = cv * 4u;
+    const vec4 h0 =
+        vec4(unpackHalf2x16(hv_el[b]), unpackHalf2x16(hv_el[b + 1u]));
+    const vec4 h1 =
+        vec4(unpackHalf2x16(hv_el[b + 2u]), unpackHalf2x16(hv_el[b + 3u]));
+    const vec4 m0 =
+        vec4(unpackHalf2x16(hm_el[b]), unpackHalf2x16(hm_el[b + 1u]));
+    const vec4 m1 =
+        vec4(unpackHalf2x16(hm_el[b + 2u]), unpackHalf2x16(hm_el[b + 3u]));
+    const vec4 ww =
+        vec4(unpackHalf2x16(wv_el[wb]), unpackHalf2x16(wv_el[wb + 1u]));
+    const vec4 ww1 =
+        vec4(unpackHalf2x16(wv_el[wb + 2u]), unpackHalf2x16(wv_el[wb + 3u]));
+    const vec4 wd = vec4(unpackHalf2x16(wv_el[kw + wb]),
+                         unpackHalf2x16(wv_el[kw + wb + 1u]));
+    const vec4 wd1 = vec4(unpackHalf2x16(wv_el[kw + wb + 2u]),
+                          unpackHalf2x16(wv_el[kw + wb + 3u]));
+    const vec4 wl = vec4(unpackHalf2x16(wv_el[2u * kw + wb]),
+                         unpackHalf2x16(wv_el[2u * kw + wb + 1u]));
+    const vec4 wl1 = vec4(unpackHalf2x16(wv_el[2u * kw + wb + 2u]),
+                          unpackHalf2x16(wv_el[2u * kw + wb + 3u]));
+    const vec4 wm =
+        vec4(unpackHalf2x16(wm_el[wb]), unpackHalf2x16(wm_el[wb + 1u]));
+    const vec4 wm1 =
+        vec4(unpackHalf2x16(wm_el[wb + 2u]), unpackHalf2x16(wm_el[wb + 3u]));
+    pw += dot(h0, ww) + dot(h1, ww1);
+    pd += dot(h0, wd) + dot(h1, wd1);
+    pl += dot(h0, wl) + dot(h1, wl1);
+    pm += dot(m0, wm) + dot(m1, wm1);
+  }
+  part[tid][0] = pw;
+  part[tid][1] = pd;
+  part[tid][2] = pl;
+  part[tid][3] = pm;
+  barrier();  // (A) partials visible to the whole workgroup
+
+  // Lane i < 4 sums column i over the subgroup's lanes (ascending order).
+  float val = 0.0f;
+  if (lane < 4u) {
+    const uint sgBase = sg * SG;
+    for (uint j = 0; j < SG; ++j) val += part[sgBase + j][lane];
+  }
+  if (ok && lane < 3u) val += bv_el[lane];
+  if (ok && lane == 3u) val += bm_el[0];
+  const float w = subgroupBroadcast(val, 0u);
+  const float d = subgroupBroadcast(val, 1u);
+  const float l = subgroupBroadcast(val, 2u);
+  const float mv = subgroupBroadcast(val, 3u);
+
+  if (ok && lane == 0u) {
+    if (pc.WDL_SOFTMAX != 0u) {  // same arithmetic as network_cuda.cc
+      const float m = max(w, max(d, l));
+      const float ew = exp(w - m);
+      const float ed = exp(d - m);
+      const float el = exp(l - m);
+      const float sum = ew + ed + el;
+      wdl_el[n * 2u] = ew / sum - el / sum;
+      wdl_el[n * 2u + 1u] = ed / sum;
+    } else {
+      wdl_el[n * 3u] = w;
+      wdl_el[n * 3u + 1u] = d;
+      wdl_el[n * 3u + 2u] = l;
+    }
+    mlh_el[n] = max(mv, 0.0f);  // MOVES_LEFT_V1 final ReLU
+  }
+}

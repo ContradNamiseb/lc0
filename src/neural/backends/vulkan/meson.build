@@ -17,9 +17,18 @@
 # Called from root meson.build via subdir('src/neural/backends/vulkan').
 # Entries appended to `files` are root-relative because the root executable
 # consumes `files`.
-files += [
+vulkan_backend_files = [
   'src/neural/backends/vulkan/vulkan_loader.cc',
+  'src/neural/backends/vulkan/vulkan_context.cc',
+  'src/neural/backends/vulkan/vulkan_buffer.cc',
+  'src/neural/backends/vulkan/vulkan_pipeline.cc',
+  'src/neural/backends/vulkan/vulkan_commands.cc',
+  'src/neural/backends/vulkan/vulkan_weights.cc',
+  'src/neural/backends/vulkan/layers.cc',
+  'src/neural/backends/vulkan/inputs_outputs.cc',
+  'src/neural/backends/vulkan/network_vulkan.cc',
 ]
+files += vulkan_backend_files
 
 # Shader custom_targets append generated headers to `files` and expose
 # `vulkan_shader_headers` / `vulkan_shader_spv` for tests and CI.
