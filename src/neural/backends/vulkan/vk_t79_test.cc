@@ -205,8 +205,10 @@ void ExpectCloseVectors(const std::vector<float>& actual,
     }
     const float limit = std::max(
         atol, rtol * std::max(std::abs(actual[i]), std::abs(expected[i])));
-    EXPECT_LE(diff, limit) << label << " index " << worst << " actual "
-                           << actual[worst] << " expected " << expected[worst];
+    EXPECT_LE(diff, limit) << label << " index " << i << " actual " << actual[i]
+                           << " expected " << expected[i] << " diff " << diff
+                           << " limit " << limit << " (worst abs " << max_abs
+                           << " at " << worst << ")";
   }
   EXPECT_LT(max_abs, std::numeric_limits<float>::infinity()) << label;
 }
@@ -609,6 +611,7 @@ TEST(T79GemmF16TiledTest, MatchesSeluPolicyEmbeddingAtBatches) {
                           4u,
                           1u,
                           0u,
+                          0u,
                           1.0f};
     const std::array<BufferSlice, 5> bindings = {
         arena.Slice(t_a), arena.Slice(t_w), arena.Slice(t_b), arena.Slice(t_a),
@@ -664,38 +667,66 @@ TEST(T79GemmF16TiledTest, OutputPitchMatchesQkLayout) {
   WriteVector(arena, t_a, PackHalves(a_h));
   WriteVector(arena, t_w, PackHalves(w_h));
   WriteVector(arena, t_b, bias);
-  WriteVector(arena, t_c, PackHalves(sentinel));
-  GemmF16TiledPush push{m, k, n, npad, 0u, 1u, 0u, 1.0f};
-  const std::array<BufferSlice, 5> bindings = {
-      arena.Slice(t_a), arena.Slice(t_w), arena.Slice(t_b), arena.Slice(t_a),
-      arena.Slice(t_c)};
-  const uint32_t grid_x = DivUp(m, 2);
-  const uint32_t grid_y =
-      static_cast<uint32_t>(DivUp(n, (128 / runner.SubgroupSize()) * 8));
-  runner.Run(KernelId::kGemmF16Tiled, grid_x, grid_y, 1, &push, sizeof(push),
-             bindings);
-  const std::vector<uint16_t> out_h = ReadHalves(arena, t_c);
   const std::vector<float> a = DecodeHalves(a_h);
   const std::vector<float> w = DecodeHalves(w_h);
-  std::vector<float> actual_active(static_cast<size_t>(m) * n);
   std::vector<float> expected_active(static_cast<size_t>(m) * n);
   for (uint32_t row = 0; row < m; ++row) {
     for (uint32_t col = 0; col < n; ++col) {
-      const uint32_t half_idx = row * npad + col;
-      actual_active[static_cast<size_t>(row) * n + col] =
-          FP16toFP32(out_h[half_idx]);
       expected_active[static_cast<size_t>(row) * n + col] =
           FP16toFP32(FP32toFP16(DotCpu(&a[static_cast<size_t>(row) * k],
                                        &w[static_cast<size_t>(col) * k], k) +
                                 bias[col]));
     }
-    for (uint32_t col = n; col < npad; ++col) {
-      ASSERT_EQ(out_h[row * npad + col], 0xbeefu)
-          << "padding row=" << row << " col=" << col;
-    }
   }
-  ExpectCloseVectors(actual_active, expected_active, 4e-3f, 1.5e-3f,
-                     "gemm_f16_tiled QK output pitch");
+  const uint32_t grid_x = static_cast<uint32_t>(DivUp(m, 2));
+  const uint32_t grid_y =
+      static_cast<uint32_t>(DivUp(n, (128 / runner.SubgroupSize()) * 8));
+  // Q writes columns [0, kDm) of the [m][2*kDm] pitch; the K half stays put.
+  {
+    WriteVector(arena, t_c, PackHalves(sentinel));
+    GemmF16TiledPush push{m, k, n, npad, 0u, 1u, 0u, 0u, 1.0f};
+    const std::array<BufferSlice, 5> bindings = {
+        arena.Slice(t_a), arena.Slice(t_w), arena.Slice(t_b), arena.Slice(t_a),
+        arena.Slice(t_c)};
+    runner.Run(KernelId::kGemmF16Tiled, grid_x, grid_y, 1, &push, sizeof(push),
+               bindings);
+    const std::vector<uint16_t> out_h = ReadHalves(arena, t_c);
+    std::vector<float> actual_active(static_cast<size_t>(m) * n);
+    for (uint32_t row = 0; row < m; ++row) {
+      for (uint32_t col = 0; col < n; ++col) {
+        actual_active[static_cast<size_t>(row) * n + col] =
+            FP16toFP32(out_h[row * npad + col]);
+      }
+      for (uint32_t col = n; col < npad; ++col) {
+        ASSERT_EQ(out_h[row * npad + col], 0xbeefu)
+            << "Q run touched K columns row=" << row << " col=" << col;
+      }
+    }
+    ExpectCloseVectors(actual_active, expected_active, 4e-3f, 1.5e-3f,
+                       "gemm_f16_tiled Q columns");
+  }
+  // K writes columns [kDm, 2*kDm) via DST_COL_OFFSET, leaving Q untouched.
+  {
+    WriteVector(arena, t_c, PackHalves(sentinel));
+    GemmF16TiledPush push{m, k, n, npad, 0u, 1u, 0u, n, 1.0f};
+    const std::array<BufferSlice, 5> bindings = {
+        arena.Slice(t_a), arena.Slice(t_w), arena.Slice(t_b), arena.Slice(t_a),
+        arena.Slice(t_c)};
+    runner.Run(KernelId::kGemmF16Tiled, grid_x, grid_y, 1, &push, sizeof(push),
+               bindings);
+    const std::vector<uint16_t> out_h = ReadHalves(arena, t_c);
+    std::vector<float> actual_active(static_cast<size_t>(m) * n);
+    for (uint32_t row = 0; row < m; ++row) {
+      for (uint32_t col = 0; col < n; ++col) {
+        ASSERT_EQ(out_h[row * npad + col], 0xbeefu)
+            << "K run touched Q columns row=" << row << " col=" << col;
+        actual_active[static_cast<size_t>(row) * n + col] =
+            FP16toFP32(out_h[row * npad + n + col]);
+      }
+    }
+    ExpectCloseVectors(actual_active, expected_active, 4e-3f, 1.5e-3f,
+                       "gemm_f16_tiled K columns");
+  }
 }
 
 // ---- T79 validator helpers and tests (no GPU needed) ----
@@ -1418,8 +1449,10 @@ TEST(T79NetworkTest, AddInputBoundsAndComputeFinite) {
       const double l = (1.0 - d - q) / 2.0;
       EXPECT_GE(w, -1e-3) << "sample " << i;
       EXPECT_LE(w, 1.001) << "sample " << i;
-      EXPECT_GE(l, -1e-3) << "sample " << i;
       EXPECT_LE(l, 1.001) << "sample " << i;
+      EXPECT_GE(l, -1e-3) << "sample " << i;
+      EXPECT_GE(d, -1e-3) << "sample " << i;
+      EXPECT_LE(d, 1.001) << "sample " << i;
       EXPECT_NEAR(w + d + l, 1.0, 1e-6) << "sample " << i;
       for (int move = 0; move < kNumOutputPolicy; ++move) {
         ASSERT_TRUE(std::isfinite(computation->GetPVal(i, move)))

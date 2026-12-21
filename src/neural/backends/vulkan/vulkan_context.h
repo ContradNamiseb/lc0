@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "vulkan_pipeline.h"
 
@@ -44,6 +45,7 @@ struct Limits {
   uint32_t max_storage_buffers_per_stage = 0;
   uint32_t max_storage_buffers_per_set = 0;
   uint32_t subgroup_size = 0;
+  uint32_t max_compute_workgroup_subgroups = 0;
   bool has_subgroup_size_control = false;
   bool has_compute_full_subgroups = false;
   VkShaderStageFlags required_subgroup_size_stages = 0;
@@ -85,7 +87,6 @@ class VulkanContext {
 
   VkDescriptorSetLayout GetDescriptorSetLayout(uint32_t num_bindings);
   VkPipelineLayout GetPipelineLayout(uint32_t num_bindings);
-  VkPipelineCache PipelineCacheHandle() const;
   void LoadPipelineCache(const std::string& path);
 
   std::mutex& QueueMutex() { return queue_mutex_; }
@@ -94,8 +95,12 @@ class VulkanContext {
   void EnsureNotPoisoned() const;
 
   // Must be called with QueueMutex held, or by the owner of all in-flight
-  // fences after it has waited for them.
-  void SubmitLocked(VkSubmitInfo* submit_info, VkFence fence);
+  // fences after it has waited for them. When submit_info is actually queued,
+  // *submitted_out is set to true if vkQueueSubmit was invoked and returned
+  // VK_SUCCESS or VK_ERROR_DEVICE_LOST (so the caller keeps in-flight
+  // resources alive); it is left unchanged for pre-submit or other failures.
+  void SubmitLocked(VkSubmitInfo* submit_info, VkFence fence,
+                    bool* submitted_out = nullptr);
   void WaitFence(VkFence fence, uint64_t timeout_ns) const;
 
  private:
@@ -114,6 +119,7 @@ class VulkanContext {
   std::array<std::unique_ptr<PipelineLayout>, kMaxDescriptorBindings>
       pipeline_layouts_;
   std::unique_ptr<PipelineCache> pipeline_cache_;
+  std::unordered_set<std::string> loaded_pipeline_cache_paths_;
   std::unordered_map<PipelineKey, std::unique_ptr<Pipeline>, PipelineKeyHash>
       pipelines_;
   std::mutex queue_mutex_;

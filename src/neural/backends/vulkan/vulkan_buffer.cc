@@ -238,6 +238,7 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
   // Device-local, non host-visible: copy through a temporary host-visible
   // staging buffer using a temporary command buffer and fence. Heap owners are
   // released on wait failure so nothing in flight is destroyed.
+  if (submitted_out != nullptr) *submitted_out = false;
   const VkPhysicalDeviceMemoryProperties& mem_props =
       context_->DeviceInfo().MemoryProperties();
   auto staging = std::make_unique<Buffer>(context_->DeviceInfo(), bytes,
@@ -289,22 +290,27 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &handle;
-  if (submitted_out != nullptr) *submitted_out = true;
+  bool submitted = false;
   try {
     {
       std::lock_guard<std::mutex> lock(
           const_cast<VulkanContext*>(context_)->QueueMutex());
-      const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence->Get());
+      const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence->Get(),
+                                                         &submitted);
     }
     context_->WaitFence(fence->Get(), timeout_ns);
   } catch (...) {
-    staging.release();
-    staging_memory.release();
-    pool.release();
-    cmd.release();
-    fence.release();
+    if (submitted_out != nullptr) *submitted_out = submitted;
+    if (submitted) {
+      staging.release();
+      staging_memory.release();
+      pool.release();
+      cmd.release();
+      fence.release();
+    }
     throw;
   }
+  if (submitted_out != nullptr) *submitted_out = submitted;
 }
 
 }  // namespace vulkan_backend

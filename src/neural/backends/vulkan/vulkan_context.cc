@@ -158,6 +158,8 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
   instance.Dispatch().vkGetPhysicalDeviceProperties2(
       device_.PhysicalDeviceHandle(), &props2);
   limits_.subgroup_size = subgroup_props.subgroupSize;
+  limits_.max_compute_workgroup_subgroups =
+      device_.MaxComputeWorkgroupSubgroups();
   limits_.has_subgroup_size_control = device_.HasSubgroupSizeControl();
   limits_.has_compute_full_subgroups = device_.HasComputeFullSubgroups();
   limits_.required_subgroup_size_stages = device_.RequiredSubgroupSizeStages();
@@ -177,7 +179,8 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
          << ", maxComputeWorkGroupInvocations="
          << limits.maxComputeWorkGroupInvocations
          << ", subgroupSize=" << limits_.subgroup_size
-         << ", subgroupSizeControl="
+         << ", maxComputeWorkgroupSubgroups="
+         << limits_.max_compute_workgroup_subgroups << ", subgroupSizeControl="
          << (limits_.has_subgroup_size_control ? "true" : "false");
   }
 }
@@ -242,6 +245,13 @@ void VulkanContext::ValidateKernel(KernelId kernel,
           "size (got " +
           std::to_string(limits_.subgroup_size) + ").");
     }
+    if (info.uses_subgroups &&
+        device_.MinSubgroupSize() != device_.MaxSubgroupSize()) {
+      throw Exception(
+          "Kernel " + std::string(info.name) +
+          " uses subgroups; a device with variable subgroup size requires an "
+          "explicit subgroup size.");
+    }
   } else {
     if (!IsSupportedSubgroupSize(required_subgroup_size)) {
       throw Exception("Device cannot provide a subgroup size of " +
@@ -255,6 +265,20 @@ void VulkanContext::ValidateKernel(KernelId kernel,
       throw Exception("Device cannot provide a subgroup size of " +
                       std::to_string(required_subgroup_size) + ".");
     }
+  }
+  const uint32_t active_subgroup_size = required_subgroup_size != 0
+                                            ? required_subgroup_size
+                                            : limits_.subgroup_size;
+  if (info.uses_subgroups && limits_.max_compute_workgroup_subgroups != 0 &&
+      static_cast<uint64_t>(info.local_size_x) >
+          static_cast<uint64_t>(active_subgroup_size) *
+              limits_.max_compute_workgroup_subgroups) {
+    throw Exception(
+        "Kernel " + std::string(info.name) + " local size " +
+        std::to_string(info.local_size_x) + " exceeds subgroup size " +
+        std::to_string(active_subgroup_size) +
+        " times maxComputeWorkgroupSubgroups " +
+        std::to_string(limits_.max_compute_workgroup_subgroups) + ".");
   }
   if (required_subgroup_size != 0 && info.uses_subgroups &&
       (info.local_size_x % required_subgroup_size) == 0 &&
@@ -346,14 +370,10 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
   return handle;
 }
 
-VkPipelineCache VulkanContext::PipelineCacheHandle() const {
-  std::lock_guard<std::mutex> lock(pipeline_mutex_);
-  return pipeline_cache_->Get();
-}
-
 void VulkanContext::LoadPipelineCache(const std::string& path) {
   if (path.empty()) return;
   std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  if (!loaded_pipeline_cache_paths_.insert(path).second) return;
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) return;
   const std::streamoff file_size = file.tellg();
@@ -370,12 +390,19 @@ void VulkanContext::LoadPipelineCache(const std::string& path) {
          << "'.";
     return;
   }
+  // Corrupt payload bytes are tolerated by vkCreatePipelineCache (it creates
+  // an empty cache). Any actual Vulkan error here is an allocation or device
+  // failure: poison the context and propagate instead of treating it as a
+  // corrupt cache.
   try {
     PipelineCache loaded(device_, data.data(), data.size());
-    pipeline_cache_->Merge(loaded);
-  } catch (const Exception& e) {
-    CERR << "WARNING: ignoring invalid Vulkan pipeline cache file '" << path
-         << "': " << e.what();
+    const VkResult merge = pipeline_cache_->Merge(loaded);
+    if (merge != VK_SUCCESS) {
+      CheckVk(merge, "vkMergePipelineCaches", __FILE__, __LINE__);
+    }
+  } catch (...) {
+    MarkPoisoned();
+    throw;
   }
 }
 
@@ -387,10 +414,14 @@ void VulkanContext::EnsureNotPoisoned() const {
   }
 }
 
-void VulkanContext::SubmitLocked(VkSubmitInfo* submit_info, VkFence fence) {
+void VulkanContext::SubmitLocked(VkSubmitInfo* submit_info, VkFence fence,
+                                 bool* submitted_out) {
   EnsureNotPoisoned();
   const VkResult result =
       device_.Dispatch().vkQueueSubmit(Queue(), 1, submit_info, fence);
+  if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+    if (submitted_out != nullptr) *submitted_out = true;
+  }
   if (result != VK_SUCCESS) {
     if (result == VK_ERROR_DEVICE_LOST) MarkPoisoned();
     CheckVk(result, "vkQueueSubmit", __FILE__, __LINE__);
@@ -406,10 +437,10 @@ void VulkanContext::WaitFence(VkFence fence, uint64_t timeout_ns) const {
                     std::to_string(timeout_ns / 1000000ULL) +
                     " ms; possible driver hang/TDR.");
   }
-  if (result == VK_ERROR_DEVICE_LOST) {
+  if (result != VK_SUCCESS) {
     const_cast<VulkanContext*>(this)->MarkPoisoned();
+    CheckVk(result, "vkWaitForFences", __FILE__, __LINE__);
   }
-  CheckVk(result, "vkWaitForFences", __FILE__, __LINE__);
 }
 
 }  // namespace vulkan_backend

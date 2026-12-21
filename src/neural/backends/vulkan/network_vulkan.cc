@@ -333,9 +333,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     GemmLayer embed(t79_weights_.policy_embed_w, t79_weights_.policy_embed_b,
                     dm, dm, ACTIVATION_SELU);
     GemmLayer q(t79_weights_.policy_q_w, t79_weights_.policy_q_b, dm, dm,
-                ACTIVATION_NONE, 2 * dm);
+                ACTIVATION_NONE, 2 * dm, 0);
     GemmLayer k(t79_weights_.policy_k_w, t79_weights_.policy_k_b, dm, dm,
-                ACTIVATION_NONE, 2 * dm);
+                ACTIVATION_NONE, 2 * dm, dm);
     PolicyMapLayer map(t79_weights_.policy_idx, 64 * 64 + 8 * 24, true);
     attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer>(
         std::move(embed), std::move(q), std::move(k), t79_weights_.policy_ppo_w,
@@ -496,6 +496,7 @@ void VulkanNetwork::FinishEval(InputsOutputs* io, int batch) {
   try {
     context_->WaitFence(io->GetFence(), timeout_ns_);
   } catch (...) {
+    context_->MarkPoisoned();
     timed_out_->store(true);
     throw;
   }
@@ -608,9 +609,16 @@ void VulkanNetworkComputation::ComputeBlocking() {
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &command_buffer;
-  {
+  bool submitted = false;
+  try {
     std::lock_guard<std::mutex> queue_lock(context.QueueMutex());
-    context.SubmitLocked(&submit, io->GetFence());
+    context.SubmitLocked(&submit, io->GetFence(), &submitted);
+  } catch (...) {
+    if (submitted) {
+      io->SetInFlight(true);
+      network_->timed_out_->store(true);
+    }
+    throw;
   }
   io->SetInFlight(true);
   // v1 !multi_stream: hold the eval lock through the fence wait so at most one

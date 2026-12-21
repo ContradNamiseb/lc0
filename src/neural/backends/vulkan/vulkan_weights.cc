@@ -215,7 +215,7 @@ void ValidateSeUnit(const pblczero::Weights::SEunit& se,
   if (b1.elements != 32) {
     throw Exception(
         Invalid(name + ".b1", "SE hidden size " + std::to_string(b1.elements) +
-                                  " is not supported (T74 requires 32)"));
+                                  " is not supported (requires 32)"));
   }
   const uint64_t hidden = b1.elements;
   CheckExpectedInternal(name + ".w1", w1.elements,

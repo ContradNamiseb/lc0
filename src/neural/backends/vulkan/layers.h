@@ -82,7 +82,8 @@ class SeUnitLayer {
 class GemmLayer {
  public:
   GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
-            ActivationFunction activation, int output_pitch = 0);
+            ActivationFunction activation, int output_pitch = 0,
+            int dst_col_offset = 0);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int m,
             Tensor input, Tensor output, uint32_t subgroup_size) const;
@@ -93,6 +94,7 @@ class GemmLayer {
   int k_dim_ = 0;
   int n_dim_ = 0;
   int output_pitch_ = 0;
+  int dst_col_offset_ = 0;
   uint32_t activation_ = 0;
 };
 

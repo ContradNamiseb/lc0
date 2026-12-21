@@ -388,6 +388,7 @@ TEST(GemmF16TiledTest, MatchesCpuAtBatches) {
                           1u,
                           3u,
                           0u,
+                          0u,
                           1.0f};
     const std::array<BufferSlice, 5> bindings = {
         arena.Slice(t_a), arena.Slice(t_w), arena.Slice(t_b), arena.Slice(t_s),
