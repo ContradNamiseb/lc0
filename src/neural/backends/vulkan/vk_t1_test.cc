@@ -175,8 +175,8 @@ float ActivateCpu(float x, uint32_t act) {
       return SeluCpu(x);
     case 5: {
       if (x < -88.0f) return 0.0f;
-      const float sw = x / (1.0f + std::exp(-x));
-      return std::clamp(sw, -65504.0f, 65504.0f);
+      if (x > 88.0f) return x;
+      return x / (1.0f + std::exp(-x));
     }
     case 6:
       return 1.0f / (1.0f + std::exp(-x));
@@ -512,9 +512,9 @@ std::vector<float> RunLayernormCpu(const std::vector<float>& x,
     const bool stats_ok = (mean >= -1.0e30f) && (mean <= 1.0e30f) &&
                           (raw_var >= 0.0f) && (raw_var <= 1.0e30f);
     const float den = stats_ok ? 1.0f / std::sqrt(raw_var + p.eps) : 0.0f;
-    const float center = stats_ok ? mean : 0.0f;
     for (size_t i = 0; i < c; ++i) {
-      const float val = beta[i] + gamma[i] * ((v[i] - center) * den);
+      const float val =
+          stats_ok ? beta[i] + gamma[i] * ((v[i] - mean) * den) : beta[i];
       out[r * c + i] = Fp16Round(val);
     }
   }

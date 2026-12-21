@@ -219,6 +219,20 @@ TEST(VulkanPipelineCacheTest, SaveReloadCorruptAndUnwritable) {
   const std::filesystem::path missing_parent = dir / "missing" / "cache.bin";
   EXPECT_NO_THROW(context.SavePipelineCache(missing_parent.string()));
   EXPECT_FALSE(std::filesystem::exists(missing_parent));
+
+  const std::filesystem::path target_dir = dir / "target_dir";
+  ASSERT_TRUE(std::filesystem::create_directories(target_dir, error));
+  EXPECT_NO_THROW(context.SavePipelineCache(target_dir.string()));
+  EXPECT_TRUE(std::filesystem::is_directory(target_dir));
+  const std::filesystem::path no_filename = dir / "trailing" / "";
+  EXPECT_NO_THROW(context.SavePipelineCache(no_filename.string()));
+  int temp_leftovers = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.path().filename().string().find(".tmp.") != std::string::npos) {
+      ++temp_leftovers;
+    }
+  }
+  EXPECT_EQ(temp_leftovers, 0);
 }
 
 TEST(VulkanLoaderTest, MissingLibraryFailsCleanly) {
