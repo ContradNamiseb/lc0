@@ -447,6 +447,11 @@ void ValidateT79Weights(const pblczero::Weights& weights) {
   }
   ValidateUnusedConvBlock(weights.policy1(), "policy1");
   ValidateUnusedConvBlock(weights.policy(), "policy");
+  if (weights.has_policy1() || weights.has_policy()) {
+    throw Exception(
+        "Legacy policy convolution is not supported by the vulkan backend "
+        "for T79.");
+  }
   ValidateUnusedLayer(weights.ip_emb_preproc_w(), "ip_emb_preproc_w");
   ValidateUnusedLayer(weights.ip_emb_preproc_b(), "ip_emb_preproc_b");
   ValidateUnusedLayer(weights.ip_emb_w(), "ip_emb_w");
@@ -823,9 +828,9 @@ std::vector<int32_t> BuildConvPolicyIndex(uint64_t channels) {
 }
 
 std::vector<int32_t> BuildAttnPolicyIndex() {
-  constexpr size_t kAttnUsed = 64 * 64 + 8 * 24;
-  std::vector<int32_t> index(kAttnUsed);
-  for (size_t i = 0; i < kAttnUsed; ++i) {
+  constexpr size_t attn_used = 64 * 64 + 8 * 24;
+  std::vector<int32_t> index(attn_used);
+  for (size_t i = 0; i < attn_used; ++i) {
     index[i] = static_cast<int32_t>(kAttnPolicyMap[i]);
   }
   return index;
