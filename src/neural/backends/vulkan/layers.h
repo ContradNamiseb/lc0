@@ -395,7 +395,8 @@ class WinogradResidualBlockLayer {
                              bool write_v_next);
   static constexpr uint32_t kDispatchCount = 6;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor skip, Tensor y_out, Tensor v_buf, Tensor m_buf) const;
+            Tensor skip, Tensor y_out, Tensor v_buf, Tensor m_buf,
+            Tensor se_gap = {}, Tensor se_sb = {}, Tensor y_tmp = {}) const;
 
  private:
   Tensor conv1_w_;
@@ -403,8 +404,10 @@ class WinogradResidualBlockLayer {
   Tensor conv2_w_;
   Tensor conv2_b_;
   Tensor se_w1_;
+  Tensor se_b1_;
   Tensor se_b1b2_;
   Tensor se_w2_;
+  Tensor se_b2_;
   int channels_ = 0;
   int se_hidden_ = 0;
   uint32_t activation_ = 0;

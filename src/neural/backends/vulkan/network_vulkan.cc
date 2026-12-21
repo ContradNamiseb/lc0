@@ -359,7 +359,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     } else if (fused_se_192) {
       kernels.push_back(KernelId::kWinogradOutSe192);
     } else {
-      kernels.push_back(KernelId::kSeUnit);
+      kernels.push_back(KernelId::kWinogradOutGap);
+      kernels.push_back(KernelId::kSeFc);
+      kernels.push_back(KernelId::kSeApplyWinoIn);
     }
     if (attn_policy_) {
       kernels.push_back(use_slm_gemm ? KernelId::kPolicyAttnQkF16
@@ -502,6 +504,16 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
                      CheckedMul(wino_channels, sizeof(uint16_t)));
       wino_v_ = plan(wino_bytes);
       wino_m_ = plan(wino_bytes);
+      const bool fused_se_block =
+          (channels == 128 || channels == 192) && se_hidden > 0 &&
+          se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
+      if (!fused_se_block) {
+        se_gap_ = plan(CheckedMul(
+            CheckedMul(batch, static_cast<uint64_t>(channels)), sizeof(float)));
+        se_sb_ = plan(CheckedMul(
+            CheckedMul(batch, CheckedMul(2u, static_cast<uint64_t>(channels))),
+            sizeof(float)));
+      }
     }
     if (attn_policy_) {
       policy_embed_ =
@@ -907,7 +919,8 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
   if (use_winograd_) {
     wino_input_conv_->Eval(recorder, arenas, batch, x_, wino_v_, wino_m_, cur);
     for (const auto& block : wino_blocks_) {
-      block.Eval(recorder, arenas, batch, cur, alt, wino_v_, wino_m_);
+      block.Eval(recorder, arenas, batch, cur, alt, wino_v_, wino_m_, se_gap_,
+                 se_sb_, third);
       std::swap(cur, alt);
     }
     if (attn_policy_) {

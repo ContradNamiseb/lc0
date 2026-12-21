@@ -24,10 +24,12 @@
 //
 // Zero-transpose SLM + 128-bit adjacent pair loads + 8-way interleaved FMA +
 // 64-bit uvec2 C stores:
-//   - BM=64, BK=32, local_size_x=128 (TM=8, TN=4, 8192 B SLM):
-//       * FLUSH16=0: single fp32 flush per 32 K-steps (T1/general GEMMs)
+//   - BM=64, BN=64, BK=32, TM=4, TN=4, local_size_x=256 (8192 B SLM):
+//       * 48 GRFs/thread at SG=16 (half the pressure of TM=8x4 -> higher EU
+//         occupancy across T74/T79/T78/T1)
+//       * FLUSH16=0: single fp32 flush per 32 K-steps (T1/general/large-K)
 //       * FLUSH16=1: fp32 flush every 16 K-steps (Winograd F(4x4) precision)
-//   - BM=16, BK=32, local_size_x=64 (TM=4, TN=4, 5120 B SLM): small M.
+//   - BM=16, BN=64, BK=32, TM=4, TN=4, local_size_x=64 (5120 B SLM): small M.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -37,8 +39,14 @@
 #ifndef BM
 #define BM 64
 #endif
+#ifndef BN
+#define BN 64
+#endif
 #ifndef BK
 #define BK 32
+#endif
+#ifndef TM
+#define TM 4
 #endif
 #ifndef FLUSH16
 #define FLUSH16 0
@@ -47,15 +55,21 @@
 #if (BM != 64) && (BM != 16)
 #error "gemm_f16_slm supports BM=64 or BM=16"
 #endif
+#if BN != 64
+#error "gemm_f16_slm requires BN=64"
+#endif
 #if BK != 32
 #error "gemm_f16_slm requires BK=32"
 #endif
-
-#if BM == 64
-layout(local_size_x = 128) in;
-#else
-layout(local_size_x = 64) in;
+#if (TM != 8) && (TM != 4)
+#error "gemm_f16_slm supports TM=8 or TM=4"
 #endif
+
+#define WG_X (BN / 4)
+#define WG_Y (BM / TM)
+#define WG_SIZE (WG_X * WG_Y)
+
+layout(local_size_x = WG_SIZE) in;
 
 layout(push_constant) uniform PC {
   uint M;
@@ -137,82 +151,45 @@ void main() {
   const uint skip_batch_off =
       ((pc.FLAGS & 2u) != 0u) ? (batch * M * (pc.NPAD >> 2u)) : 0u;
 
-#if BM == 64
-  const uint mr = ty * 8u;
-#else
-  const uint mr = ty * 4u;
-#endif
+  const uint mr = ty * uint(TM);
 
   vec4 acc0 = vec4(0.0f), acc1 = vec4(0.0f);
   vec4 acc2 = vec4(0.0f), acc3 = vec4(0.0f);
-#if BM == 64
+#if TM == 8
   vec4 acc4 = vec4(0.0f), acc5 = vec4(0.0f);
   vec4 acc6 = vec4(0.0f), acc7 = vec4(0.0f);
 #endif
 
-#if BM == 64
-  const uint a_m0 = tid >> 2u;        // 0..31
-  const uint a_m1 = a_m0 + 32u;       // 32..63
+  const uint a_pairs_per_iter = uint(WG_SIZE) / 4u;
+  const uint a_m_base = tid >> 2u;
   const uint a_kv = (tid & 3u) * 2u;  // 0,2,4,6
-  const bool a_ok0 = (m0 + a_m0) < M;
-  const bool a_ok1 = (m0 + a_m1) < M;
-  const uint a_row0 = a_batch_off + (m0 + a_m0) * k_v4 + a_kv;
-  const uint a_row1 = a_batch_off + (m0 + a_m1) * k_v4 + a_kv;
-
-  const uint w_k0 = tid >> 3u;        // 0..15
-  const uint w_k1 = w_k0 + 16u;       // 16..31
-  const uint w_nv = (tid & 7u) * 2u;  // 0,2,...,14
+  const uint w_nv_count = uint(BN / 8);
+  const uint w_k_per_iter = uint(WG_SIZE) / w_nv_count;
+  const uint w_k_base = tid / w_nv_count;
+  const uint w_nv = (tid & (w_nv_count - 1u)) * 2u;  // 0,2,...,14
   const uint w_gnv = (n0 >> 2u) + w_nv;
   const bool w_n_ok = (n0 + w_nv * 4u) < nlog;
-#else
-  const uint a_m0 = tid >> 2u;        // 0..15
-  const uint a_kv = (tid & 3u) * 2u;  // 0,2,4,6
-  const bool a_ok0 = (m0 + a_m0) < M;
-  const uint a_row0 = a_batch_off + (m0 + a_m0) * k_v4 + a_kv;
-
-  const uint w_k0 = tid >> 3u;        // 0..7
-  const uint w_nv = (tid & 7u) * 2u;  // 0,2,...,14
-  const uint w_gnv = (n0 >> 2u) + w_nv;
-  const bool w_n_ok = (n0 + w_nv * 4u) < nlog;
-#endif
 
   for (uint kb = 0u; kb < K; kb += 32u) {
     const uint kb_v4 = kb >> 2u;
     const bool ak_ok = (kb_v4 + a_kv) < k_v4;
 
-#if BM == 64
-    as_nt[a_m0][a_kv + 0u] =
-        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 0u] : f16vec4(0.0hf);
-    as_nt[a_m0][a_kv + 1u] =
-        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 1u] : f16vec4(0.0hf);
-    as_nt[a_m1][a_kv + 0u] =
-        (a_ok1 && ak_ok) ? a_el[a_row1 + kb_v4 + 0u] : f16vec4(0.0hf);
-    as_nt[a_m1][a_kv + 1u] =
-        (a_ok1 && ak_ok) ? a_el[a_row1 + kb_v4 + 1u] : f16vec4(0.0hf);
+#pragma unroll
+    for (uint s = 0u; s < uint(BM); s += a_pairs_per_iter) {
+      const uint am = a_m_base + s;
+      if ((m0 + am) < M && ak_ok) {
+        const uint a_off = a_batch_off + (m0 + am) * k_v4 + a_kv + kb_v4;
+        as_nt[am][a_kv + 0u] = a_el[a_off + 0u];
+        as_nt[am][a_kv + 1u] = a_el[a_off + 1u];
+      } else {
+        as_nt[am][a_kv + 0u] = f16vec4(0.0hf);
+        as_nt[am][a_kv + 1u] = f16vec4(0.0hf);
+      }
+    }
 
-    if (w_n_ok && (kb + w_k0) < K) {
-      const uint w_off = w_batch_off + (kb + w_k0) * n_v4 + w_gnv;
-      ws_v[w_k0][w_nv + 0u] = w_el[w_off + 0u];
-      ws_v[w_k0][w_nv + 1u] = w_el[w_off + 1u];
-    } else {
-      ws_v[w_k0][w_nv + 0u] = f16vec4(0.0hf);
-      ws_v[w_k0][w_nv + 1u] = f16vec4(0.0hf);
-    }
-    if (w_n_ok && (kb + w_k1) < K) {
-      const uint w_off = w_batch_off + (kb + w_k1) * n_v4 + w_gnv;
-      ws_v[w_k1][w_nv + 0u] = w_el[w_off + 0u];
-      ws_v[w_k1][w_nv + 1u] = w_el[w_off + 1u];
-    } else {
-      ws_v[w_k1][w_nv + 0u] = f16vec4(0.0hf);
-      ws_v[w_k1][w_nv + 1u] = f16vec4(0.0hf);
-    }
-#else
-    as_nt[a_m0][a_kv + 0u] =
-        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 0u] : f16vec4(0.0hf);
-    as_nt[a_m0][a_kv + 1u] =
-        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 1u] : f16vec4(0.0hf);
-    for (uint s = 0u; s < 32u; s += 8u) {
-      const uint wk = w_k0 + s;
+#pragma unroll
+    for (uint s = 0u; s < 32u; s += w_k_per_iter) {
+      const uint wk = w_k_base + s;
       if (w_n_ok && (kb + wk) < K) {
         const uint w_off = w_batch_off + (kb + wk) * n_v4 + w_gnv;
         ws_v[wk][w_nv + 0u] = w_el[w_off + 0u];
@@ -222,13 +199,12 @@ void main() {
         ws_v[wk][w_nv + 1u] = f16vec4(0.0hf);
       }
     }
-#endif
 
     barrier();
 
     f16vec4 t0 = f16vec4(0.0hf), t1 = f16vec4(0.0hf);
     f16vec4 t2 = f16vec4(0.0hf), t3 = f16vec4(0.0hf);
-#if BM == 64
+#if TM == 8
     f16vec4 t4 = f16vec4(0.0hf), t5 = f16vec4(0.0hf);
     f16vec4 t6 = f16vec4(0.0hf), t7 = f16vec4(0.0hf);
 #define STEP4_H8(KK4)                                       \
@@ -360,7 +336,7 @@ void main() {
   store_row(row_base + 1u, col_base, c_batch_off, skip_batch_off, bias_v, acc1);
   store_row(row_base + 2u, col_base, c_batch_off, skip_batch_off, bias_v, acc2);
   store_row(row_base + 3u, col_base, c_batch_off, skip_batch_off, bias_v, acc3);
-#if BM == 64
+#if TM == 8
   store_row(row_base + 4u, col_base, c_batch_off, skip_batch_off, bias_v, acc4);
   store_row(row_base + 5u, col_base, c_batch_off, skip_batch_off, bias_v, acc5);
   store_row(row_base + 6u, col_base, c_batch_off, skip_batch_off, bias_v, acc6);

@@ -90,6 +90,8 @@ class VulkanNetwork final : public Network {
   Tensor act_c_;
   Tensor wino_v_;
   Tensor wino_m_;
+  Tensor se_gap_;
+  Tensor se_sb_;
   Tensor policy_embed_;
   Tensor policy_qk_;
   Tensor policy_logits_;

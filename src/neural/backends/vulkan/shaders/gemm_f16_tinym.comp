@@ -16,13 +16,12 @@
   along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Tiny-M (M <= 8, BATCH == 1) High-Occupancy Split-K Vectorized FP16 GEMM.
+// Tiny-M (M <= 8) High-Occupancy Split-K Vectorized FP16 Batched GEMM.
 //
 // Decomposition: local_size_x = 128 = 16 K-slices (ky=0..15) x 8 N-pairs
-// (tx=0..7 -> 16 contiguous N cols/WG). Doubles WG count and quadruples K
-// parallelism over the 64-thread version for B=1..8 projections, using
-// vectorized f16vec4 loads along K (K multiple of 8).
-// Shared memory: red[16][8][8] vec2 = 8192 B. Grid: x=1, y=ceil(N/16), z=1.
+// (tx=0..7 -> 16 contiguous N cols/WG). Supports batched Winograd (z=batch).
+// Shared memory: red[16][8][8] vec2 = 8192 B.
+// Grid: x=1, y=ceil(N/16), z=BATCH_COUNT.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -58,7 +57,10 @@ void main() {
   const uint M = pc.M;
   const uint K = pc.K;
   const uint nlog = pc.NLOG;
-  if (M == 0u || M > 8u || K == 0u || nlog == 0u) return;
+  const uint batch = gl_WorkGroupID.z;
+  if (M == 0u || M > 8u || K == 0u || nlog == 0u || batch >= pc.BATCH_COUNT) {
+    return;
+  }
   const uint tid = gl_LocalInvocationIndex;
   const uint tx = tid & 7u;   // 0..7  -> 2 N cols
   const uint ky = tid >> 3u;  // 0..15 -> K slice
@@ -66,6 +68,12 @@ void main() {
   const uint col = n_pair * 2u;
   const uint k_v4 = K >> 2u;
   const uint n_pairs = nlog >> 1u;
+  const uint a_batch_off = batch * pc.A_STRIDE;
+  // W_STRIDE is in f16vec4 units; w_el is f16vec2[].
+  const uint w_batch_off = batch * (pc.W_STRIDE << 1u);
+  const uint c_batch_off = batch * pc.C_STRIDE;
+  const uint skip_batch_off =
+      ((pc.FLAGS & 2u) != 0u) ? (batch * M * (pc.NPAD >> 1u)) : 0u;
   const bool n_ok = col < nlog;
 
   vec2 acc[8];
@@ -74,12 +82,12 @@ void main() {
   if (n_ok) {
     for (uint k4 = ky; k4 < k_v4; k4 += 16u) {
       const uint k = k4 * 4u;
-      const vec2 w0 = vec2(w_el[(k + 0u) * n_pairs + n_pair]);
-      const vec2 w1 = vec2(w_el[(k + 1u) * n_pairs + n_pair]);
-      const vec2 w2 = vec2(w_el[(k + 2u) * n_pairs + n_pair]);
-      const vec2 w3 = vec2(w_el[(k + 3u) * n_pairs + n_pair]);
+      const vec2 w0 = vec2(w_el[w_batch_off + (k + 0u) * n_pairs + n_pair]);
+      const vec2 w1 = vec2(w_el[w_batch_off + (k + 1u) * n_pairs + n_pair]);
+      const vec2 w2 = vec2(w_el[w_batch_off + (k + 2u) * n_pairs + n_pair]);
+      const vec2 w3 = vec2(w_el[w_batch_off + (k + 3u) * n_pairs + n_pair]);
       for (uint m = 0u; m < M; ++m) {
-        const vec4 av = vec4(a_el[m * k_v4 + k4]);
+        const vec4 av = vec4(a_el[a_batch_off + m * k_v4 + k4]);
         acc[m] = fma(vec2(av.x), w0, acc[m]);
         acc[m] = fma(vec2(av.y), w1, acc[m]);
         acc[m] = fma(vec2(av.z), w2, acc[m]);
@@ -103,16 +111,16 @@ void main() {
   }
   const uint dst_col = pc.DST_COL_OFFSET + col;
   if ((pc.FLAGS & 2u) != 0u) {
-    s += vec2(skip_el[ky * (pc.NPAD >> 1u) + (dst_col >> 1u)]);
+    s += vec2(skip_el[skip_batch_off + ky * (pc.NPAD >> 1u) + (dst_col >> 1u)]);
   }
   s.x = activate(s.x, pc.ACT);
   s.y = activate(s.y, pc.ACT);
   if ((pc.FLAGS & 4u) != 0u) {
-    const uint dst = ky * pc.NPAD + dst_col;
+    const uint dst = c_batch_off + ky * pc.NPAD + dst_col;
     c_el[dst + 0u] = floatBitsToUint(s.x);
     c_el[dst + 1u] = floatBitsToUint(s.y);
   } else {
-    const uint dst = ky * (pc.NPAD >> 1u) + (dst_col >> 1u);
+    const uint dst = c_batch_off + ky * (pc.NPAD >> 1u) + (dst_col >> 1u);
     c_el[dst] = packHalf2x16Clamped(s);
   }
 }

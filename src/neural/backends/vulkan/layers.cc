@@ -878,9 +878,20 @@ void DispatchWinogradGemm(CommandRecorder& recorder, const LayerArenas& arenas,
       arenas.activations.Slice(v_in), arenas.weights.Slice(weights),
       arenas.weights.Slice(weights), arenas.activations.Slice(v_in),
       arenas.activations.Slice(m_out)};
-  recorder.Dispatch(
-      use_small ? KernelId::kGemmF16SlmSmall : KernelId::kGemmF16SlmWino,
-      grid_x, grid_y, 36u, push, bindings);
+  if (m_rows <= 8u && k >= 256u) {
+    const uint32_t tiny_grid_y = static_cast<uint32_t>(DivUp(out_c, 16u));
+    recorder.Dispatch(KernelId::kGemmF16TinyM, 1u, tiny_grid_y, 36u, push,
+                      bindings);
+    return;
+  }
+  // Large-K Winograd convolutions (e.g. T78 C=512) use the faster
+  // 32-step flush kernel; smaller-K nets (T74/T79) keep FLUSH16 for strict
+  // top-1 tie stability.
+  const KernelId gemm_kernel =
+      use_small
+          ? KernelId::kGemmF16SlmSmall
+          : (k >= 256u ? KernelId::kGemmF16Slm : KernelId::kGemmF16SlmWino);
+  recorder.Dispatch(gemm_kernel, grid_x, grid_y, 36u, push, bindings);
 }
 
 void DispatchWinogradInputTransform(CommandRecorder& recorder,
@@ -941,8 +952,10 @@ WinogradResidualBlockLayer::WinogradResidualBlockLayer(
       conv2_w_(weights.conv2_w),
       conv2_b_(weights.conv2_b),
       se_w1_(weights.se_w1),
+      se_b1_(weights.se_b1),
       se_b1b2_(weights.se_b1b2),
       se_w2_(weights.se_w2),
+      se_b2_(weights.se_b2),
       channels_(channels),
       se_hidden_(se_hidden),
       activation_(ActivationId(activation)),
@@ -961,7 +974,8 @@ WinogradResidualBlockLayer::WinogradResidualBlockLayer(
 void WinogradResidualBlockLayer::Eval(CommandRecorder& recorder,
                                       const LayerArenas& arenas, int n,
                                       Tensor skip, Tensor y_out, Tensor v_buf,
-                                      Tensor m_buf) const {
+                                      Tensor m_buf, Tensor se_gap, Tensor se_sb,
+                                      Tensor y_tmp) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint32_t nb = static_cast<uint32_t>(n);
   const uint32_t c = static_cast<uint32_t>(channels_);
@@ -995,10 +1009,41 @@ void WinogradResidualBlockLayer::Eval(CommandRecorder& recorder,
     return;
   }
 
-  // Generic Winograd residual path for arbitrary C/SEK supported by the
-  // dynamic output-transform and SE kernels. v_buf is free after the conv2
-  // GEMM, so reuse it as the NHWC conv2 output scratch (it is larger than
-  // [n][64][C]).
+  // Pipelined Winograd+SE path for arbitrary C/SEK (e.g. T78 C=512):
+  //   1) winograd_out_gap writes conv2 NHWC output to y_tmp and FP32 GAP to
+  //      se_gap (eliminates SE unit's full [NB][64][C] DRAM read for GAP).
+  //   2) se_fc computes sigmoid(scale) and bias into se_sb from se_gap.
+  //   3) se_apply_wino_in reads y_tmp/skip/se_sb readonly, writes y_out and
+  //      optionally fuses the next block's Winograd input transform into v_buf.
+  if (se_gap.bytes != 0 && se_sb.bytes != 0 && y_tmp.bytes != 0) {
+    const uint32_t grid_x = static_cast<uint32_t>(DivUp(c, 32u));
+    const WinogradOutInPush gap_push{nb, c, 0u, 0u};
+    const std::array<BufferSlice, 4> gap_bindings = {
+        arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),
+        arenas.activations.Slice(y_tmp), arenas.activations.Slice(se_gap)};
+    recorder.Dispatch(KernelId::kWinogradOutGap, grid_x, nb, 1u, gap_push,
+                      gap_bindings);
+
+    const SeUnitPush fc_push{nb, c, static_cast<uint32_t>(se_hidden_),
+                             activation_, 0u};
+    const std::array<BufferSlice, 6> fc_bindings = {
+        arenas.activations.Slice(se_gap), arenas.weights.Slice(se_w1_),
+        arenas.weights.Slice(se_b1_),     arenas.weights.Slice(se_w2_),
+        arenas.weights.Slice(se_b2_),     arenas.activations.Slice(se_sb)};
+    recorder.Dispatch(KernelId::kSeFc, nb, 1u, 1u, fc_push, fc_bindings);
+
+    const WinogradOutInPush apply_push{nb, c, activation_,
+                                       write_v_next_ ? 1u : 0u};
+    const std::array<BufferSlice, 5> apply_bindings = {
+        arenas.activations.Slice(y_tmp), arenas.activations.Slice(skip),
+        arenas.activations.Slice(se_sb), arenas.activations.Slice(y_out),
+        arenas.activations.Slice(v_buf)};
+    recorder.Dispatch(KernelId::kSeApplyWinoIn, grid_x, nb, 1u, apply_push,
+                      apply_bindings);
+    return;
+  }
+
+  // Fallback generic Winograd residual path when se_gap/se_sb are omitted.
   const WinogradOutInPush out2_push{nb, c, 0u /*ACT_NONE*/, 1u};
   const std::array<BufferSlice, 4> out2_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),

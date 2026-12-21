@@ -1,0 +1,106 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Winograd F(4x4, 3x3) Output Transform + Bias + fused Global Average Pool.
+//
+// Used for non-128/192 residual blocks (e.g. T78 C=512) to eliminate the SE
+// unit's full [NB][64][C] DRAM read for GAP: writes NHWC conv2 output to Y
+// and writes the FP32 channel mean [NB][C] to Gap in one pass.
+//
+// Decomposition: local_size_x = 128 = 4 tiles (t = tid>>5) x 32 consecutive
+// channels (tx = tid&31, 64 B full cache line per tile across 2 SG16 subgroups).
+// Shared memory: gap_t[4][32] float = 512 B, 1 barrier.
+// Grid: x = ceil(C / 32), y = NB, z = 1.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+#include "winograd_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint NB;
+  uint C;
+  uint ACT;
+  uint FLAGS;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer M { float16_t m_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Bias { float bias_el[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Y { float16_t y_el[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Gap { float gap_el[]; };
+
+shared float gap_t[4][32];  // 512 B
+
+void main() {
+  const uint n = gl_WorkGroupID.y;
+  if (n >= pc.NB) return;  // workgroup-uniform
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 31u;
+  const uint t = tid >> 5u;  // 0..3 tile
+  const uint c = gl_WorkGroupID.x * 32u + tx;
+  const bool c_ok = c < pc.C;
+  const uint total_nt = pc.NB * 4u;
+  const uint nt = n * 4u + t;
+  const uint slice_stride = total_nt * pc.C;
+  const uint tile_off = nt * pc.C + c;
+  const uint ty_base = (t >> 1u) * 4u;
+  const uint tx_base = (t & 1u) * 4u;
+
+  float tile_sum = 0.0f;
+  if (c_ok) {
+    float tmp[4][6];
+    for (uint col = 0u; col < 6u; ++col) {
+      const float m0 = float(m_el[(0u * 6u + col) * slice_stride + tile_off]);
+      const float m1 = float(m_el[(1u * 6u + col) * slice_stride + tile_off]);
+      const float m2 = float(m_el[(2u * 6u + col) * slice_stride + tile_off]);
+      const float m3 = float(m_el[(3u * 6u + col) * slice_stride + tile_off]);
+      const float m4 = float(m_el[(4u * 6u + col) * slice_stride + tile_off]);
+      const float m5 = float(m_el[(5u * 6u + col) * slice_stride + tile_off]);
+      wino_at_6(m0, m1, m2, m3, m4, m5, tmp[0][col], tmp[1][col], tmp[2][col],
+                tmp[3][col]);
+    }
+
+    const float bias = bias_el[c];
+    const uint y_board_base = n * 64u * pc.C + c;
+    for (uint r = 0u; r < 4u; ++r) {
+      float o0, o1, o2, o3;
+      wino_at_6(tmp[r][0], tmp[r][1], tmp[r][2], tmp[r][3], tmp[r][4],
+                tmp[r][5], o0, o1, o2, o3);
+      const float v0 = o0 + bias;
+      const float v1 = o1 + bias;
+      const float v2 = o2 + bias;
+      const float v3 = o3 + bias;
+      tile_sum += v0 + v1 + v2 + v3;
+      const uint hw0 = (ty_base + r) * 8u + tx_base;
+      y_el[y_board_base + (hw0 + 0u) * pc.C] = to_f16_clamped(v0);
+      y_el[y_board_base + (hw0 + 1u) * pc.C] = to_f16_clamped(v1);
+      y_el[y_board_base + (hw0 + 2u) * pc.C] = to_f16_clamped(v2);
+      y_el[y_board_base + (hw0 + 3u) * pc.C] = to_f16_clamped(v3);
+    }
+  }
+  gap_t[t][tx] = tile_sum;
+  barrier();
+  if (t == 0u && c_ok) {
+    gap_el[n * pc.C + c] =
+        (gap_t[0][tx] + gap_t[1][tx] + gap_t[2][tx] + gap_t[3][tx]) *
+        (1.0f / 64.0f);
+  }
+}
