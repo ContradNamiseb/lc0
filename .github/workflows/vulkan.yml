@@ -68,7 +68,7 @@ jobs:
             -Dvulkan=true -Dblas=true -Dgtest=true -Dnative_arch=false
 
       - name: Build
-        run: ninja -C build lc0 vk_common_test vk_t74_test vk_extended_check
+        run: ninja -C build lc0 vk_common_test vk_t74_test vk_t79_test vk_extended_check
 
       - name: Validate SPIR-V shaders
         run: |
