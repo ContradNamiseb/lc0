@@ -1251,6 +1251,8 @@ if get_option('gtest')
       executable('vk_common_test',
                  'src/neural/backends/vulkan/vk_common_test.cc',
                  'src/neural/backends/vulkan/vulkan_loader.cc',
+                 'src/neural/backends/vulkan/vulkan_context.cc',
+                 'src/neural/backends/vulkan/vulkan_pipeline.cc',
                  'src/utils/logging.cc',
                  vulkan_shader_headers,
         include_directories: includes,

@@ -38,7 +38,7 @@ const ShaderInfo& GetShaderInfo(KernelId kernel) {
        3, false},
       {"conv3x3_direct", kConv3x3DirectSpv, ArrayWords(kConv3x3DirectSpv), 128,
        0, 5, true},
-      {"se_unit", kSeUnitSpv, ArrayWords(kSeUnitSpv), 128, 14336, 7, true},
+      {"se_unit", kSeUnitSpv, ArrayWords(kSeUnitSpv), 128, 14720, 7, true},
       {"gemm_f16_tiled", kGemmF16TiledSpv, ArrayWords(kGemmF16TiledSpv), 128, 0,
        5, true},
       {"residual_act", kResidualActSpv, ArrayWords(kResidualActSpv), 256, 0, 4,

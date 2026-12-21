@@ -126,6 +126,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   opt_batch_size_ = std::clamp(opt_batch, min_batch_size_, max_batch_size_);
   timeout_ns_ = timeout_ns;
   debug_checks_ = debug_checks;
+  pipeline_cache_path_ = pipeline_cache;
   wdl_ = file.format().network_format().value() ==
          pblczero::NetworkFormat::VALUE_WDL;
   moves_left_ = file.format().network_format().moves_left() ==
@@ -174,13 +175,17 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     required_subgroup_size_ =
         context_->ResolveSubgroupSize(static_cast<uint32_t>(subgroup_size));
   } else {
-    // Auto default: prefer the smallest supported pin-able subgroup size
-    // (required SG=8 is dramatically faster than SG=32 on Iris Xe). Fixed
-    // subgroup-size devices succeed on their fixed size and return 0.
+    // Auto default: T1 attention-body nets measure a clear win at SG=16
+    // across B=1..256; T74/T79 strongly prefer SG=8. Prefer the measured
+    // default first, then fall back through the supported sizes subject to
+    // candidate * maxComputeWorkgroupSubgroups >= 128 (VUID-02756).
+    const std::array<uint32_t, 3> candidates =
+        attention_body_ ? std::array<uint32_t, 3>{16u, 8u, 32u}
+                        : std::array<uint32_t, 3>{8u, 16u, 32u};
     bool resolved = false;
     const uint32_t max_subgroups =
         context_->DeviceInfo().MaxComputeWorkgroupSubgroups();
-    for (uint32_t candidate : {8u, 16u, 32u}) {
+    for (uint32_t candidate : candidates) {
       if (max_subgroups != 0 &&
           static_cast<uint64_t>(candidate) * max_subgroups < 128u) {
         continue;
@@ -538,6 +543,9 @@ VulkanNetwork::~VulkanNetwork() {
   {
     std::lock_guard<std::mutex> lock(inputs_outputs_lock_);
     free_inputs_outputs_.clear();
+  }
+  if (context_ != nullptr && !pipeline_cache_path_.empty()) {
+    context_->SavePipelineCache(pipeline_cache_path_);
   }
   if (timed_out_ != nullptr && timed_out_->load()) {
     activations_arena_.release();

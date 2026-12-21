@@ -406,6 +406,11 @@ void VulkanContext::LoadPipelineCache(const std::string& path) {
          << "'.";
     return;
   }
+  if (data.size() < 32) {
+    CERR << "WARNING: ignoring corrupt/truncated Vulkan pipeline cache file '"
+         << path << "' (" << data.size() << " bytes).";
+    return;
+  }
   loaded_pipeline_cache_paths_.insert(cache_key);
   // Corrupt payload bytes are tolerated by vkCreatePipelineCache (it creates
   // an empty cache). Any actual Vulkan error here is an allocation or device
@@ -420,6 +425,111 @@ void VulkanContext::LoadPipelineCache(const std::string& path) {
   } catch (...) {
     MarkPoisoned();
     throw;
+  }
+}
+
+void VulkanContext::SavePipelineCache(const std::string& path) noexcept {
+  if (path.empty()) return;
+  try {
+    std::lock_guard<std::mutex> lock(pipeline_mutex_);
+    if (IsPoisoned() || pipeline_cache_ == nullptr) return;
+
+    size_t data_size = 0;
+    VkResult result = pipeline_cache_->GetData(&data_size, nullptr);
+    if (result != VK_SUCCESS) {
+      CERR << "WARNING: vkGetPipelineCacheData failed (" << VkResultName(result)
+           << "); not saving Vulkan pipeline cache '" << path << "'.";
+      return;
+    }
+    if (data_size == 0) return;
+    if (static_cast<uint64_t>(data_size) > kMaxPipelineCacheFileSize) {
+      CERR << "WARNING: Vulkan pipeline cache for '" << path << "' is "
+           << data_size << " bytes, exceeding the " << kMaxPipelineCacheFileSize
+           << " byte limit; not saving.";
+      return;
+    }
+
+    std::vector<char> data;
+    bool complete = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      if (data_size == 0 ||
+          static_cast<uint64_t>(data_size) > kMaxPipelineCacheFileSize) {
+        CERR << "WARNING: Vulkan pipeline cache size grew past the "
+             << kMaxPipelineCacheFileSize << " byte limit while saving '"
+             << path << "'; not saving.";
+        return;
+      }
+      data.resize(data_size);
+      size_t written = data_size;
+      result = pipeline_cache_->GetData(&written, data.data());
+      if (result == VK_SUCCESS) {
+        if (written > data.size()) {
+          CERR << "WARNING: vkGetPipelineCacheData reported more bytes ("
+               << written << ") than requested (" << data.size()
+               << ") while saving '" << path << "'; not saving.";
+          return;
+        }
+        data.resize(written);
+        complete = true;
+        break;
+      }
+      if (result == VK_INCOMPLETE) {
+        if (written == 0) break;
+        data_size = written;
+        continue;
+      }
+      CERR << "WARNING: vkGetPipelineCacheData failed (" << VkResultName(result)
+           << "); not saving Vulkan pipeline cache '" << path << "'.";
+      return;
+    }
+    if (!complete || data.empty()) {
+      CERR << "WARNING: vkGetPipelineCacheData did not return a complete cache "
+              "for '"
+           << path << "'; not saving.";
+      return;
+    }
+
+    const std::filesystem::path target(path);
+    const std::filesystem::path temp(target.string() + ".tmp");
+    {
+      std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+      if (!out) {
+        CERR << "WARNING: cannot open Vulkan pipeline cache temporary file '"
+             << temp.string() << "' for writing.";
+        return;
+      }
+      out.write(data.data(), static_cast<std::streamsize>(data.size()));
+      out.flush();
+      out.close();
+      if (!out) {
+        std::error_code remove_error;
+        std::filesystem::remove(temp, remove_error);
+        CERR << "WARNING: failed to write Vulkan pipeline cache temporary "
+                "file '"
+             << temp.string() << "'.";
+        return;
+      }
+    }
+    std::error_code rename_error;
+    std::filesystem::rename(temp, target, rename_error);
+    if (rename_error) {
+      // Some platforms do not replace an existing destination on rename.
+      std::error_code remove_error;
+      std::filesystem::remove(target, remove_error);
+      rename_error.clear();
+      std::filesystem::rename(temp, target, rename_error);
+    }
+    if (rename_error) {
+      std::error_code remove_error;
+      std::filesystem::remove(temp, remove_error);
+      CERR << "WARNING: failed to replace Vulkan pipeline cache '" << path
+           << "': " << rename_error.message() << ".";
+    }
+  } catch (...) {
+    try {
+      CERR << "WARNING: failed to save Vulkan pipeline cache '" << path << "'.";
+    } catch (...) {
+    }
   }
 }
 

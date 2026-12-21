@@ -1380,6 +1380,10 @@ class PipelineCache {
     return owner_.dispatch->vkMergePipelineCaches(owner_.device, cache_.Get(),
                                                   1, &source);
   }
+  VkResult GetData(size_t* size, void* data) const {
+    return owner_.dispatch->vkGetPipelineCacheData(owner_.device, cache_.Get(),
+                                                   size, data);
+  }
 
  private:
   DeviceOwner owner_;

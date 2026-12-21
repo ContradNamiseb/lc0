@@ -88,6 +88,9 @@ class VulkanContext {
   VkDescriptorSetLayout GetDescriptorSetLayout(uint32_t num_bindings);
   VkPipelineLayout GetPipelineLayout(uint32_t num_bindings);
   void LoadPipelineCache(const std::string& path);
+  // Best-effort atomic save of the device pipeline cache. Never throws; warns
+  // and leaves the destination untouched on failure. Skips poisoned contexts.
+  void SavePipelineCache(const std::string& path) noexcept;
 
   std::mutex& QueueMutex() { return queue_mutex_; }
   void MarkPoisoned() { poisoned_.store(true, std::memory_order_release); }
