@@ -1,0 +1,394 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "vulkan_context.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "utils/logging.h"
+
+namespace lczero {
+namespace vulkan_backend {
+
+namespace {
+
+bool HasValidationLayer() {
+  VulkanLoader& loader = VulkanLoader::Get();
+  if (!loader.Loaded()) throw Exception(loader.Error());
+  const std::vector<VkLayerProperties> layers =
+      EnumerateVulkanArray<VkLayerProperties>(
+          [&loader](uint32_t* count, VkLayerProperties* data) {
+            return loader.vkEnumerateInstanceLayerProperties(count, data);
+          });
+  for (const VkLayerProperties& layer : layers) {
+    if (std::strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+class VulkanRuntime {
+ public:
+  VulkanContext& GetContext(int gpu_id, bool validation, bool verbose) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!instance_) {
+      if (validation && !HasValidationLayer()) {
+        throw Exception(
+            "Validation layer VK_LAYER_KHRONOS_validation is not available "
+            "(install Vulkan SDK/validation layers or omit validation=true).");
+      }
+      validation_ = validation;
+      validation_decided_ = true;
+      instance_ = std::make_unique<Instance>(validation_);
+    } else if (validation_decided_ && validation != validation_) {
+      CERR << "WARNING: validation option differs from the process-wide "
+              "Vulkan decision; keeping validation="
+           << (validation_ ? "true" : "false") << ".";
+    }
+    auto it = contexts_.find(gpu_id);
+    if (it != contexts_.end()) return *it->second;
+    std::unique_ptr<VulkanContext> context(
+        new VulkanContext(*instance_, gpu_id, verbose));
+    VulkanContext& ref = *context;
+    contexts_.emplace(gpu_id, std::move(context));
+    return ref;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::unique_ptr<Instance> instance_;
+  bool validation_decided_ = false;
+  bool validation_ = false;
+  std::unordered_map<int, std::unique_ptr<VulkanContext>> contexts_;
+};
+
+namespace {
+
+VulkanRuntime& Runtime() {
+  static VulkanRuntime* runtime = new VulkanRuntime();
+  return *runtime;
+}
+
+}  // namespace
+
+VulkanContext& VulkanContext::Get(int gpu_id, bool validation, bool verbose) {
+  return Runtime().GetContext(gpu_id, validation, verbose);
+}
+
+namespace {
+
+Device OpenDevice(const Instance& instance, int gpu_id) {
+  const PhysicalDeviceInfo physical = PickPhysicalDevice(instance, gpu_id);
+  return Device(instance, physical.physical_device, physical.queue_family,
+                Device::Options{});
+}
+
+}  // namespace
+
+VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
+    : gpu_id_(gpu_id), device_(OpenDevice(instance, gpu_id)) {
+  const VkPhysicalDeviceProperties& props = device_.Properties();
+  const VkPhysicalDeviceLimits& limits = props.limits;
+  limits_.properties = limits;
+  limits_.max_storage_buffer_range = limits.maxStorageBufferRange;
+  if (limits_.max_storage_buffer_range == 0) {
+    throw Exception("Vulkan device reports maxStorageBufferRange of zero.");
+  }
+  limits_.max_arena_range =
+      std::min<uint64_t>(limits_.max_storage_buffer_range, kDefaultArenaRange);
+  if (limits_.max_arena_range == 0) {
+    throw Exception("Vulkan arena range limit is zero.");
+  }
+  limits_.arena_alignment =
+      std::max<uint64_t>(64, limits.minStorageBufferOffsetAlignment);
+  if ((limits_.arena_alignment & (limits_.arena_alignment - 1)) != 0) {
+    throw Exception(
+        "Vulkan storage-buffer offset alignment is not a power of "
+        "two.");
+  }
+  limits_.max_push_constants = limits.maxPushConstantsSize;
+  if (limits_.max_push_constants < kPushConstantBytes) {
+    throw Exception("Device supports only " +
+                    std::to_string(limits_.max_push_constants) +
+                    " push-constant bytes; Vulkan backend needs " +
+                    std::to_string(kPushConstantBytes) + ".");
+  }
+  limits_.max_storage_buffers_per_stage =
+      limits.maxPerStageDescriptorStorageBuffers;
+  limits_.max_storage_buffers_per_set = limits.maxDescriptorSetStorageBuffers;
+  if (limits_.max_storage_buffers_per_stage < kMaxDescriptorBindings ||
+      limits_.max_storage_buffers_per_set < kMaxDescriptorBindings) {
+    throw Exception("Device supports only " +
+                    std::to_string(limits_.max_storage_buffers_per_stage) +
+                    " storage buffers per stage (" +
+                    std::to_string(limits_.max_storage_buffers_per_set) +
+                    " per set); Vulkan backend kernels need " +
+                    std::to_string(kMaxDescriptorBindings) + ".");
+  }
+
+  VkPhysicalDeviceSubgroupProperties subgroup_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+  VkPhysicalDeviceProperties2 props2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  props2.pNext = &subgroup_props;
+  instance.Dispatch().vkGetPhysicalDeviceProperties2(
+      device_.PhysicalDeviceHandle(), &props2);
+  limits_.subgroup_size = subgroup_props.subgroupSize;
+  limits_.has_subgroup_size_control = device_.HasSubgroupSizeControl();
+  limits_.has_compute_full_subgroups = device_.HasComputeFullSubgroups();
+  limits_.required_subgroup_size_stages = device_.RequiredSubgroupSizeStages();
+
+  pipeline_cache_ = std::make_unique<PipelineCache>(device_);
+
+  if (verbose) {
+    CERR << "Vulkan GPU " << gpu_id_ << ": " << props.deviceName;
+    CERR << "Vulkan API " << VK_VERSION_MAJOR(props.apiVersion) << "."
+         << VK_VERSION_MINOR(props.apiVersion) << "."
+         << VK_VERSION_PATCH(props.apiVersion) << ", driver "
+         << props.driverVersion;
+    CERR << "Vulkan limits: maxStorageBufferRange="
+         << limits_.max_storage_buffer_range
+         << ", maxArenaRange=" << limits_.max_arena_range
+         << ", maxComputeSharedMemorySize=" << limits.maxComputeSharedMemorySize
+         << ", maxComputeWorkGroupInvocations="
+         << limits.maxComputeWorkGroupInvocations
+         << ", subgroupSize=" << limits_.subgroup_size
+         << ", subgroupSizeControl="
+         << (limits_.has_subgroup_size_control ? "true" : "false");
+  }
+}
+
+uint32_t VulkanContext::ResolveSubgroupSize(
+    uint32_t requested_subgroup_size) const {
+  if (requested_subgroup_size == 0) {
+    if (!IsSupportedSubgroupSize(limits_.subgroup_size)) {
+      throw Exception(
+          "Device cannot provide a supported default subgroup "
+          "size (got " +
+          std::to_string(limits_.subgroup_size) + ").");
+    }
+    return 0;
+  }
+  if (!IsSupportedSubgroupSize(requested_subgroup_size)) {
+    throw Exception("Device cannot provide a subgroup size of " +
+                    std::to_string(requested_subgroup_size) + ".");
+  }
+  // The device's default subgroup size already matches the request; avoid
+  // requesting an explicit subgroup size specialization (which is slower on
+  // this driver) while keeping the effective subgroup-size contract intact.
+  if (requested_subgroup_size == limits_.subgroup_size) return 0;
+  if (limits_.has_subgroup_size_control &&
+      (limits_.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) !=
+          0 &&
+      requested_subgroup_size >= device_.MinSubgroupSize() &&
+      requested_subgroup_size <= device_.MaxSubgroupSize()) {
+    return requested_subgroup_size;
+  }
+  throw Exception("Device cannot provide a subgroup size of " +
+                  std::to_string(requested_subgroup_size) + ".");
+}
+
+void VulkanContext::ValidateKernel(KernelId kernel,
+                                   uint32_t required_subgroup_size) const {
+  const ShaderInfo& info = GetShaderInfo(kernel);
+  const VkPhysicalDeviceLimits& limits = limits_.properties;
+  if (info.shared_bytes > limits.maxComputeSharedMemorySize) {
+    throw Exception("Device supports only " +
+                    std::to_string(limits.maxComputeSharedMemorySize) +
+                    " compute shared memory bytes per workgroup; kernel " +
+                    info.name + " needs " + std::to_string(info.shared_bytes) +
+                    ".");
+  }
+  if (info.local_size_x == 0 ||
+      info.local_size_x > limits.maxComputeWorkGroupInvocations ||
+      info.local_size_x > limits.maxComputeWorkGroupSize[0]) {
+    throw Exception("Device supports only " +
+                    std::to_string(limits.maxComputeWorkGroupInvocations) +
+                    " compute invocations per workgroup; kernel " + info.name +
+                    " needs " + std::to_string(info.local_size_x) + ".");
+  }
+  if (info.binding_count > limits_.max_storage_buffers_per_stage ||
+      info.binding_count > limits_.max_storage_buffers_per_set) {
+    throw Exception("Device supports only " +
+                    std::to_string(limits_.max_storage_buffers_per_stage) +
+                    " storage buffers per stage; kernel " + info.name +
+                    " needs " + std::to_string(info.binding_count) + ".");
+  }
+  if (required_subgroup_size != 0 &&
+      (info.local_size_x % required_subgroup_size) == 0 &&
+      !limits_.has_compute_full_subgroups) {
+    throw Exception(
+        "Device does not enable computeFullSubgroups feature required by "
+        "kernel " +
+        std::string(info.name) + ".");
+  }
+  if (required_subgroup_size != 0 &&
+      required_subgroup_size > info.local_size_x) {
+    throw Exception(
+        "Required subgroup size " + std::to_string(required_subgroup_size) +
+        " exceeds kernel local size " + std::to_string(info.local_size_x) +
+        " for kernel " + info.name + ".");
+  }
+}
+
+VkDescriptorSetLayout VulkanContext::GetDescriptorSetLayoutLocked(
+    uint32_t num_bindings) {
+  if (num_bindings == 0 || num_bindings > kMaxDescriptorBindings) {
+    throw Exception("Unsupported Vulkan descriptor binding count: " +
+                    std::to_string(num_bindings) + ".");
+  }
+  auto& slot = descriptor_set_layouts_[num_bindings - 1];
+  if (slot == nullptr) {
+    std::vector<VkDescriptorSetLayoutBinding> bindings(num_bindings);
+    for (uint32_t i = 0; i < num_bindings; ++i) {
+      bindings[i].binding = i;
+      bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      bindings[i].descriptorCount = 1;
+      bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+      bindings[i].pImmutableSamplers = nullptr;
+    }
+    slot = std::make_unique<DescriptorSetLayout>(device_, bindings);
+  }
+  return slot->Get();
+}
+
+VkPipelineLayout VulkanContext::GetPipelineLayoutLocked(uint32_t num_bindings) {
+  if (num_bindings == 0 || num_bindings > kMaxDescriptorBindings) {
+    throw Exception("Unsupported Vulkan descriptor binding count: " +
+                    std::to_string(num_bindings) + ".");
+  }
+  auto& slot = pipeline_layouts_[num_bindings - 1];
+  if (slot == nullptr) {
+    auto& layout_slot = descriptor_set_layouts_[num_bindings - 1];
+    if (layout_slot == nullptr) {
+      GetDescriptorSetLayoutLocked(num_bindings);
+    }
+    const std::vector<VkPushConstantRange> ranges = {
+        {VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushConstantBytes}};
+    slot = std::make_unique<PipelineLayout>(device_, *layout_slot, ranges);
+  }
+  return slot->Get();
+}
+
+VkDescriptorSetLayout VulkanContext::GetDescriptorSetLayout(
+    uint32_t num_bindings) {
+  std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  return GetDescriptorSetLayoutLocked(num_bindings);
+}
+
+VkPipelineLayout VulkanContext::GetPipelineLayout(uint32_t num_bindings) {
+  std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  return GetPipelineLayoutLocked(num_bindings);
+}
+
+VkPipeline VulkanContext::GetPipeline(KernelId kernel,
+                                      uint32_t required_subgroup_size) {
+  std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  EnsureNotPoisoned();
+  ValidateKernel(kernel, required_subgroup_size);
+  const PipelineKey key{kernel, required_subgroup_size};
+  auto it = pipelines_.find(key);
+  if (it != pipelines_.end()) return it->second->Get();
+  const ShaderInfo& info = GetShaderInfo(kernel);
+  const VkPipelineLayout layout = GetPipelineLayoutLocked(info.binding_count);
+  ShaderModule module(device_, info.spirv, info.word_count);
+  const bool require_full_subgroups =
+      required_subgroup_size != 0 &&
+      (info.local_size_x % required_subgroup_size) == 0;
+  auto pipeline = std::make_unique<Pipeline>(
+      device_, layout, pipeline_cache_->Get(), module, "main",
+      std::vector<VkSpecializationMapEntry>{}, nullptr, 0,
+      required_subgroup_size, require_full_subgroups);
+  const VkPipeline handle = pipeline->Get();
+  pipelines_.emplace(key, std::move(pipeline));
+  return handle;
+}
+
+void VulkanContext::LoadPipelineCache(const std::string& path) {
+  if (path.empty()) return;
+  std::lock_guard<std::mutex> lock(pipeline_mutex_);
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) return;
+  const std::streamoff file_size = file.tellg();
+  if (file_size <= 0) return;
+  if (static_cast<uint64_t>(file_size) > kMaxPipelineCacheFileSize) {
+    CERR << "WARNING: ignoring oversized Vulkan pipeline cache file '" << path
+         << "' (" << file_size << " bytes).";
+    return;
+  }
+  std::vector<char> data(static_cast<size_t>(file_size));
+  file.seekg(0, std::ios::beg);
+  if (!file.read(data.data(), static_cast<std::streamsize>(data.size()))) {
+    CERR << "WARNING: failed to read Vulkan pipeline cache file '" << path
+         << "'.";
+    return;
+  }
+  try {
+    auto loaded =
+        std::make_unique<PipelineCache>(device_, data.data(), data.size());
+    pipeline_cache_ = std::move(loaded);
+  } catch (const Exception& e) {
+    CERR << "WARNING: ignoring invalid Vulkan pipeline cache file '" << path
+         << "': " << e.what();
+  }
+}
+
+void VulkanContext::EnsureNotPoisoned() const {
+  if (poisoned_.load(std::memory_order_acquire)) {
+    throw Exception(
+        "Vulkan context is poisoned after a previous GPU timeout or device "
+        "loss; restart the process.");
+  }
+}
+
+void VulkanContext::SubmitLocked(VkSubmitInfo* submit_info, VkFence fence) {
+  EnsureNotPoisoned();
+  const VkResult result =
+      device_.Dispatch().vkQueueSubmit(Queue(), 1, submit_info, fence);
+  if (result != VK_SUCCESS) {
+    if (result == VK_ERROR_DEVICE_LOST) MarkPoisoned();
+    CheckVk(result, "vkQueueSubmit", __FILE__, __LINE__);
+  }
+}
+
+void VulkanContext::WaitFence(VkFence fence, uint64_t timeout_ns) const {
+  const VkResult result = device_.Dispatch().vkWaitForFences(
+      DeviceHandle(), 1, &fence, VK_TRUE, timeout_ns);
+  if (result == VK_TIMEOUT) {
+    const_cast<VulkanContext*>(this)->MarkPoisoned();
+    throw Exception("Vulkan GPU did not complete within " +
+                    std::to_string(timeout_ns / 1000000ULL) +
+                    " ms; possible driver hang/TDR.");
+  }
+  if (result == VK_ERROR_DEVICE_LOST) {
+    const_cast<VulkanContext*>(this)->MarkPoisoned();
+  }
+  CheckVk(result, "vkWaitForFences", __FILE__, __LINE__);
+}
+
+}  // namespace vulkan_backend
+}  // namespace lczero

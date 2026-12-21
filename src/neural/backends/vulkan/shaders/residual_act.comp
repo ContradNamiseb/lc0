@@ -1,0 +1,124 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// (5) Elementwise / residual kernel, fp16 NHWC (one invocation = 8 adjacent
+// channels = 16 bytes).
+//
+//   MODE 0: y = act(a + b)                 a, b full fp16 tensors
+//   MODE 1: y = act(a + bias[c])           bias fp32 [NROW], c = i mod NROW
+//   MODE 2: y = act(a)                     activation only
+//   MODE 3: y = act(a * sb[r*2*NROW + c] + sb[r*2*NROW + NROW + c] + b)
+//           SE apply with precomputed per-(row, channel) scale/bias
+//           (sb fp32, r = row index = i / NROW); matches CUDA globalScale.
+//
+// Activation ids are the internal ids of lc0_common.glsl.
+// Runtime parameters: push { uint TOTAL; uint NROW; uint ACT; uint MODE; }
+// (16 bytes). TOTAL is a multiple of 8; NROW must be a multiple of 8 for
+// modes 1/3. Host binds valid buffers for all 4 bindings (unused B/CB alias A).
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
+//          -o built/residual_act.spv residual_act.comp
+#version 450
+#include "lc0_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+  uint TOTAL;  // elements, multiple of 8
+  uint NROW;   // elements per row (MODE 1, 3), multiple of 8
+  uint ACT;
+  uint MODE;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer A { uint a_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B { uint b_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer CB { float cb_el[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Y { uint y_el[]; };
+
+void main() {
+  const uint i8 = gl_GlobalInvocationID.x * 8u;
+  if (i8 >= pc.TOTAL) return;
+  const uint base = i8 >> 1;
+  const vec4 a0 =
+      vec4(unpackHalf2x16(a_el[base]), unpackHalf2x16(a_el[base + 1u]));
+  const vec4 a1 =
+      vec4(unpackHalf2x16(a_el[base + 2u]), unpackHalf2x16(a_el[base + 3u]));
+  vec4 y0;
+  vec4 y1;
+  if (pc.MODE == 0u) {
+    const vec4 b0 =
+        vec4(unpackHalf2x16(b_el[base]), unpackHalf2x16(b_el[base + 1u]));
+    const vec4 b1 =
+        vec4(unpackHalf2x16(b_el[base + 2u]), unpackHalf2x16(b_el[base + 3u]));
+    y0 = vec4(activate(a0.x + b0.x, pc.ACT), activate(a0.y + b0.y, pc.ACT),
+              activate(a0.z + b0.z, pc.ACT), activate(a0.w + b0.w, pc.ACT));
+    y1 = vec4(activate(a1.x + b1.x, pc.ACT), activate(a1.y + b1.y, pc.ACT),
+              activate(a1.z + b1.z, pc.ACT), activate(a1.w + b1.w, pc.ACT));
+  } else if (pc.MODE == 1u) {
+    const uint c = i8 % pc.NROW;
+    y0 = vec4(activate(a0.x + cb_el[c], pc.ACT),
+              activate(a0.y + cb_el[c + 1u], pc.ACT),
+              activate(a0.z + cb_el[c + 2u], pc.ACT),
+              activate(a0.w + cb_el[c + 3u], pc.ACT));
+    y1 = vec4(activate(a1.x + cb_el[c + 4u], pc.ACT),
+              activate(a1.y + cb_el[c + 5u], pc.ACT),
+              activate(a1.z + cb_el[c + 6u], pc.ACT),
+              activate(a1.w + cb_el[c + 7u], pc.ACT));
+  } else if (pc.MODE == 2u) {
+    y0 = vec4(activate(a0.x, pc.ACT), activate(a0.y, pc.ACT),
+              activate(a0.z, pc.ACT), activate(a0.w, pc.ACT));
+    y1 = vec4(activate(a1.x, pc.ACT), activate(a1.y, pc.ACT),
+              activate(a1.z, pc.ACT), activate(a1.w, pc.ACT));
+  } else {
+    const uint r = i8 / pc.NROW;
+    const uint c = i8 - r * pc.NROW;
+    const uint sb = r * (2u * pc.NROW);
+    const vec4 b0 =
+        vec4(unpackHalf2x16(b_el[base]), unpackHalf2x16(b_el[base + 1u]));
+    const vec4 b1 =
+        vec4(unpackHalf2x16(b_el[base + 2u]), unpackHalf2x16(b_el[base + 3u]));
+    y0 = vec4(
+        activate(a0.x * cb_el[sb + c] + cb_el[sb + pc.NROW + c] + b0.x,
+                 pc.ACT),
+        activate(a0.y * cb_el[sb + c + 1u] + cb_el[sb + pc.NROW + c + 1u] +
+                     b0.y,
+                 pc.ACT),
+        activate(a0.z * cb_el[sb + c + 2u] + cb_el[sb + pc.NROW + c + 2u] +
+                     b0.z,
+                 pc.ACT),
+        activate(a0.w * cb_el[sb + c + 3u] + cb_el[sb + pc.NROW + c + 3u] +
+                     b0.w,
+                 pc.ACT));
+    y1 = vec4(
+        activate(a1.x * cb_el[sb + c + 4u] + cb_el[sb + pc.NROW + c + 4u] +
+                     b1.x,
+                 pc.ACT),
+        activate(a1.y * cb_el[sb + c + 5u] + cb_el[sb + pc.NROW + c + 5u] +
+                     b1.y,
+                 pc.ACT),
+        activate(a1.z * cb_el[sb + c + 6u] + cb_el[sb + pc.NROW + c + 6u] +
+                     b1.z,
+                 pc.ACT),
+        activate(a1.w * cb_el[sb + c + 7u] + cb_el[sb + pc.NROW + c + 7u] +
+                     b1.w,
+                 pc.ACT));
+  }
+  y_el[base + 0u] = packHalf2x16Clamped(y0.xy);
+  y_el[base + 1u] = packHalf2x16Clamped(y0.zw);
+  y_el[base + 2u] = packHalf2x16Clamped(y1.xy);
+  y_el[base + 3u] = packHalf2x16Clamped(y1.zw);
+}

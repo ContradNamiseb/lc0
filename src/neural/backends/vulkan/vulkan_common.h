@@ -54,6 +54,20 @@ inline uint64_t DivUp(uint64_t dividend, uint64_t divisor) {
   return (dividend / divisor) + (dividend % divisor != 0 ? 1 : 0);
 }
 
+inline uint64_t CheckedAdd(uint64_t a, uint64_t b) {
+  if (a > std::numeric_limits<uint64_t>::max() - b) {
+    throw Exception("Integer overflow in Vulkan backend size calculation.");
+  }
+  return a + b;
+}
+
+inline uint64_t CheckedMul(uint64_t a, uint64_t b) {
+  if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+    throw Exception("Integer overflow in Vulkan backend size calculation.");
+  }
+  return a * b;
+}
+
 inline std::string VkResultName(VkResult result) {
   switch (result) {
     case VK_SUCCESS:
@@ -588,6 +602,7 @@ class Device {
   Device& operator=(const Device&) = delete;
   Device(Device&&) = delete;
   Device& operator=(Device&&) = delete;
+  VkPhysicalDevice PhysicalDeviceHandle() const { return physical_device_; }
   VkDevice Get() const { return device_.Get(); }
   const DeviceDispatch& Dispatch() const { return dispatch_; }
   VkQueue Queue() const { return queue_; }
@@ -598,6 +613,9 @@ class Device {
   }
   bool HasRobustness2() const { return has_robustness2_; }
   bool HasMaintenance5() const { return has_maintenance5_; }
+  VkDeviceSize NonCoherentAtomSize() const {
+    return properties_.limits.nonCoherentAtomSize;
+  }
   bool HasSubgroupSizeControl() const { return has_subgroup_size_control_; }
   bool HasComputeFullSubgroups() const { return has_compute_full_subgroups_; }
   uint32_t MinSubgroupSize() const { return min_subgroup_size_; }
@@ -1109,10 +1127,12 @@ class Buffer {
   UniqueHandle<VkBuffer, DeviceOwner, BufferDeleter> buffer_;
 };
 
-// Host-side bump allocator for one VkBuffer (weights arena, activation arena).
-// Offsets are 64-byte aligned byte offsets passed in push constants. max_range
-// is capped from VkPhysicalDeviceLimits::maxStorageBufferRange by callers; the
-// default is a conservative 1 GiB host-side cap.
+// Host-side bump allocator for one VkBuffer (weights arena, activation arena,
+// host-visible I/O arena). Offsets are 64-byte aligned byte offsets used as
+// descriptor buffer offsets; tensors are never addressed by push-constant
+// offsets. max_range is capped from
+// VkPhysicalDeviceLimits::maxStorageBufferRange by callers; the default is a
+// conservative 1 GiB host-side cap.
 class BumpAllocator {
  public:
   struct Slice {
@@ -1518,14 +1538,16 @@ class DescriptorSet {
 class DescriptorPool {
  public:
   DescriptorPool(const Device& device, uint32_t max_sets,
-                 const std::vector<VkDescriptorPoolSize>& pool_sizes)
+                 const std::vector<VkDescriptorPoolSize>& pool_sizes,
+                 VkDescriptorPoolCreateFlags flags =
+                     VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)
       : owner_(MakeDeviceOwner(device)) {
     if (max_sets == 0 || pool_sizes.empty()) {
       throw Exception("Vulkan descriptor pool must have sets and sizes.");
     }
     VkDescriptorPoolCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    info.flags = flags;
     info.maxSets = max_sets;
     info.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
     info.pPoolSizes = pool_sizes.data();
@@ -1556,6 +1578,11 @@ class DescriptorPool {
                                                     flags));
   }
   DescriptorSet Allocate(const DescriptorSetLayout& layout) const {
+    return DescriptorSet(owner_, pool_.Get(), AllocateRaw(layout));
+  }
+  // Allocates a set reclaimed only when the pool is reset/destroyed (pools
+  // created without FREE_DESCRIPTOR_SET_BIT).
+  VkDescriptorSet AllocateRaw(const DescriptorSetLayout& layout) const {
     VkDescriptorSetLayout layout_handle = layout.Get();
     VkDescriptorSetAllocateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1565,7 +1592,27 @@ class DescriptorPool {
     VkDescriptorSet set = VK_NULL_HANDLE;
     VK_CHECK(
         owner_.dispatch->vkAllocateDescriptorSets(owner_.device, &info, &set));
-    return DescriptorSet(owner_, pool_.Get(), set);
+    return set;
+  }
+  void WriteStorageBuffers(
+      VkDescriptorSet set,
+      const std::vector<VkDescriptorBufferInfo>& buffers) const {
+    if (buffers.empty() || set == VK_NULL_HANDLE) {
+      throw Exception("Cannot update an empty Vulkan descriptor set.");
+    }
+    std::vector<VkWriteDescriptorSet> writes(buffers.size());
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      VkWriteDescriptorSet& write = writes[i];
+      write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      write.dstSet = set;
+      write.dstBinding = static_cast<uint32_t>(i);
+      write.descriptorCount = 1;
+      write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      write.pBufferInfo = &buffers[i];
+    }
+    owner_.dispatch->vkUpdateDescriptorSets(
+        owner_.device, static_cast<uint32_t>(writes.size()), writes.data(), 0,
+        nullptr);
   }
 
  private:

@@ -1,60 +1,90 @@
-// This file is part of Leela Chess Zero.
-// Copyright (C) 2026 The LCZero Authors
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// (1) Input expansion: bit masks + values -> input tensor.
 //
-// Leela Chess is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
+// Mirrors CUDA expandPlanes_NCHW
+// (upstream 33195d50:src/neural/backends/cuda/common_kernels.cu:492-529) and
+// expandPlanes_NHWC (:461-490); DX ExpandPlanes.hlsl:49-130.
+//   LAYOUT 0: fp32 NCHW [N][112][64] -- reference / input_preprocess_attn input
+//   LAYOUT 1: fp16 NHWC [N][64][CPAD] -- direct input of conv3x3_direct (T74)
+// masks: uvec2 per (position, plane) = the 64-bit mask (.x = squares 0..31,
+// .y = 32..63); values: fp32 per (position, plane).
+// LAYOUT 1 conversion fp32->fp16 is round-to-nearest-even, identical to CUDA's
+// static_cast<half>(float) in expandPlanes_kernel_NHWC.
 //
-// Leela Chess is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
+// Runtime parameters live in a push-constant block (12 bytes):
+//   push { uint N; uint LAYOUT; uint CPAD; }
+//   CPAD must be a multiple of 2; for the T74 net CPAD=112.
+// Grid: LAYOUT 0 -> ceil(N*112*64 / (2*256)) = ceil(N*14);
+//       LAYOUT 1 -> ceil(N*64*(CPAD/2) / 256).
 //
-// You should have received a copy of the GNU General Public License
-// along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+// Build: glslc --target-env=vulkan1.3 -O -I . -fshader-stage=compute \
+//          -o built/expand_planes.spv expand_planes.comp
+#version 450
+#include "lc0_common.glsl"
 
-// Minimal test shader for the Phase 1 build-integration harness. The real
-// kernel is a full port of expandPlanes_kernel_NCHW (see architecture report
-// 1.5); this version only exercises the 3-binding descriptor layout, push
-// constants and the glslc -> spv_header.py pipeline.
-
-#version 460
-
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-layout(set = 0, binding = 0, std430) readonly buffer Weights {
-  float weights[];
-};
-
-layout(set = 0, binding = 1, std430) writeonly buffer Activations {
-  float activations[];
-};
-
-layout(set = 0, binding = 2, std430) readonly buffer Io {
-  uint mask_words[];
-};
-
-layout(push_constant) uniform PushConstants {
-  uint out_offset;     // byte offset into binding 1
-  uint mask_offset;    // byte offset into binding 2
-  uint num_planes;     // 112 for the supported nets
-  uint batch;          // padded batch size N
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+  uint N;       // positions
+  uint LAYOUT;  // 0 = fp32 NCHW, 1 = fp16 NHWC
+  uint CPAD;    // NHWC channel pitch (multiple of 2)
 } pc;
 
-void main() {
-  const uint linear = gl_GlobalInvocationID.x;
-  const uint total = pc.batch * pc.num_planes * 64u;
-  if (linear >= total) return;
+layout(std430, set = 0, binding = 0) readonly buffer Masks { uvec2 masks_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Vals  { float vals_el[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out  { uint out_el[]; };
 
-  const uint plane_index = linear / 64u;
-  const uint square = linear % 64u;
-  const uint word_index =
-      pc.mask_offset / 4u + plane_index * 2u + square / 32u;
-  const uint word = mask_words[word_index];
-  const uint bit = (word >> (square % 32u)) & 1u;
-  // Keep binding 0 live so the test module has the same interface as kernels.
-  const float scale = weights[0] * 0.0f + 1.0f;
-  activations[pc.out_offset / 4u + linear] =
-      (bit != 0u ? 1.0f : 0.0f) * scale;
+float bitVal(const uvec2 m, const float v, const uint sq) {
+  const uint w = (sq < 32u) ? m.x : m.y;
+  return (((w >> (sq & 31u)) & 1u) != 0u) ? v : 0.0f;
+}
+
+void main() {
+  const uint planes = pc.N * 112u;
+  if (pc.LAYOUT == 0u) {
+    const uint i0 = gl_GlobalInvocationID.x * 2u;
+    const uint plane = i0 >> 6;
+    if (plane >= planes) return;
+    const uint sq = i0 & 63u;  // always even, so sq+1 <= 63
+    const uvec2 m = masks_el[plane];
+    const float v = vals_el[plane];
+    out_el[i0] = floatBitsToUint(bitVal(m, v, sq));
+    out_el[i0 + 1u] = floatBitsToUint(bitVal(m, v, sq + 1u));
+  } else {
+    const uint pairs = pc.CPAD >> 1;  // fp16 pairs per (n, hw)
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.N * 64u * pairs) return;
+    const uint cp = i % pairs;
+    const uint t = i / pairs;
+    const uint hw = t % 64u;
+    const uint n = t / 64u;
+    const uint c0 = cp * 2u;
+    float v0 = 0.0f;
+    float v1 = 0.0f;
+    if (c0 < 112u) {
+      const uint p0 = n * 112u + c0;
+      v0 = bitVal(masks_el[p0], vals_el[p0], hw);
+    }
+    if (c0 + 1u < 112u) {
+      const uint p1 = n * 112u + c0 + 1u;
+      v1 = bitVal(masks_el[p1], vals_el[p1], hw);
+    }
+    out_el[i] = packHalf2x16Clamped(vec2(v0, v1));
+  }
 }
