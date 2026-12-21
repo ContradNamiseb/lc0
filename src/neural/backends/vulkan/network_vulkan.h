@@ -18,8 +18,9 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
-#include <list>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,12 +46,14 @@ struct VulkanMemoryBudget {
   }
 };
 
-class VulkanNetwork : public Network {
+class VulkanNetwork final : public Network {
  public:
   VulkanNetwork(const WeightsFile& file, const OptionsDict& options);
   ~VulkanNetwork() override;
   VulkanNetwork(const VulkanNetwork&) = delete;
   VulkanNetwork& operator=(const VulkanNetwork&) = delete;
+  VulkanNetwork(VulkanNetwork&&) = delete;
+  VulkanNetwork& operator=(VulkanNetwork&&) = delete;
 
   const NetworkCapabilities& GetCapabilities() const override {
     return capabilities_;
@@ -59,7 +62,7 @@ class VulkanNetwork : public Network {
   std::unique_ptr<NetworkComputation> NewComputation() override;
   bool IsCpu() const override { return false; }
   int GetMiniBatchSize() const override { return opt_batch_size_; }
-  int GetThreads() const override { return 1; }
+  int GetThreads() const override { return 2; }
   int GetPreferredBatchStep() const override;
   uint32_t SubgroupSize() const { return subgroup_size_; }
 
@@ -85,6 +88,8 @@ class VulkanNetwork : public Network {
   Tensor act_a_;
   Tensor act_b_;
   Tensor act_c_;
+  Tensor wino_v_;
+  Tensor wino_m_;
   Tensor policy_embed_;
   Tensor policy_qk_;
   Tensor policy_logits_;
@@ -103,9 +108,13 @@ class VulkanNetwork : public Network {
   Tensor t1_moves_hidden_;
   bool attn_policy_ = false;
   bool attention_body_ = false;
+  bool use_winograd_ = false;
   std::unique_ptr<ExpandPlanesLayer> expand_;
   std::unique_ptr<Conv3x3Layer> input_conv_;
   std::vector<std::unique_ptr<ResidualBlockLayer>> blocks_;
+  std::unique_ptr<WinogradInputConvLayer> wino_input_conv_;
+  std::vector<WinogradResidualBlockLayer> wino_blocks_;
+  std::unique_ptr<WinogradPolicyHeadLayer> wino_policy_head_;
   std::unique_ptr<InputPreprocessAttnLayer> t1_preprocess_;
   std::unique_ptr<GemmLayer> t1_embed_;
   std::unique_ptr<InputGatingLayer> t1_gating_;
@@ -128,17 +137,28 @@ class VulkanNetwork : public Network {
   uint32_t dispatch_count_ = 0;
   uint64_t timeout_ns_ = kDefaultWaitTimeoutNs;
   bool debug_checks_ = false;
+  bool replay_cache_ = true;
+  bool profile_enabled_ = false;
+  PipelineTable pipeline_table_;
+  std::unique_ptr<QueryPool> profile_pool_;
+  std::vector<KernelId> profile_kernels_;
+  std::array<double, static_cast<size_t>(KernelId::kCount)> profile_us_{};
+  std::array<uint64_t, static_cast<size_t>(KernelId::kCount)> profile_calls_{};
+  uint64_t profile_batches_ = 0;
+  uint64_t profile_positions_ = 0;
   mutable std::mutex lock_;
   mutable std::mutex inputs_outputs_lock_;
-  std::list<std::unique_ptr<InputsOutputs>> free_inputs_outputs_;
+  std::vector<std::unique_ptr<InputsOutputs>> free_inputs_outputs_;
 };
 
-class VulkanNetworkComputation : public NetworkComputation {
+class VulkanNetworkComputation final : public NetworkComputation {
  public:
   VulkanNetworkComputation(VulkanNetwork* network, bool wdl, bool moves_left);
   ~VulkanNetworkComputation() override;
   VulkanNetworkComputation(const VulkanNetworkComputation&) = delete;
   VulkanNetworkComputation& operator=(const VulkanNetworkComputation&) = delete;
+  VulkanNetworkComputation(VulkanNetworkComputation&&) = delete;
+  VulkanNetworkComputation& operator=(VulkanNetworkComputation&&) = delete;
 
   void AddInput(InputPlanes&& input) override;
   void ComputeBlocking() override;

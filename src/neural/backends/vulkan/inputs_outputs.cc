@@ -29,8 +29,18 @@
 namespace lczero {
 namespace vulkan_backend {
 
-InputsOutputs::Resources::Resources(VulkanContext& context, int max_batch_size,
-                                    bool wdl, uint32_t dispatch_count,
+InputsOutputs::CachedCommand::CachedCommand(const Device& device,
+                                            uint32_t dispatch_count)
+    : desc_pool(
+          device, std::max<uint32_t>(dispatch_count, 1),
+          {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            std::max<uint32_t>(dispatch_count, 1) * kMaxDescriptorBindings}},
+          0),
+      cmd_pool(device, 0),
+      cmd(cmd_pool.Allocate()) {}
+
+InputsOutputs::Resources::Resources(VulkanContext& context,
+                                    uint32_t dispatch_count,
                                     uint64_t arena_capacity)
     : io(context, arena_capacity,
          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -42,10 +52,7 @@ InputsOutputs::Resources::Resources(VulkanContext& context, int max_batch_size,
           0),
       cmd_pool(context.DeviceInfo()),
       cmd(cmd_pool.Allocate()),
-      fence(context.DeviceInfo()) {
-  (void)max_batch_size;
-  (void)wdl;
-}
+      fence(context.DeviceInfo()) {}
 
 IoArenaPlan PlanIoArena(int max_batch_size, bool wdl, uint64_t max_range,
                         uint64_t alignment) {
@@ -90,6 +97,7 @@ InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
       timed_out_(std::move(timed_out)),
       max_batch_size_(max_batch_size),
       wdl_(wdl),
+      dispatch_count_(dispatch_count),
       timeout_ns_(timeout_ns) {
   if (max_batch_size <= 0 || dispatch_count == 0) {
     throw Exception("Invalid Vulkan slot dimensions.");
@@ -113,8 +121,8 @@ InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
   policy_ = plan.policy;
   value_ = plan.value;
   moves_ = plan.moves;
-  resources_ = std::make_unique<Resources>(context, max_batch_size, wdl,
-                                           dispatch_count, arena_capacity);
+  resources_ =
+      std::make_unique<Resources>(context, dispatch_count, arena_capacity);
   // Verify that the real arena allocator produces the planned offsets.
   Arena& io = resources_->io;
   const Tensor actual_masks = io.Allocate(masks_bytes);
@@ -133,6 +141,12 @@ InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
   io.Slice(policy_);
   io.Slice(value_);
   io.Slice(moves_);
+  auto* mapped = static_cast<std::byte*>(io.Mapped());
+  masks_ptr_ = reinterpret_cast<uint64_t*>(mapped + masks_.offset);
+  input_values_ptr_ = reinterpret_cast<float*>(mapped + input_values_.offset);
+  policy_ptr_ = reinterpret_cast<const float*>(mapped + policy_.offset);
+  value_ptr_ = reinterpret_cast<const float*>(mapped + value_.offset);
+  moves_ptr_ = reinterpret_cast<const float*>(mapped + moves_.offset);
   wdl_softmax_.assign(static_cast<size_t>(CheckedMul(batch, 2)), 0.0f);
 }
 
@@ -159,29 +173,41 @@ InputsOutputs::~InputsOutputs() noexcept {
   resources_.reset();
 }
 
-uint64_t* InputsOutputs::MasksData() {
-  return reinterpret_cast<uint64_t*>(
-      static_cast<std::byte*>(resources_->io.Mapped()) + masks_.offset);
+VkCommandBuffer InputsOutputs::FindCachedCommand(int batch) {
+  for (const auto& entry : resources_->replay_cache) {
+    if (entry->batch == batch) {
+      entry->last_used = ++replay_clock_;
+      return entry->cmd.Get();
+    }
+  }
+  return VK_NULL_HANDLE;
 }
 
-float* InputsOutputs::ValuesData() {
-  return reinterpret_cast<float*>(
-      static_cast<std::byte*>(resources_->io.Mapped()) + input_values_.offset);
+InputsOutputs::CachedCommand& InputsOutputs::PrepareCachedCommand() {
+  auto& cache = resources_->replay_cache;
+  if (cache.size() < kMaxReplayCacheEntries) {
+    cache.push_back(std::make_unique<CachedCommand>(context_->DeviceInfo(),
+                                                    dispatch_count_));
+    return *cache.back();
+  }
+  // Evict the least-recently-used entry in place (safe because this slot is
+  // guaranteed idle when PrepareCachedCommand is called).
+  CachedCommand* victim = cache.front().get();
+  for (const auto& entry : cache) {
+    if (entry->batch == 0 || entry->last_used < victim->last_used) {
+      victim = entry.get();
+      if (victim->batch == 0) break;
+    }
+  }
+  victim->batch = 0;
+  victim->cmd_pool.Reset();
+  victim->desc_pool.Reset();
+  return *victim;
 }
 
-const float* InputsOutputs::PolicyData() const {
-  return reinterpret_cast<const float*>(
-      static_cast<const std::byte*>(resources_->io.Mapped()) + policy_.offset);
-}
-
-const float* InputsOutputs::ValueData() const {
-  return reinterpret_cast<const float*>(
-      static_cast<const std::byte*>(resources_->io.Mapped()) + value_.offset);
-}
-
-const float* InputsOutputs::MovesData() const {
-  return reinterpret_cast<const float*>(
-      static_cast<const std::byte*>(resources_->io.Mapped()) + moves_.offset);
+void InputsOutputs::CommitCachedCommand(CachedCommand& entry, int batch) {
+  entry.batch = batch;
+  entry.last_used = ++replay_clock_;
 }
 
 void InputsOutputs::WriteInput(int batch_index, const InputPlanes& input) {
@@ -193,12 +219,25 @@ void InputsOutputs::WriteInput(int batch_index, const InputPlanes& input) {
                     std::to_string(input.size()) + " does not match " +
                     std::to_string(kInputPlanes) + ".");
   }
-  uint64_t* masks = MasksData() + batch_index * kInputPlanes;
-  float* values = ValuesData() + batch_index * kInputPlanes;
+  const size_t base = static_cast<size_t>(batch_index) * kInputPlanes;
+  uint64_t* masks = masks_ptr_ + base;
+  float* values = input_values_ptr_ + base;
+  // Two contiguous write streams maximize write-combining bandwidth on
+  // host-visible GPU buffers.
   for (int i = 0; i < kInputPlanes; ++i) {
     masks[i] = input[i].mask;
+  }
+  for (int i = 0; i < kInputPlanes; ++i) {
     values[i] = input[i].value;
   }
+}
+
+void InputsOutputs::ZeroPadInputs(int filled_batch, int padded_batch) {
+  if (padded_batch <= filled_batch) return;
+  const size_t pad = static_cast<size_t>(padded_batch - filled_batch);
+  const size_t base = static_cast<size_t>(filled_batch) * kInputPlanes;
+  std::memset(masks_ptr_ + base, 0, pad * kInputPlanes * sizeof(uint64_t));
+  std::memset(input_values_ptr_ + base, 0, pad * kInputPlanes * sizeof(float));
 }
 
 void InputsOutputs::FlushInputs(int batch_size) {

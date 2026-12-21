@@ -1,0 +1,91 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Winograd F(4x4, 3x3) Input Transform:
+//   X [NB][64][C] fp16 NHWC -> V [36][4*NB][C] fp16
+//
+// Scalar per-channel FP32 in-register transform (36 float regs -> zero GRF
+// spilling at SG=16), 100% coalesced across consecutive channels, 0 SLM.
+// Grid: x = ceil(C / 64), y = 4 * NB, z = 1. local_size_x = 64.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+#include "winograd_common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+  uint NB;
+  uint C;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer X { float16_t x_el[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer V { float16_t v_el[]; };
+
+void main() {
+  const uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+  const uint nt = gl_WorkGroupID.y;
+  const uint total_nt = pc.NB * 4u;
+  if (c >= pc.C || nt >= total_nt) return;
+
+  const uint n = nt >> 2u;
+  const uint t = nt & 3u;
+  const int y0 = int((t >> 1u) * 4u) - 1;
+  const int x0 = int((t & 1u) * 4u) - 1;
+  const uint board_base = n * 64u * pc.C + c;
+
+  float tmp[6][6];
+  for (int col = 0; col < 6; ++col) {
+    const int bx = x0 + col;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f;
+    if (bx >= 0 && bx < 8) {
+      const uint ux = uint(bx);
+      if (y0 + 0 >= 0 && y0 + 0 < 8)
+        d0 = float(x_el[board_base + (uint(y0 + 0) * 8u + ux) * pc.C]);
+      if (y0 + 1 >= 0 && y0 + 1 < 8)
+        d1 = float(x_el[board_base + (uint(y0 + 1) * 8u + ux) * pc.C]);
+      if (y0 + 2 >= 0 && y0 + 2 < 8)
+        d2 = float(x_el[board_base + (uint(y0 + 2) * 8u + ux) * pc.C]);
+      if (y0 + 3 >= 0 && y0 + 3 < 8)
+        d3 = float(x_el[board_base + (uint(y0 + 3) * 8u + ux) * pc.C]);
+      if (y0 + 4 >= 0 && y0 + 4 < 8)
+        d4 = float(x_el[board_base + (uint(y0 + 4) * 8u + ux) * pc.C]);
+      if (y0 + 5 >= 0 && y0 + 5 < 8)
+        d5 = float(x_el[board_base + (uint(y0 + 5) * 8u + ux) * pc.C]);
+    }
+    wino_bt_6(d0, d1, d2, d3, d4, d5, tmp[0][col], tmp[1][col], tmp[2][col],
+              tmp[3][col], tmp[4][col], tmp[5][col]);
+  }
+
+  const uint slice_stride = total_nt * pc.C;
+  const uint tile_off = nt * pc.C + c;
+  for (uint row = 0u; row < 6u; ++row) {
+    float v0, v1, v2, v3, v4, v5;
+    wino_bt_6(tmp[row][0], tmp[row][1], tmp[row][2], tmp[row][3], tmp[row][4],
+              tmp[row][5], v0, v1, v2, v3, v4, v5);
+    const uint p0 = row * 6u;
+    v_el[(p0 + 0u) * slice_stride + tile_off] = to_f16_clamped(v0);
+    v_el[(p0 + 1u) * slice_stride + tile_off] = to_f16_clamped(v1);
+    v_el[(p0 + 2u) * slice_stride + tile_off] = to_f16_clamped(v2);
+    v_el[(p0 + 3u) * slice_stride + tile_off] = to_f16_clamped(v3);
+    v_el[(p0 + 4u) * slice_stride + tile_off] = to_f16_clamped(v4);
+    v_el[(p0 + 5u) * slice_stride + tile_off] = to_f16_clamped(v5);
+  }
+}

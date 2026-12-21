@@ -117,7 +117,7 @@ VulkanLoader::VulkanLoader(const std::vector<std::string>& library_names) {
   error_ = last_error;
 }
 
-VulkanLoader::~VulkanLoader() { UnloadLibrary(); }
+VulkanLoader::~VulkanLoader() noexcept { UnloadLibrary(); }
 
 bool VulkanLoader::OpenLibrary(const std::string& name, std::string* error) {
 #if defined(_WIN32)
@@ -142,7 +142,7 @@ bool VulkanLoader::OpenLibrary(const std::string& name, std::string* error) {
   return true;
 }
 
-void VulkanLoader::UnloadLibrary() {
+void VulkanLoader::UnloadLibrary() noexcept {
   if (library_ == nullptr) return;
 #if defined(_WIN32)
   FreeLibrary(reinterpret_cast<HMODULE>(library_));
@@ -161,7 +161,7 @@ void* VulkanLoader::LoadSymbol(const char* name) const {
 #endif
 }
 
-void VulkanLoader::ClearFunctions() {
+void VulkanLoader::ClearFunctions() noexcept {
   vkGetInstanceProcAddr = nullptr;
   vkEnumerateInstanceVersion = nullptr;
 #define LC0_CLEAR_GLOBAL(name) name = nullptr;

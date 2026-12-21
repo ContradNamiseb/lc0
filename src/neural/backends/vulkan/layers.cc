@@ -172,7 +172,7 @@ void SeUnitLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 
 GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
                      ActivationFunction activation, int output_pitch,
-                     int dst_col_offset, bool has_bias)
+                     int dst_col_offset, bool has_bias, bool use_slm)
     : weights_(weights),
       bias_(bias),
       k_dim_(k_dim),
@@ -180,7 +180,8 @@ GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
       output_pitch_(output_pitch == 0 ? n_dim : output_pitch),
       dst_col_offset_(dst_col_offset),
       activation_(ActivationId(activation)),
-      has_bias_(has_bias) {
+      has_bias_(has_bias),
+      use_slm_(use_slm) {
   if (k_dim_ <= 0 || (k_dim_ % 8) != 0 || n_dim_ <= 0 || (n_dim_ % 8) != 0 ||
       output_pitch_ < n_dim_ || (output_pitch_ % 8) != 0 ||
       dst_col_offset_ < 0 || (dst_col_offset_ % 8) != 0 ||
@@ -193,8 +194,8 @@ GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
 }
 
 void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
-                     int m, Tensor input, Tensor output,
-                     uint32_t subgroup_size) const {
+                     int m, Tensor input, Tensor output, uint32_t subgroup_size,
+                     bool emit_barrier) const {
   if (m <= 0) throw Exception("Vulkan GEMM M must be positive.");
   ValidateSubgroupSize(subgroup_size);
   const uint64_t rows = static_cast<uint64_t>(m);
@@ -211,6 +212,42 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                  CheckedMul(static_cast<uint64_t>(n_dim_), sizeof(float)),
                  "GEMM bias");
   }
+  const std::array<BufferSlice, 5> bindings = {
+      arenas.activations.Slice(input), arenas.weights.Slice(weights_),
+      has_bias_ ? arenas.weights.Slice(bias_) : arenas.weights.Slice(weights_),
+      arenas.activations.Slice(input), arenas.activations.Slice(output)};
+  if (use_slm_) {
+    const GemmF16SlmPush push{static_cast<uint32_t>(m),
+                              static_cast<uint32_t>(k_dim_),
+                              static_cast<uint32_t>(n_dim_),
+                              static_cast<uint32_t>(output_pitch_),
+                              activation_,
+                              has_bias_ ? 1u : 0u,
+                              static_cast<uint32_t>(dst_col_offset_),
+                              1u,
+                              0u,
+                              0u,
+                              0u,
+                              1.0f};
+    if (m <= 8) {
+      const uint32_t grid_y =
+          static_cast<uint32_t>(DivUp(static_cast<uint64_t>(n_dim_), 16u));
+      recorder.Dispatch(KernelId::kGemmF16TinyM, 1, grid_y, 1, push, bindings,
+                        emit_barrier);
+      return;
+    }
+    const uint64_t large_tiles =
+        DivUp(rows, 64u) * DivUp(static_cast<uint64_t>(n_dim_), 64u);
+    const bool use_small = (m <= 32) || (large_tiles < 24);
+    const uint32_t bm = use_small ? 16u : 64u;
+    const uint32_t grid_x = static_cast<uint32_t>(DivUp(rows, bm));
+    const uint32_t grid_y =
+        static_cast<uint32_t>(DivUp(static_cast<uint64_t>(n_dim_), 64u));
+    recorder.Dispatch(
+        use_small ? KernelId::kGemmF16SlmSmall : KernelId::kGemmF16Slm, grid_x,
+        grid_y, 1, push, bindings, emit_barrier);
+    return;
+  }
   const uint32_t grid_x = static_cast<uint32_t>(DivUp(rows, 2));
   const uint32_t grid_y =
       GridForColumns(static_cast<uint32_t>(n_dim_), subgroup_size);
@@ -223,11 +260,8 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                               0u,
                               static_cast<uint32_t>(dst_col_offset_),
                               1.0f};
-  const std::array<BufferSlice, 5> bindings = {
-      arenas.activations.Slice(input), arenas.weights.Slice(weights_),
-      has_bias_ ? arenas.weights.Slice(bias_) : arenas.weights.Slice(weights_),
-      arenas.activations.Slice(input), arenas.activations.Slice(output)};
-  recorder.Dispatch(KernelId::kGemmF16Tiled, grid_x, grid_y, 1, push, bindings);
+  recorder.Dispatch(KernelId::kGemmF16Tiled, grid_x, grid_y, 1, push, bindings,
+                    emit_barrier);
 }
 
 InputPreprocessAttnLayer::InputPreprocessAttnLayer(int channels)
@@ -294,7 +328,7 @@ void InputGatingLayer::Eval(CommandRecorder& recorder,
 LayernormLayer::LayernormLayer(Tensor bias, Tensor gamma, Tensor beta,
                                int channels, ActivationFunction activation,
                                bool has_skip, bool has_bias, float eps,
-                               float alpha)
+                               float alpha, bool use_fast_f16)
     : bias_(bias),
       gamma_(gamma),
       beta_(beta),
@@ -303,7 +337,8 @@ LayernormLayer::LayernormLayer(Tensor bias, Tensor gamma, Tensor beta,
       has_skip_(has_skip),
       has_bias_(has_bias),
       eps_(eps),
-      alpha_(alpha) {
+      alpha_(alpha),
+      use_fast_f16_(use_fast_f16) {
   if (channels_ <= 0 || (channels_ % 8) != 0) {
     throw Exception(
         "Vulkan layernorm channels must be a positive multiple of 8.");
@@ -365,7 +400,9 @@ void LayernormLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
       arenas.weights.Slice(gamma_),
       arenas.weights.Slice(beta_),
       arenas.activations.Slice(output)};
-  recorder.Dispatch(KernelId::kLayernorm, grid, 1, 1, push, bindings);
+  recorder.Dispatch(
+      use_fast_f16_ ? KernelId::kLayernormF16 : KernelId::kLayernorm, grid, 1,
+      1, push, bindings);
 }
 
 AttnQkSoftmaxLayer::AttnQkSoftmaxLayer(int heads, int depth, int channels,
@@ -465,41 +502,44 @@ EncoderBlockLayer::EncoderBlockLayer(
     const EncoderWeightTensors& weights, Tensor smolgen_global_w, int channels,
     int heads, int depth, int dff, int smolgen_compress, int smolgen_hidden,
     int smolgen_outputs, ActivationFunction smolgen_activation,
-    ActivationFunction ffn_activation, float ln_eps, float alpha)
+    ActivationFunction ffn_activation, float ln_eps, float alpha, bool use_slm,
+    bool use_fused_attn)
     : smol_compress_(weights.smolgen.compress_w, Tensor{}, channels,
-                     smolgen_compress, ACTIVATION_NONE, 0, 0, false),
+                     smolgen_compress, ACTIVATION_NONE, 0, 0, false, use_slm),
       smol_dense1_(weights.smolgen.dense1_w, Tensor{}, 64 * smolgen_compress,
-                   smolgen_hidden, ACTIVATION_NONE, 0, 0, false),
+                   smolgen_hidden, ACTIVATION_NONE, 0, 0, false, use_slm),
       smol_ln1_(weights.smolgen.dense1_b, weights.smolgen.ln1_gamma,
                 weights.smolgen.ln1_beta, smolgen_hidden, smolgen_activation,
-                false, true, 1e-3f, 1.0f),
+                false, true, 1e-3f, 1.0f, use_slm),
       smol_dense2_(weights.smolgen.dense2_w, Tensor{}, smolgen_hidden,
-                   smolgen_outputs, ACTIVATION_NONE, 0, 0, false),
+                   smolgen_outputs, ACTIVATION_NONE, 0, 0, false, use_slm),
       smol_ln2_(weights.smolgen.dense2_b, weights.smolgen.ln2_gamma,
                 weights.smolgen.ln2_beta, smolgen_outputs, smolgen_activation,
-                false, true, 1e-3f, 1.0f),
+                false, true, 1e-3f, 1.0f, use_slm),
       smol_global_(smolgen_global_w, Tensor{}, smolgen_outputs / heads, 4096,
-                   ACTIVATION_NONE, 0, 0, false),
+                   ACTIVATION_NONE, 0, 0, false, use_slm),
       qkv_(weights.qkv_w, weights.qkv_b, channels, 3 * channels,
-           ACTIVATION_NONE),
+           ACTIVATION_NONE, 0, 0, true, use_slm),
       attn_qk_(heads, depth, channels, true),
       attn_av_(heads, depth, channels),
       dense_(weights.dense_w, Tensor{}, channels, channels, ACTIVATION_NONE, 0,
-             0, false),
+             0, false, use_slm),
       ln1_(weights.dense_b, weights.ln1_gamma, weights.ln1_beta, channels,
-           ACTIVATION_NONE, true, true, ln_eps, alpha),
-      ffn1_(weights.ffn1_w, weights.ffn1_b, channels, dff, ffn_activation),
+           ACTIVATION_NONE, true, true, ln_eps, alpha, use_slm),
+      ffn1_(weights.ffn1_w, weights.ffn1_b, channels, dff, ffn_activation, 0, 0,
+            true, use_slm),
       ffn2_(weights.ffn2_w, Tensor{}, dff, channels, ACTIVATION_NONE, 0, 0,
-            false),
+            false, use_slm),
       ln2_(weights.ffn2_b, weights.ln2_gamma, weights.ln2_beta, channels,
-           ACTIVATION_NONE, true, true, ln_eps, alpha),
+           ACTIVATION_NONE, true, true, ln_eps, alpha, use_slm),
       channels_(channels),
       heads_(heads),
       depth_(depth),
       dff_(dff),
       smolgen_compress_(smolgen_compress),
       smolgen_hidden_(smolgen_hidden),
-      smolgen_outputs_(smolgen_outputs) {
+      smolgen_outputs_(smolgen_outputs),
+      use_fused_attn_(use_fused_attn) {
   if (channels_ <= 0 || (channels_ % 8) != 0 || heads_ <= 0 || depth_ != 32 ||
       channels_ != heads_ * depth_ || dff_ <= 0 || (dff_ % 8) != 0 ||
       smolgen_compress_ <= 0 || smolgen_hidden_ <= 0 ||
@@ -525,12 +565,26 @@ void EncoderBlockLayer::Eval(CommandRecorder& recorder,
   smol_ln1_.Eval(recorder, arenas, n, smolgen_b, x, smolgen_a, subgroup_size);
   smol_dense2_.Eval(recorder, arenas, n, smolgen_a, smolgen_b, subgroup_size);
   smol_ln2_.Eval(recorder, arenas, n, smolgen_b, x, smolgen_a, subgroup_size);
+  // smol_global_ writes smolgen_bias; qkv_ reads x and writes qkv (disjoint),
+  // so qkv_'s trailing barrier synchronizes both before self-attention.
   smol_global_.Eval(recorder, arenas, heads_rows, smolgen_a, smolgen_bias,
-                    subgroup_size);
+                    subgroup_size, /*emit_barrier=*/false);
   // Multi-head self-attention.
   qkv_.Eval(recorder, arenas, tokens, x, qkv, subgroup_size);
-  attn_qk_.Eval(recorder, arenas, n, qkv, smolgen_bias, prob, subgroup_size);
-  attn_av_.Eval(recorder, arenas, n, prob, qkv, work2);
+  if (use_fused_attn_) {
+    const AttnQkSoftmaxPush push{static_cast<uint32_t>(n),
+                                 static_cast<uint32_t>(heads_),
+                                 static_cast<uint32_t>(channels_), 1u,
+                                 1.0f / std::sqrt(static_cast<float>(depth_))};
+    const std::array<BufferSlice, 3> bindings = {
+        arenas.activations.Slice(qkv), arenas.activations.Slice(smolgen_bias),
+        arenas.activations.Slice(work2)};
+    recorder.Dispatch(KernelId::kAttnFused, static_cast<uint32_t>(heads_rows),
+                      1u, 1u, push, bindings);
+  } else {
+    attn_qk_.Eval(recorder, arenas, n, qkv, smolgen_bias, prob, subgroup_size);
+    attn_av_.Eval(recorder, arenas, n, prob, qkv, work2);
+  }
   dense_.Eval(recorder, arenas, tokens, work2, work, subgroup_size);
   ln1_.Eval(recorder, arenas, tokens, work, x, x1, subgroup_size);
   // Feed-forward network + second layer norm; new x lands back in `x`.
@@ -547,7 +601,8 @@ PolicyMapLayer::PolicyMapLayer(Tensor index, int used_size, bool input_f32)
 }
 
 void PolicyMapLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
-                          int n, Tensor input, Tensor output) const {
+                          int n, Tensor input, Tensor output,
+                          bool emit_barrier) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint64_t total =
       CheckedMul(static_cast<uint64_t>(n), static_cast<uint64_t>(used_size_));
@@ -558,10 +613,12 @@ void PolicyMapLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   const std::array<BufferSlice, 3> bindings = {arenas.activations.Slice(input),
                                                arenas.weights.Slice(index_),
                                                arenas.io.Slice(output)};
-  recorder.Dispatch(KernelId::kPolicyMap, grid, 1, 1, push, bindings);
+  recorder.Dispatch(KernelId::kPolicyMap, grid, 1, 1, push, bindings,
+                    emit_barrier);
 }
 
-PolicyAttnQkLayer::PolicyAttnQkLayer(int dm) : dm_(dm) {
+PolicyAttnQkLayer::PolicyAttnQkLayer(int dm, bool use_fast_f16)
+    : dm_(dm), use_fast_f16_(use_fast_f16) {
   if (dm_ <= 0 || (dm_ % 8) != 0) {
     throw Exception("Vulkan policy attention DM must be a multiple of 8.");
   }
@@ -575,6 +632,11 @@ void PolicyAttnQkLayer::Eval(CommandRecorder& recorder,
       arenas.activations.Slice(qk), arenas.activations.Slice(logits)};
   const PolicyAttnQkPush push{static_cast<uint32_t>(n),
                               static_cast<uint32_t>(dm_), scale};
+  if (use_fast_f16_) {
+    recorder.Dispatch(KernelId::kPolicyAttnQkF16, static_cast<uint32_t>(n), 2u,
+                      1u, push, bindings);
+    return;
+  }
   recorder.Dispatch(KernelId::kPolicyAttnQk, static_cast<uint32_t>(n), 64, 1,
                     push, bindings);
 }
@@ -600,15 +662,18 @@ void PromotionLogitsLayer::Eval(CommandRecorder& recorder,
 
 PolicyAttentionHeadLayer::PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q,
                                                    GemmLayer k, Tensor ppo,
-                                                   PolicyMapLayer map, int dm)
+                                                   PolicyMapLayer map, int dm,
+                                                   bool use_fast_qk,
+                                                   bool fused_qk)
     : embed_(embed),
       q_(q),
       k_(k),
       ppo_(ppo),
       map_(map),
-      qk_layer_(dm),
+      qk_layer_(dm, use_fast_qk),
       promo_layer_(dm),
-      dm_(dm) {
+      dm_(dm),
+      fused_qk_(fused_qk) {
   if (dm_ <= 0 || (dm_ % 8) != 0) {
     throw Exception("Vulkan policy attention DM must be a multiple of 8.");
   }
@@ -618,20 +683,25 @@ void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
                                     const LayerArenas& arenas, int n,
                                     Tensor input, Tensor embed, Tensor qk,
                                     Tensor logits, Tensor output,
-                                    uint32_t subgroup_size) const {
+                                    uint32_t subgroup_size,
+                                    bool emit_barrier) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint64_t rows = CheckedMul(static_cast<uint64_t>(n), 64);
   embed_.Eval(recorder, arenas, static_cast<int>(rows), input, embed,
               subgroup_size);
-  // Both GEMMs bind the whole QK buffer (64-byte aligned arena slice); K is
-  // written at column DM via the GEMM push-constant destination offset so no
-  // binding ever starts at an unaligned in-buffer offset.
-  q_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
-  k_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
+  if (fused_qk_) {
+    q_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
+  } else {
+    // Both GEMMs bind the whole QK buffer (64-byte aligned arena slice); K is
+    // written at column DM via the GEMM push-constant destination offset so no
+    // binding ever starts at an unaligned in-buffer offset.
+    q_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
+    k_.Eval(recorder, arenas, static_cast<int>(rows), embed, qk, subgroup_size);
+  }
   qk_layer_.Eval(recorder, arenas, n, qk, logits,
                  1.0f / std::sqrt(static_cast<float>(dm_)));
   promo_layer_.Eval(recorder, arenas, n, qk, ppo_, logits);
-  map_.Eval(recorder, arenas, n, logits, output);
+  map_.Eval(recorder, arenas, n, logits, output, emit_barrier);
 }
 
 HeadsLayer::HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm,
@@ -644,7 +714,7 @@ HeadsLayer::HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm,
 
 void HeadsLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                       int n, Tensor hv, Tensor hm, Tensor wdl, Tensor mlh,
-                      uint32_t subgroup_size) const {
+                      uint32_t subgroup_size, bool emit_barrier) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint32_t nsub = 128u / subgroup_size;
   const uint32_t grid = BatchGrid(n, nsub);
@@ -655,7 +725,8 @@ void HeadsLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
       arenas.weights.Slice(wv_),    arenas.weights.Slice(bv_),
       arenas.weights.Slice(wm_),    arenas.weights.Slice(bm_),
       arenas.io.Slice(wdl),         arenas.io.Slice(mlh)};
-  recorder.Dispatch(KernelId::kHeadsWdlMlh, grid, 1, 1, push, bindings);
+  recorder.Dispatch(KernelId::kHeadsWdlMlh, grid, 1, 1, push, bindings,
+                    emit_barrier);
 }
 
 ResidualBlockLayer::ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2,
@@ -663,12 +734,12 @@ ResidualBlockLayer::ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2,
     : conv1_(conv1), conv2_(conv2), se_(se) {}
 
 void ResidualBlockLayer::Eval(CommandRecorder& recorder,
-                              const LayerArenas& arenas, int n, Tensor input,
-                              Tensor scratch, Tensor scratch2,
+                              const LayerArenas& arenas, int n, Tensor residual,
+                              Tensor conv_hidden, Tensor conv_out,
                               uint32_t subgroup_size) const {
-  conv1_.Eval(recorder, arenas, n, input, scratch, subgroup_size);
-  conv2_.Eval(recorder, arenas, n, scratch, scratch2, subgroup_size);
-  se_.Eval(recorder, arenas, n, scratch2, input, scratch);
+  conv1_.Eval(recorder, arenas, n, residual, conv_hidden, subgroup_size);
+  conv2_.Eval(recorder, arenas, n, conv_hidden, conv_out, subgroup_size);
+  se_.Eval(recorder, arenas, n, conv_out, residual, conv_hidden);
 }
 
 PolicyHeadLayer::PolicyHeadLayer(Conv3x3Layer conv1, Conv3x3Layer conv2,
@@ -682,6 +753,183 @@ void PolicyHeadLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   conv1_.Eval(recorder, arenas, n, input, scratch1, subgroup_size);
   conv2_.Eval(recorder, arenas, n, scratch1, scratch2, subgroup_size);
   map_.Eval(recorder, arenas, n, scratch2, output);
+}
+
+namespace {
+
+void DispatchWinogradGemm(CommandRecorder& recorder, const LayerArenas& arenas,
+                          int n, int in_channels, int out_channels,
+                          Tensor weights, Tensor v_in, Tensor m_out) {
+  const uint32_t m_rows =
+      static_cast<uint32_t>(CheckedMul(static_cast<uint64_t>(n), 4));
+  const uint32_t k = static_cast<uint32_t>(in_channels);
+  const uint32_t out_c = static_cast<uint32_t>(out_channels);
+  const bool use_small = m_rows <= 32u;
+  const uint32_t bm = use_small ? 16u : 64u;
+  const uint32_t grid_x = static_cast<uint32_t>(DivUp(m_rows, bm));
+  const uint32_t grid_y = static_cast<uint32_t>(DivUp(out_c, 64u));
+  const GemmF16SlmPush push{
+      m_rows,
+      k,
+      out_c,
+      out_c,
+      0u,  // ACT_NONE
+      0u,  // no bias, no skip, fp16 out
+      0u,  // dst_col_offset
+      36u,
+      m_rows * (k >> 2u),      // A_STRIDE (f16vec4 units)
+      k * (out_c >> 2u),       // W_STRIDE (f16vec4 units)
+      m_rows * (out_c >> 1u),  // C_STRIDE (uint fp16-pair units)
+      1.0f};
+  const std::array<BufferSlice, 5> bindings = {
+      arenas.activations.Slice(v_in), arenas.weights.Slice(weights),
+      arenas.weights.Slice(weights), arenas.activations.Slice(v_in),
+      arenas.activations.Slice(m_out)};
+  recorder.Dispatch(
+      use_small ? KernelId::kGemmF16SlmSmall : KernelId::kGemmF16SlmWino,
+      grid_x, grid_y, 36u, push, bindings);
+}
+
+}  // namespace
+
+WinogradInputConvLayer::WinogradInputConvLayer(Tensor weights, Tensor bias,
+                                               int input_channels,
+                                               int output_channels,
+                                               ActivationFunction activation)
+    : weights_(weights),
+      bias_(bias),
+      input_channels_(input_channels),
+      output_channels_(output_channels),
+      activation_(ActivationId(activation)) {}
+
+void WinogradInputConvLayer::Eval(CommandRecorder& recorder,
+                                  const LayerArenas& arenas, int n,
+                                  Tensor x_nhwc, Tensor v_buf, Tensor m_buf,
+                                  Tensor y_out) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const uint32_t nb = static_cast<uint32_t>(n);
+  const WinogradInputPush in_push{nb, static_cast<uint32_t>(input_channels_)};
+  const std::array<BufferSlice, 2> in_bindings = {
+      arenas.activations.Slice(x_nhwc), arenas.activations.Slice(v_buf)};
+  recorder.Dispatch(
+      KernelId::kWinogradInput,
+      static_cast<uint32_t>(DivUp(static_cast<uint64_t>(input_channels_), 64u)),
+      nb * 4u, 1u, in_push, in_bindings);
+
+  DispatchWinogradGemm(recorder, arenas, n, input_channels_, output_channels_,
+                       weights_, v_buf, m_buf);
+
+  // FLAGS=3: write both NHWC skip (y_out) and block-0 conv1 V (v_buf).
+  const WinogradOutInPush out_push{nb, static_cast<uint32_t>(output_channels_),
+                                   activation_, 3u};
+  const std::array<BufferSlice, 4> out_bindings = {
+      arenas.activations.Slice(m_buf), arenas.weights.Slice(bias_),
+      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
+  recorder.Dispatch(KernelId::kWinogradOutIn,
+                    static_cast<uint32_t>(
+                        DivUp(static_cast<uint64_t>(output_channels_), 32u)),
+                    nb, 1u, out_push, out_bindings);
+}
+
+WinogradResidualBlockLayer::WinogradResidualBlockLayer(
+    const ResidualWeightTensors& weights, int channels, int se_hidden,
+    ActivationFunction activation, bool write_v_next)
+    : conv1_w_(weights.conv1_w),
+      conv1_b_(weights.conv1_b),
+      conv2_w_(weights.conv2_w),
+      conv2_b_(weights.conv2_b),
+      se_w1_(weights.se_w1),
+      se_b1b2_(weights.se_b1b2),
+      se_w2_(weights.se_w2),
+      channels_(channels),
+      se_hidden_(se_hidden),
+      activation_(ActivationId(activation)),
+      write_v_next_(write_v_next) {
+  if (channels_ != 128 && channels_ != 192) {
+    throw Exception("Winograd SE block supports C=128 or C=192.");
+  }
+}
+
+void WinogradResidualBlockLayer::Eval(CommandRecorder& recorder,
+                                      const LayerArenas& arenas, int n,
+                                      Tensor skip, Tensor y_out, Tensor v_buf,
+                                      Tensor m_buf) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const uint32_t nb = static_cast<uint32_t>(n);
+  const uint32_t c = static_cast<uint32_t>(channels_);
+
+  DispatchWinogradGemm(recorder, arenas, n, channels_, channels_, conv1_w_,
+                       v_buf, m_buf);
+
+  // FLAGS=2: fused conv1 OutputTransform + bias + act + conv2 InputTransform.
+  const WinogradOutInPush out1_push{nb, c, activation_, 2u};
+  const std::array<BufferSlice, 4> out1_bindings = {
+      arenas.activations.Slice(m_buf), arenas.weights.Slice(conv1_b_),
+      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
+  recorder.Dispatch(KernelId::kWinogradOutIn,
+                    static_cast<uint32_t>(DivUp(c, 32u)), nb, 1u, out1_push,
+                    out1_bindings);
+
+  DispatchWinogradGemm(recorder, arenas, n, channels_, channels_, conv2_w_,
+                       v_buf, m_buf);
+
+  const KernelId se_kernel = (channels_ == 128) ? KernelId::kWinogradOutSe128
+                                                : KernelId::kWinogradOutSe192;
+  const WinogradOutSePush se_push{nb, c, static_cast<uint32_t>(se_hidden_),
+                                  activation_, write_v_next_ ? 1u : 0u};
+  const std::array<BufferSlice, 8> se_bindings = {
+      arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),
+      arenas.activations.Slice(skip),  arenas.weights.Slice(se_w1_),
+      arenas.weights.Slice(se_b1b2_),  arenas.weights.Slice(se_w2_),
+      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
+  recorder.Dispatch(se_kernel, nb, 1u, 1u, se_push, se_bindings);
+}
+
+WinogradPolicyHeadLayer::WinogradPolicyHeadLayer(
+    Tensor policy1_w, Tensor policy1_b, Tensor policy2_w, Tensor policy2_b,
+    int channels, int policy_channels, ActivationFunction activation,
+    PolicyMapLayer map)
+    : policy1_w_(policy1_w),
+      policy1_b_(policy1_b),
+      policy2_w_(policy2_w),
+      policy2_b_(policy2_b),
+      channels_(channels),
+      policy_channels_(policy_channels),
+      activation_(ActivationId(activation)),
+      map_(map) {}
+
+void WinogradPolicyHeadLayer::Eval(CommandRecorder& recorder,
+                                   const LayerArenas& arenas, int n,
+                                   Tensor v_buf, Tensor m_buf,
+                                   Tensor nhwc_scratch, Tensor output) const {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  const uint32_t nb = static_cast<uint32_t>(n);
+
+  DispatchWinogradGemm(recorder, arenas, n, channels_, channels_, policy1_w_,
+                       v_buf, m_buf);
+  const WinogradOutInPush p1_push{nb, static_cast<uint32_t>(channels_),
+                                  activation_, 2u};
+  const std::array<BufferSlice, 4> p1_bindings = {
+      arenas.activations.Slice(m_buf), arenas.weights.Slice(policy1_b_),
+      arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf)};
+  recorder.Dispatch(
+      KernelId::kWinogradOutIn,
+      static_cast<uint32_t>(DivUp(static_cast<uint64_t>(channels_), 32u)), nb,
+      1u, p1_push, p1_bindings);
+
+  DispatchWinogradGemm(recorder, arenas, n, channels_, policy_channels_,
+                       policy2_w_, v_buf, m_buf);
+  const WinogradOutInPush p2_push{nb, static_cast<uint32_t>(policy_channels_),
+                                  0u, 1u};  // ACT_NONE, NHWC write only
+  const std::array<BufferSlice, 4> p2_bindings = {
+      arenas.activations.Slice(m_buf), arenas.weights.Slice(policy2_b_),
+      arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf)};
+  recorder.Dispatch(KernelId::kWinogradOutIn,
+                    static_cast<uint32_t>(
+                        DivUp(static_cast<uint64_t>(policy_channels_), 32u)),
+                    nb, 1u, p2_push, p2_bindings);
+
+  map_.Eval(recorder, arenas, n, nhwc_scratch, output);
 }
 
 FcHeadLayer::FcHeadLayer(GemmLayer conv, GemmLayer fc) : conv_(conv), fc_(fc) {}

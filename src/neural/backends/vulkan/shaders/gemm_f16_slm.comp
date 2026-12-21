@@ -1,0 +1,369 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// High-throughput 2D SLM-tiled, register-blocked, vectorized FP16 batched GEMM.
+//
+// Computes for each batch b in [0, BATCH_COUNT):
+//   C[b][m][DST_COL_OFFSET + n] = act(OUT_SCALE * sum_k A[b][m][k] * W[b][k][n]
+//                                     (+ bias[n]) (+ skip[b][m][DST_COL_OFFSET + n]))
+//
+// Zero-transpose SLM + 128-bit adjacent pair loads + 8-way interleaved FMA +
+// 64-bit uvec2 C stores:
+//   - BM=64, BK=32, local_size_x=128 (TM=8, TN=4, 8192 B SLM):
+//       * FLUSH16=0: single fp32 flush per 32 K-steps (T1/general GEMMs)
+//       * FLUSH16=1: fp32 flush every 16 K-steps (Winograd F(4x4) precision)
+//   - BM=16, BK=32, local_size_x=64 (TM=4, TN=4, 5120 B SLM): small M.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BK
+#define BK 32
+#endif
+#ifndef FLUSH16
+#define FLUSH16 0
+#endif
+
+#if (BM != 64) && (BM != 16)
+#error "gemm_f16_slm supports BM=64 or BM=16"
+#endif
+#if BK != 32
+#error "gemm_f16_slm requires BK=32"
+#endif
+
+#if BM == 64
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+layout(push_constant) uniform PC {
+  uint M;
+  uint K;
+  uint NLOG;
+  uint NPAD;
+  uint ACT;
+  uint FLAGS;           // bit0: bias, bit1: skip, bit2: fp32 output
+  uint DST_COL_OFFSET;  // multiple of 8
+  uint BATCH_COUNT;     // >= 1 (36 for Winograd)
+  uint A_STRIDE;        // f16vec4 units per batch slice
+  uint W_STRIDE;        // f16vec4 units per batch slice
+  uint C_STRIDE;        // uint (32-bit word) units per batch slice (always even)
+  float OUT_SCALE;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer A { f16vec4 a_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { f16vec4 w_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Bias { float bias_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Skip { f16vec4 skip_el[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { uvec2 c_u2[]; };
+
+shared f16vec4 as_nt[BM][8];    // 4096 B (BM=64) / 1024 B (BM=16)
+shared f16vec4 ws_v[32][16];    // 4096 B
+
+vec4 activate4(const vec4 x, const uint act) {
+  if (act == ACT_NONE) return x;
+  if (act == ACT_RELU) return max(x, vec4(0.0f));
+  if (act == ACT_RELU2) {
+    const vec4 r = max(x, vec4(0.0f));
+    return r * r;
+  }
+  return vec4(activate(x.x, act), activate(x.y, act), activate(x.z, act),
+              activate(x.w, act));
+}
+
+void store_row(const uint row, const uint col_base, const uint c_batch_off,
+               const uint skip_batch_off, const vec4 bias_v, vec4 val) {
+  if (row >= pc.M || col_base >= pc.NLOG) return;
+  val *= pc.OUT_SCALE;
+  if ((pc.FLAGS & 1u) != 0u) val += bias_v;
+  const uint dst_col = pc.DST_COL_OFFSET + col_base;
+  if ((pc.FLAGS & 2u) != 0u) {
+    val += vec4(skip_el[skip_batch_off + row * (pc.NPAD >> 2u) + (dst_col >> 2u)]);
+  }
+  val = activate4(val, pc.ACT);
+  if ((pc.FLAGS & 4u) != 0u) {
+    const uint dst2 = (c_batch_off + row * pc.NPAD + dst_col) >> 1u;
+    c_u2[dst2 + 0u] = uvec2(floatBitsToUint(val.x), floatBitsToUint(val.y));
+    c_u2[dst2 + 1u] = uvec2(floatBitsToUint(val.z), floatBitsToUint(val.w));
+  } else {
+    const uint dst2 = (c_batch_off + row * (pc.NPAD >> 1u) + (dst_col >> 1u)) >> 1u;
+    c_u2[dst2] = uvec2(packHalf2x16Clamped(val.xy), packHalf2x16Clamped(val.zw));
+  }
+}
+
+void main() {
+  const uint M = pc.M;
+  const uint K = pc.K;
+  const uint nlog = pc.NLOG;
+  const uint batch = gl_WorkGroupID.z;
+  if (M == 0u || K == 0u || nlog == 0u || batch >= pc.BATCH_COUNT) return;
+  if ((K & 7u) != 0u || (nlog & 7u) != 0u || (pc.NPAD & 7u) != 0u ||
+      (pc.DST_COL_OFFSET & 7u) != 0u || pc.DST_COL_OFFSET > pc.NPAD ||
+      nlog > pc.NPAD - pc.DST_COL_OFFSET) {
+    return;
+  }
+
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 15u;  // 0..15 -> 4 contiguous N columns
+  const uint ty = tid >> 4u;  // 0..7 (BM=64) or 0..3 (BM=16)
+  const uint m0 = gl_WorkGroupID.x * uint(BM);
+  const uint n0 = gl_WorkGroupID.y * 64u;
+  const uint k_v4 = K >> 2u;
+  const uint n_v4 = nlog >> 2u;
+  const uint a_batch_off = batch * pc.A_STRIDE;
+  const uint w_batch_off = batch * pc.W_STRIDE;
+  const uint c_batch_off = batch * pc.C_STRIDE;
+  const uint skip_batch_off =
+      ((pc.FLAGS & 2u) != 0u) ? (batch * M * (pc.NPAD >> 2u)) : 0u;
+
+#if BM == 64
+  const uint mr = ty * 8u;
+#else
+  const uint mr = ty * 4u;
+#endif
+
+  vec4 acc0 = vec4(0.0f), acc1 = vec4(0.0f);
+  vec4 acc2 = vec4(0.0f), acc3 = vec4(0.0f);
+#if BM == 64
+  vec4 acc4 = vec4(0.0f), acc5 = vec4(0.0f);
+  vec4 acc6 = vec4(0.0f), acc7 = vec4(0.0f);
+#endif
+
+#if BM == 64
+  const uint a_m0 = tid >> 2u;        // 0..31
+  const uint a_m1 = a_m0 + 32u;       // 32..63
+  const uint a_kv = (tid & 3u) * 2u;  // 0,2,4,6
+  const bool a_ok0 = (m0 + a_m0) < M;
+  const bool a_ok1 = (m0 + a_m1) < M;
+  const uint a_row0 = a_batch_off + (m0 + a_m0) * k_v4 + a_kv;
+  const uint a_row1 = a_batch_off + (m0 + a_m1) * k_v4 + a_kv;
+
+  const uint w_k0 = tid >> 3u;        // 0..15
+  const uint w_k1 = w_k0 + 16u;       // 16..31
+  const uint w_nv = (tid & 7u) * 2u;  // 0,2,...,14
+  const uint w_gnv = (n0 >> 2u) + w_nv;
+  const bool w_n_ok = (n0 + w_nv * 4u) < nlog;
+#else
+  const uint a_m0 = tid >> 2u;        // 0..15
+  const uint a_kv = (tid & 3u) * 2u;  // 0,2,4,6
+  const bool a_ok0 = (m0 + a_m0) < M;
+  const uint a_row0 = a_batch_off + (m0 + a_m0) * k_v4 + a_kv;
+
+  const uint w_k0 = tid >> 3u;        // 0..7
+  const uint w_nv = (tid & 7u) * 2u;  // 0,2,...,14
+  const uint w_gnv = (n0 >> 2u) + w_nv;
+  const bool w_n_ok = (n0 + w_nv * 4u) < nlog;
+#endif
+
+  for (uint kb = 0u; kb < K; kb += 32u) {
+    const uint kb_v4 = kb >> 2u;
+    const bool ak_ok = (kb_v4 + a_kv) < k_v4;
+
+#if BM == 64
+    as_nt[a_m0][a_kv + 0u] =
+        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 0u] : f16vec4(0.0hf);
+    as_nt[a_m0][a_kv + 1u] =
+        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 1u] : f16vec4(0.0hf);
+    as_nt[a_m1][a_kv + 0u] =
+        (a_ok1 && ak_ok) ? a_el[a_row1 + kb_v4 + 0u] : f16vec4(0.0hf);
+    as_nt[a_m1][a_kv + 1u] =
+        (a_ok1 && ak_ok) ? a_el[a_row1 + kb_v4 + 1u] : f16vec4(0.0hf);
+
+    if (w_n_ok && (kb + w_k0) < K) {
+      const uint w_off = w_batch_off + (kb + w_k0) * n_v4 + w_gnv;
+      ws_v[w_k0][w_nv + 0u] = w_el[w_off + 0u];
+      ws_v[w_k0][w_nv + 1u] = w_el[w_off + 1u];
+    } else {
+      ws_v[w_k0][w_nv + 0u] = f16vec4(0.0hf);
+      ws_v[w_k0][w_nv + 1u] = f16vec4(0.0hf);
+    }
+    if (w_n_ok && (kb + w_k1) < K) {
+      const uint w_off = w_batch_off + (kb + w_k1) * n_v4 + w_gnv;
+      ws_v[w_k1][w_nv + 0u] = w_el[w_off + 0u];
+      ws_v[w_k1][w_nv + 1u] = w_el[w_off + 1u];
+    } else {
+      ws_v[w_k1][w_nv + 0u] = f16vec4(0.0hf);
+      ws_v[w_k1][w_nv + 1u] = f16vec4(0.0hf);
+    }
+#else
+    as_nt[a_m0][a_kv + 0u] =
+        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 0u] : f16vec4(0.0hf);
+    as_nt[a_m0][a_kv + 1u] =
+        (a_ok0 && ak_ok) ? a_el[a_row0 + kb_v4 + 1u] : f16vec4(0.0hf);
+    for (uint s = 0u; s < 32u; s += 8u) {
+      const uint wk = w_k0 + s;
+      if (w_n_ok && (kb + wk) < K) {
+        const uint w_off = w_batch_off + (kb + wk) * n_v4 + w_gnv;
+        ws_v[wk][w_nv + 0u] = w_el[w_off + 0u];
+        ws_v[wk][w_nv + 1u] = w_el[w_off + 1u];
+      } else {
+        ws_v[wk][w_nv + 0u] = f16vec4(0.0hf);
+        ws_v[wk][w_nv + 1u] = f16vec4(0.0hf);
+      }
+    }
+#endif
+
+    barrier();
+
+    f16vec4 t0 = f16vec4(0.0hf), t1 = f16vec4(0.0hf);
+    f16vec4 t2 = f16vec4(0.0hf), t3 = f16vec4(0.0hf);
+#if BM == 64
+    f16vec4 t4 = f16vec4(0.0hf), t5 = f16vec4(0.0hf);
+    f16vec4 t6 = f16vec4(0.0hf), t7 = f16vec4(0.0hf);
+#define STEP4_H8(KK4)                                       \
+  {                                                         \
+    const f16vec4 b0_ = ws_v[(KK4) * 4u + 0u][tx];          \
+    const f16vec4 b1_ = ws_v[(KK4) * 4u + 1u][tx];          \
+    const f16vec4 b2_ = ws_v[(KK4) * 4u + 2u][tx];          \
+    const f16vec4 b3_ = ws_v[(KK4) * 4u + 3u][tx];          \
+    const f16vec4 a0_ = as_nt[mr + 0u][KK4];                \
+    const f16vec4 a1_ = as_nt[mr + 1u][KK4];                \
+    const f16vec4 a2_ = as_nt[mr + 2u][KK4];                \
+    const f16vec4 a3_ = as_nt[mr + 3u][KK4];                \
+    const f16vec4 a4_ = as_nt[mr + 4u][KK4];                \
+    const f16vec4 a5_ = as_nt[mr + 5u][KK4];                \
+    const f16vec4 a6_ = as_nt[mr + 6u][KK4];                \
+    const f16vec4 a7_ = as_nt[mr + 7u][KK4];                \
+    t0 = fma(f16vec4(a0_.x), b0_, t0);                      \
+    t1 = fma(f16vec4(a1_.x), b0_, t1);                      \
+    t2 = fma(f16vec4(a2_.x), b0_, t2);                      \
+    t3 = fma(f16vec4(a3_.x), b0_, t3);                      \
+    t4 = fma(f16vec4(a4_.x), b0_, t4);                      \
+    t5 = fma(f16vec4(a5_.x), b0_, t5);                      \
+    t6 = fma(f16vec4(a6_.x), b0_, t6);                      \
+    t7 = fma(f16vec4(a7_.x), b0_, t7);                      \
+    t0 = fma(f16vec4(a0_.y), b1_, t0);                      \
+    t1 = fma(f16vec4(a1_.y), b1_, t1);                      \
+    t2 = fma(f16vec4(a2_.y), b1_, t2);                      \
+    t3 = fma(f16vec4(a3_.y), b1_, t3);                      \
+    t4 = fma(f16vec4(a4_.y), b1_, t4);                      \
+    t5 = fma(f16vec4(a5_.y), b1_, t5);                      \
+    t6 = fma(f16vec4(a6_.y), b1_, t6);                      \
+    t7 = fma(f16vec4(a7_.y), b1_, t7);                      \
+    t0 = fma(f16vec4(a0_.z), b2_, t0);                      \
+    t1 = fma(f16vec4(a1_.z), b2_, t1);                      \
+    t2 = fma(f16vec4(a2_.z), b2_, t2);                      \
+    t3 = fma(f16vec4(a3_.z), b2_, t3);                      \
+    t4 = fma(f16vec4(a4_.z), b2_, t4);                      \
+    t5 = fma(f16vec4(a5_.z), b2_, t5);                      \
+    t6 = fma(f16vec4(a6_.z), b2_, t6);                      \
+    t7 = fma(f16vec4(a7_.z), b2_, t7);                      \
+    t0 = fma(f16vec4(a0_.w), b3_, t0);                      \
+    t1 = fma(f16vec4(a1_.w), b3_, t1);                      \
+    t2 = fma(f16vec4(a2_.w), b3_, t2);                      \
+    t3 = fma(f16vec4(a3_.w), b3_, t3);                      \
+    t4 = fma(f16vec4(a4_.w), b3_, t4);                      \
+    t5 = fma(f16vec4(a5_.w), b3_, t5);                      \
+    t6 = fma(f16vec4(a6_.w), b3_, t6);                      \
+    t7 = fma(f16vec4(a7_.w), b3_, t7);                      \
+  }
+    STEP4_H8(0u) STEP4_H8(1u) STEP4_H8(2u) STEP4_H8(3u)
+#if FLUSH16
+    acc0 += sanitize_finite(vec4(t0));
+    acc1 += sanitize_finite(vec4(t1));
+    acc2 += sanitize_finite(vec4(t2));
+    acc3 += sanitize_finite(vec4(t3));
+    acc4 += sanitize_finite(vec4(t4));
+    acc5 += sanitize_finite(vec4(t5));
+    acc6 += sanitize_finite(vec4(t6));
+    acc7 += sanitize_finite(vec4(t7));
+    t0 = f16vec4(0.0hf); t1 = f16vec4(0.0hf);
+    t2 = f16vec4(0.0hf); t3 = f16vec4(0.0hf);
+    t4 = f16vec4(0.0hf); t5 = f16vec4(0.0hf);
+    t6 = f16vec4(0.0hf); t7 = f16vec4(0.0hf);
+#endif
+    STEP4_H8(4u) STEP4_H8(5u) STEP4_H8(6u) STEP4_H8(7u)
+    acc0 += sanitize_finite(vec4(t0));
+    acc1 += sanitize_finite(vec4(t1));
+    acc2 += sanitize_finite(vec4(t2));
+    acc3 += sanitize_finite(vec4(t3));
+    acc4 += sanitize_finite(vec4(t4));
+    acc5 += sanitize_finite(vec4(t5));
+    acc6 += sanitize_finite(vec4(t6));
+    acc7 += sanitize_finite(vec4(t7));
+#else
+#define STEP4_H4(KK4)                                       \
+  {                                                         \
+    const f16vec4 b0_ = ws_v[(KK4) * 4u + 0u][tx];          \
+    const f16vec4 b1_ = ws_v[(KK4) * 4u + 1u][tx];          \
+    const f16vec4 b2_ = ws_v[(KK4) * 4u + 2u][tx];          \
+    const f16vec4 b3_ = ws_v[(KK4) * 4u + 3u][tx];          \
+    const f16vec4 a0_ = as_nt[mr + 0u][KK4];                \
+    const f16vec4 a1_ = as_nt[mr + 1u][KK4];                \
+    const f16vec4 a2_ = as_nt[mr + 2u][KK4];                \
+    const f16vec4 a3_ = as_nt[mr + 3u][KK4];                \
+    t0 = fma(f16vec4(a0_.x), b0_, t0);                      \
+    t1 = fma(f16vec4(a1_.x), b0_, t1);                      \
+    t2 = fma(f16vec4(a2_.x), b0_, t2);                      \
+    t3 = fma(f16vec4(a3_.x), b0_, t3);                      \
+    t0 = fma(f16vec4(a0_.y), b1_, t0);                      \
+    t1 = fma(f16vec4(a1_.y), b1_, t1);                      \
+    t2 = fma(f16vec4(a2_.y), b1_, t2);                      \
+    t3 = fma(f16vec4(a3_.y), b1_, t3);                      \
+    t0 = fma(f16vec4(a0_.z), b2_, t0);                      \
+    t1 = fma(f16vec4(a1_.z), b2_, t1);                      \
+    t2 = fma(f16vec4(a2_.z), b2_, t2);                      \
+    t3 = fma(f16vec4(a3_.z), b2_, t3);                      \
+    t0 = fma(f16vec4(a0_.w), b3_, t0);                      \
+    t1 = fma(f16vec4(a1_.w), b3_, t1);                      \
+    t2 = fma(f16vec4(a2_.w), b3_, t2);                      \
+    t3 = fma(f16vec4(a3_.w), b3_, t3);                      \
+  }
+    STEP4_H4(0u) STEP4_H4(1u) STEP4_H4(2u) STEP4_H4(3u)
+#if FLUSH16
+    acc0 += sanitize_finite(vec4(t0));
+    acc1 += sanitize_finite(vec4(t1));
+    acc2 += sanitize_finite(vec4(t2));
+    acc3 += sanitize_finite(vec4(t3));
+    t0 = f16vec4(0.0hf); t1 = f16vec4(0.0hf);
+    t2 = f16vec4(0.0hf); t3 = f16vec4(0.0hf);
+#endif
+    STEP4_H4(4u) STEP4_H4(5u) STEP4_H4(6u) STEP4_H4(7u)
+    acc0 += sanitize_finite(vec4(t0));
+    acc1 += sanitize_finite(vec4(t1));
+    acc2 += sanitize_finite(vec4(t2));
+    acc3 += sanitize_finite(vec4(t3));
+#endif
+
+    barrier();
+  }
+
+  const uint col_base = n0 + tx * 4u;
+  vec4 bias_v = vec4(0.0f);
+  if ((pc.FLAGS & 1u) != 0u && col_base < nlog) {
+    bias_v = vec4(bias_el[col_base + 0u], bias_el[col_base + 1u],
+                  bias_el[col_base + 2u], bias_el[col_base + 3u]);
+  }
+  const uint row_base = m0 + mr;
+  store_row(row_base + 0u, col_base, c_batch_off, skip_batch_off, bias_v, acc0);
+  store_row(row_base + 1u, col_base, c_batch_off, skip_batch_off, bias_v, acc1);
+  store_row(row_base + 2u, col_base, c_batch_off, skip_batch_off, bias_v, acc2);
+  store_row(row_base + 3u, col_base, c_batch_off, skip_batch_off, bias_v, acc3);
+#if BM == 64
+  store_row(row_base + 4u, col_base, c_batch_off, skip_batch_off, bias_v, acc4);
+  store_row(row_base + 5u, col_base, c_batch_off, skip_batch_off, bias_v, acc5);
+  store_row(row_base + 6u, col_base, c_batch_off, skip_batch_off, bias_v, acc6);
+  store_row(row_base + 7u, col_base, c_batch_off, skip_batch_off, bias_v, acc7);
+#endif
+}

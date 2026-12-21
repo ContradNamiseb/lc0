@@ -1,0 +1,168 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Fused FlashAttention for lc0 64-square Transformer Encoder (D=32, SG=16):
+//   O = softmax(Q K^T * scale + smolgen_bias) * V
+//
+// Keeps Q[s][0..31] in native f16vec4 registers (half GRF footprint vs vec4!),
+// accumulates QK^T in native f16vec4 FMA before FP32 reduction/softmax, and
+// uses native f16vec2 FMA for P*V (10 KB SLM, 1 workgroup barrier, 0 prob DRAM).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "lc0_common.glsl"
+
+#ifndef D
+#define D 32
+#endif
+#if D != 32
+#error "attn_fused requires D=32"
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+  uint NB;
+  uint H;
+  uint HD;
+  uint FLAGS;   // bit0: add smolgen bias
+  float SCALE;  // 1 / sqrt(32)
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer QKV { f16vec4 qkv_v4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Bias {
+  f16vec4 bias_v4[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer O { f16vec2 o_v2[]; };
+
+shared f16vec4 k_sh[64][8];   // 4096 B
+shared f16vec2 v_sh[64][16];  // 4096 B
+shared f16vec4 p_sh[16][16];  // 2048 B
+
+float safe_logit(const float x) {
+  if (isnan(x)) return -131008.0f;
+  return clamp(x, -131008.0f, 131008.0f);
+}
+
+void main() {
+  if (gl_SubgroupSize != 16u) return;  // workgroup-uniform guard
+  const uint tid = gl_LocalInvocationIndex;
+  const uint bhn = gl_WorkGroupID.x;
+  const bool live = bhn < pc.NB * pc.H;
+  const uint n = live ? (bhn / pc.H) : 0u;
+  const uint h = live ? (bhn - n * pc.H) : 0u;
+  const uint tok_v4 = (3u * pc.HD) >> 2u;
+  const uint hd_v4 = pc.HD >> 2u;
+  const uint head_v4 = h * 8u;
+  const uint k_base = n * 64u * tok_v4 + hd_v4 + head_v4;
+  const uint v_base = n * 64u * tok_v4 + 2u * hd_v4 + head_v4;
+
+  // Cooperatively load all 64 K rows (512 f16vec4) and 64 V rows (512 f16vec4).
+  for (uint idx = tid; idx < 512u; idx += 256u) {
+    const uint row = idx >> 3u;
+    const uint d4 = idx & 7u;
+    k_sh[row][d4] = live ? qkv_v4[k_base + row * tok_v4 + d4] : f16vec4(0.0hf);
+    const f16vec4 vv =
+        live ? qkv_v4[v_base + row * tok_v4 + d4] : f16vec4(0.0hf);
+    v_sh[row][d4 * 2u + 0u] = vv.xy;
+    v_sh[row][d4 * 2u + 1u] = vv.zw;
+  }
+  barrier();
+
+  if (!live) return;
+
+  const uint sg = gl_SubgroupID;              // 0..15
+  const uint lane = gl_SubgroupInvocationID;  // 0..15
+  const uint j_base = lane * 4u;              // 4 contiguous keys for QK^T
+  const uint o_pitch_v2 = pc.HD >> 1u;
+  const uint o_head_v2 = h * 16u;
+  const bool has_bias = (pc.FLAGS & 1u) != 0u;
+
+  for (uint ds = 0u; ds < 4u; ++ds) {
+    const uint s = sg * 4u + ds;
+    const uint q_off = (n * 64u + s) * tok_v4 + head_v4;
+
+    const f16vec4 q0 = qkv_v4[q_off + 0u];
+    const f16vec4 q1 = qkv_v4[q_off + 1u];
+    const f16vec4 q2 = qkv_v4[q_off + 2u];
+    const f16vec4 q3 = qkv_v4[q_off + 3u];
+    const f16vec4 q4 = qkv_v4[q_off + 4u];
+    const f16vec4 q5 = qkv_v4[q_off + 5u];
+    const f16vec4 q6 = qkv_v4[q_off + 6u];
+    const f16vec4 q7 = qkv_v4[q_off + 7u];
+
+    float s_arr[4];
+    for (uint dk = 0u; dk < 4u; ++dk) {
+      const uint j = j_base + dk;
+      f16vec4 a = q0 * k_sh[j][0];
+      a = fma(q1, k_sh[j][1], a);
+      a = fma(q2, k_sh[j][2], a);
+      a = fma(q3, k_sh[j][3], a);
+      f16vec4 b = q4 * k_sh[j][4];
+      b = fma(q5, k_sh[j][5], b);
+      b = fma(q6, k_sh[j][6], b);
+      b = fma(q7, k_sh[j][7], b);
+      const vec4 sum4 = vec4(a) + vec4(b);
+      s_arr[dk] = (sum4.x + sum4.y + sum4.z + sum4.w) * pc.SCALE;
+    }
+
+    vec4 sc = vec4(s_arr[0], s_arr[1], s_arr[2], s_arr[3]);
+    if (has_bias) {
+      sc += vec4(bias_v4[(bhn * 64u + s) * 16u + lane]);
+    }
+    sc.x = safe_logit(sc.x);
+    sc.y = safe_logit(sc.y);
+    sc.z = safe_logit(sc.z);
+    sc.w = safe_logit(sc.w);
+
+    const float mx = subgroupMax(max(max(sc.x, sc.y), max(sc.z, sc.w)));
+    vec4 p = exp(sc - mx);
+    const float inv_sum = 1.0f / subgroupAdd(p.x + p.y + p.z + p.w);
+    p *= inv_sum;
+
+    p_sh[sg][lane] = f16vec4(clamp(p, vec4(0.0f), vec4(65504.0f)));
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    // Native f16vec2 inner accumulation over 16 keys -> fp32 outer sum.
+    vec2 ov = vec2(0.0f);
+    for (uint kk4 = 0u; kk4 < 4u; ++kk4) {
+      f16vec2 tv = f16vec2(0.0hf);
+      for (uint r = 0u; r < 4u; ++r) {
+        const uint kk = kk4 * 4u + r;
+        const f16vec4 p4 = p_sh[sg][kk];
+        const uint j0 = kk * 4u;
+        tv = fma(f16vec2(p4.x), v_sh[j0 + 0u][lane], tv);
+        tv = fma(f16vec2(p4.y), v_sh[j0 + 1u][lane], tv);
+        tv = fma(f16vec2(p4.z), v_sh[j0 + 2u][lane], tv);
+        tv = fma(f16vec2(p4.w), v_sh[j0 + 3u][lane], tv);
+      }
+      const vec4 tvf =
+          sanitize_finite(vec4(float(tv.x), float(tv.y), 0.0f, 0.0f));
+      ov += tvf.xy;
+    }
+
+    o_v2[(n * 64u + s) * o_pitch_v2 + o_head_v2 + lane] =
+        f16vec2(clamp(ov, vec2(-65504.0f), vec2(65504.0f)));
+
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+  }
+}

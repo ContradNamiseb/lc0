@@ -50,6 +50,7 @@ struct ResidualWeightTensors {
   Tensor se_b1;
   Tensor se_w2;
   Tensor se_b2;
+  Tensor se_b1b2;
 };
 
 struct T74WeightTensors {
@@ -97,6 +98,8 @@ struct T79WeightTensors {
   Tensor policy_q_b;
   Tensor policy_k_w;
   Tensor policy_k_b;
+  Tensor policy_qk_w;
+  Tensor policy_qk_b;
   Tensor policy_ppo_w;
   Tensor policy_idx;
   Tensor value_w;
@@ -167,6 +170,8 @@ struct T1WeightTensors {
   Tensor policy_q_b;
   Tensor policy_k_w;
   Tensor policy_k_b;
+  Tensor policy_qk_w;
+  Tensor policy_qk_b;
   Tensor policy_ppo_w;
   Tensor policy_idx;
   Tensor value_w;
@@ -204,11 +209,16 @@ struct T1WeightBlob {
 // capped at max_range (strictly < 1 GiB). bytes_used == blob.bytes.size() <=
 // max_range.
 T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
-                                uint64_t max_range, uint64_t alignment = 64);
+                                uint64_t max_range, uint64_t alignment = 64,
+                                bool transpose_gemm = false,
+                                bool use_winograd = false);
 T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
-                                uint64_t max_range, uint64_t alignment = 64);
+                                uint64_t max_range, uint64_t alignment = 64,
+                                bool transpose_gemm = false,
+                                bool use_winograd = false);
 T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
-                              uint64_t max_range, uint64_t alignment = 64);
+                              uint64_t max_range, uint64_t alignment = 64,
+                              bool transpose_gemm = false);
 
 }  // namespace vulkan_backend
 }  // namespace lczero

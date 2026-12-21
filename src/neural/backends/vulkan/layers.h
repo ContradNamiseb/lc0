@@ -84,10 +84,11 @@ class GemmLayer {
  public:
   GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
             ActivationFunction activation, int output_pitch = 0,
-            int dst_col_offset = 0, bool has_bias = true);
+            int dst_col_offset = 0, bool has_bias = true, bool use_slm = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int m,
-            Tensor input, Tensor output, uint32_t subgroup_size) const;
+            Tensor input, Tensor output, uint32_t subgroup_size,
+            bool emit_barrier = true) const;
 
  private:
   Tensor weights_;
@@ -98,6 +99,7 @@ class GemmLayer {
   int dst_col_offset_ = 0;
   uint32_t activation_ = 0;
   bool has_bias_ = true;
+  bool use_slm_ = false;
 };
 
 class InputPreprocessAttnLayer {
@@ -126,7 +128,7 @@ class LayernormLayer {
  public:
   LayernormLayer(Tensor bias, Tensor gamma, Tensor beta, int channels,
                  ActivationFunction activation, bool has_skip, bool has_bias,
-                 float eps, float alpha);
+                 float eps, float alpha, bool use_fast_f16 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int rows,
             Tensor input, Tensor skip, Tensor output,
@@ -142,6 +144,7 @@ class LayernormLayer {
   bool has_bias_ = true;
   float eps_ = 0.0f;
   float alpha_ = 1.0f;
+  bool use_fast_f16_ = false;
 };
 
 class AttnQkSoftmaxLayer {
@@ -186,7 +189,8 @@ class EncoderBlockLayer {
                     int dff, int smolgen_compress, int smolgen_hidden,
                     int smolgen_outputs, ActivationFunction smolgen_activation,
                     ActivationFunction ffn_activation, float ln_eps,
-                    float alpha);
+                    float alpha, bool use_slm = false,
+                    bool use_fused_attn = false);
   static constexpr uint32_t kDispatchCount = 14;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor x, Tensor x1, Tensor work, Tensor work2, Tensor qkv,
@@ -215,6 +219,7 @@ class EncoderBlockLayer {
   int smolgen_compress_ = 0;
   int smolgen_hidden_ = 0;
   int smolgen_outputs_ = 0;
+  bool use_fused_attn_ = false;
 };
 
 class PolicyMapLayer {
@@ -222,7 +227,7 @@ class PolicyMapLayer {
   PolicyMapLayer(Tensor index, int used_size, bool input_f32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor input, Tensor output) const;
+            Tensor input, Tensor output, bool emit_barrier = true) const;
 
  private:
   Tensor index_;
@@ -232,13 +237,14 @@ class PolicyMapLayer {
 
 class PolicyAttnQkLayer {
  public:
-  explicit PolicyAttnQkLayer(int dm);
+  explicit PolicyAttnQkLayer(int dm, bool use_fast_f16 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qk, Tensor logits, float scale) const;
 
  private:
   int dm_ = 0;
+  bool use_fast_f16_ = false;
 };
 
 class PromotionLogitsLayer {
@@ -255,11 +261,12 @@ class PromotionLogitsLayer {
 class PolicyAttentionHeadLayer {
  public:
   PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q, GemmLayer k,
-                           Tensor ppo, PolicyMapLayer map, int dm);
+                           Tensor ppo, PolicyMapLayer map, int dm,
+                           bool use_fast_qk = false, bool fused_qk = false);
   static constexpr uint32_t kDispatchCount = 6;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor embed, Tensor qk, Tensor logits, Tensor output,
-            uint32_t subgroup_size) const;
+            uint32_t subgroup_size, bool emit_barrier = true) const;
 
  private:
   GemmLayer embed_;
@@ -270,6 +277,7 @@ class PolicyAttentionHeadLayer {
   PolicyAttnQkLayer qk_layer_;
   PromotionLogitsLayer promo_layer_;
   int dm_ = 0;
+  bool fused_qk_ = false;
 };
 
 class HeadsLayer {
@@ -278,7 +286,7 @@ class HeadsLayer {
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor hv, Tensor hm, Tensor wdl, Tensor mlh,
-            uint32_t subgroup_size) const;
+            uint32_t subgroup_size, bool emit_barrier = true) const;
 
  private:
   Tensor wv_;
@@ -292,10 +300,10 @@ class ResidualBlockLayer {
  public:
   ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, SeUnitLayer se);
   static constexpr uint32_t kDispatchCount = 3;
-  // conv1(input) -> scratch, conv2(scratch) -> scratch2, se(scratch2, skip
-  // input) -> scratch. Output ends up in `scratch`.
+  // conv1(residual) -> conv_hidden, conv2(conv_hidden) -> conv_out,
+  // se(conv_out, skip=residual) -> conv_hidden. Output ends up in conv_hidden.
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor input, Tensor scratch, Tensor scratch2,
+            Tensor residual, Tensor conv_hidden, Tensor conv_out,
             uint32_t subgroup_size) const;
 
  private:
@@ -315,6 +323,80 @@ class PolicyHeadLayer {
  private:
   Conv3x3Layer conv1_;
   Conv3x3Layer conv2_;
+  PolicyMapLayer map_;
+};
+
+// Winograd F(4x4, 3x3) input convolution:
+//   wino_in(x -> v) -> batched_gemm36(v -> m) -> wino_out_in(m -> y & v_next)
+class WinogradInputConvLayer {
+ public:
+  WinogradInputConvLayer(Tensor weights, Tensor bias, int input_channels,
+                         int output_channels, ActivationFunction activation);
+  static constexpr uint32_t kDispatchCount = 3;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor x_nhwc, Tensor v_buf, Tensor m_buf, Tensor y_out) const;
+
+ private:
+  Tensor weights_;
+  Tensor bias_;
+  int input_channels_ = 0;
+  int output_channels_ = 0;
+  uint32_t activation_ = 0;
+};
+
+// Fused Winograd F(4x4, 3x3) residual + SE block (4 dispatches total):
+//   1) batched_gemm36(conv1_w, v_buf -> m_buf)
+//   2) winograd_out_in(conv1_b, act, m_buf -> v_buf)
+//   3) batched_gemm36(conv2_w, v_buf -> m_buf)
+//   4) winograd_out_se(conv2_b, se, m_buf, skip -> y_out & optional v_buf)
+class WinogradResidualBlockLayer {
+ public:
+  WinogradResidualBlockLayer(const ResidualWeightTensors& weights, int channels,
+                             int se_hidden, ActivationFunction activation,
+                             bool write_v_next);
+  static constexpr uint32_t kDispatchCount = 4;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor skip, Tensor y_out, Tensor v_buf, Tensor m_buf) const;
+
+ private:
+  Tensor conv1_w_;
+  Tensor conv1_b_;
+  Tensor conv2_w_;
+  Tensor conv2_b_;
+  Tensor se_w1_;
+  Tensor se_b1b2_;
+  Tensor se_w2_;
+  int channels_ = 0;
+  int se_hidden_ = 0;
+  uint32_t activation_ = 0;
+  bool write_v_next_ = false;
+};
+
+// Winograd F(4x4, 3x3) convolution policy head (T74, 5 dispatches total;
+// expects v_buf already filled by the final residual block):
+//   1) batched_gemm36(policy1_w, v_buf -> m_buf)
+//   2) winograd_out_in(policy1_b, act, m_buf -> v_buf)
+//   3) batched_gemm36(policy2_w, v_buf -> m_buf)
+//   4) winograd_out_in(policy2_b, NONE, flags=1 [NHWC only], m_buf -> scratch)
+//   5) policy_map(scratch -> output)
+class WinogradPolicyHeadLayer {
+ public:
+  WinogradPolicyHeadLayer(Tensor policy1_w, Tensor policy1_b, Tensor policy2_w,
+                          Tensor policy2_b, int channels, int policy_channels,
+                          ActivationFunction activation, PolicyMapLayer map);
+  static constexpr uint32_t kDispatchCount = 5;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor v_buf, Tensor m_buf, Tensor nhwc_scratch,
+            Tensor output) const;
+
+ private:
+  Tensor policy1_w_;
+  Tensor policy1_b_;
+  Tensor policy2_w_;
+  Tensor policy2_b_;
+  int channels_ = 0;
+  int policy_channels_ = 0;
+  uint32_t activation_ = 0;
   PolicyMapLayer map_;
 };
 

@@ -46,6 +46,22 @@ struct GemmF16TiledPush {
 };
 static_assert(sizeof(GemmF16TiledPush) == 36);
 
+struct GemmF16SlmPush {
+  uint32_t m;
+  uint32_t k;
+  uint32_t nlog;
+  uint32_t npad;
+  uint32_t act;
+  uint32_t flags;
+  uint32_t dst_col_offset;
+  uint32_t batch_count;
+  uint32_t a_stride;
+  uint32_t w_stride;
+  uint32_t c_stride;
+  float out_scale;
+};
+static_assert(sizeof(GemmF16SlmPush) == 48);
+
 struct Conv3x3DirectPush {
   uint32_t nb;
   uint32_t cpad;
@@ -144,6 +160,29 @@ struct Softmax64Push {
   uint32_t rows;
 };
 static_assert(sizeof(Softmax64Push) == 4);
+
+struct WinogradInputPush {
+  uint32_t nb;
+  uint32_t c;
+};
+static_assert(sizeof(WinogradInputPush) == 8);
+
+struct WinogradOutInPush {
+  uint32_t nb;
+  uint32_t c;
+  uint32_t act;
+  uint32_t flags;
+};
+static_assert(sizeof(WinogradOutInPush) == 16);
+
+struct WinogradOutSePush {
+  uint32_t nb;
+  uint32_t c;
+  uint32_t sek;
+  uint32_t act;
+  uint32_t flags;
+};
+static_assert(sizeof(WinogradOutSePush) == 20);
 
 }  // namespace vulkan_backend
 }  // namespace lczero

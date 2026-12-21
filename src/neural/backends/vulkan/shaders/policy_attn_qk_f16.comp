@@ -1,0 +1,148 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// SLM-Tiled Vectorized FP16 Policy Attention QK^T GEMM:
+//   logits[n][s][j] = (Q[n][s] . K[n][j]) * scale
+//
+// Uses transposed ks_t[32][16] f16vec4 + native f16vec4 FMA inner over each
+// 32-dim tile flushed to fp32 vec4 (same high-speed pattern as gemm_f16_slm!).
+//
+// Grid: x = NB, y = 2 (each WG covers 32 query rows x 64 keys), z = 1.
+// local_size_x = 128 (ty = 0..7 -> 4 queries/thread, tx = 0..15 -> 4 keys/thread).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint NB;
+  uint DM;
+  float SCALE;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer QK { f16vec4 qk_v4[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Logits {
+  vec4 logits_v4[];
+};
+
+const uint kPolicyVecV4 = (64u * 64u + 8u * 24u) / 4u;  // 1072 vec4s per board
+
+shared f16vec4 qs[32][8];     // 2048 B: Q[32][32] fp16
+shared f16vec4 ks_t[32][16];  // 4096 B: K^T[32][64] fp16 (4 keys per f16vec4!)
+
+void main() {
+  const uint n = gl_WorkGroupID.x;
+  const uint s0 = gl_WorkGroupID.y * 32u;
+  if (n >= pc.NB || s0 >= 64u) return;
+
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 15u;  // 0..15 -> 4 contiguous keys
+  const uint ty = tid >> 4u;  // 0..7  -> 4 contiguous queries
+  const uint dm_v4 = pc.DM >> 2u;
+  const uint tok_v4 = dm_v4 * 2u;
+  const uint board_q_base = n * 64u * tok_v4;
+  const uint board_k_base = board_q_base + dm_v4;
+
+  // Cooperative load coordinates (128 threads):
+  //   Q: 32x8 = 256 f16vec4 -> 2 rows/thread
+  //   K: 16 4-key blocks x 8 d4 blocks = 128 threads -> 4 keys/thread -> transpose to ks_t!
+  const uint l_row = tid >> 3u;  // 0..15
+  const uint l_d4 = tid & 7u;    // 0..7
+
+  vec4 acc0 = vec4(0.0f);
+  vec4 acc1 = vec4(0.0f);
+  vec4 acc2 = vec4(0.0f);
+  vec4 acc3 = vec4(0.0f);
+
+  for (uint db = 0u; db < dm_v4; db += 8u) {
+    const bool d_ok = (db + l_d4) < dm_v4;
+
+    qs[l_row + 0u][l_d4] =
+        d_ok ? qk_v4[board_q_base + (s0 + l_row + 0u) * tok_v4 + db + l_d4]
+             : f16vec4(0.0hf);
+    qs[l_row + 16u][l_d4] =
+        d_ok ? qk_v4[board_q_base + (s0 + l_row + 16u) * tok_v4 + db + l_d4]
+             : f16vec4(0.0hf);
+
+    // Load 4 consecutive K rows and transpose 4x4 into ks_t[d][k4]!
+    const uint k0 = l_row * 4u;
+    const f16vec4 r0 =
+        d_ok ? qk_v4[board_k_base + (k0 + 0u) * tok_v4 + db + l_d4]
+             : f16vec4(0.0hf);
+    const f16vec4 r1 =
+        d_ok ? qk_v4[board_k_base + (k0 + 1u) * tok_v4 + db + l_d4]
+             : f16vec4(0.0hf);
+    const f16vec4 r2 =
+        d_ok ? qk_v4[board_k_base + (k0 + 2u) * tok_v4 + db + l_d4]
+             : f16vec4(0.0hf);
+    const f16vec4 r3 =
+        d_ok ? qk_v4[board_k_base + (k0 + 3u) * tok_v4 + db + l_d4]
+             : f16vec4(0.0hf);
+    ks_t[l_d4 * 4u + 0u][l_row] = f16vec4(r0.x, r1.x, r2.x, r3.x);
+    ks_t[l_d4 * 4u + 1u][l_row] = f16vec4(r0.y, r1.y, r2.y, r3.y);
+    ks_t[l_d4 * 4u + 2u][l_row] = f16vec4(r0.z, r1.z, r2.z, r3.z);
+    ks_t[l_d4 * 4u + 3u][l_row] = f16vec4(r0.w, r1.w, r2.w, r3.w);
+
+    barrier();
+
+    const uint qr = ty * 4u;
+    f16vec4 t0 = f16vec4(0.0hf), t1 = f16vec4(0.0hf);
+    f16vec4 t2 = f16vec4(0.0hf), t3 = f16vec4(0.0hf);
+    for (uint d4 = 0u; d4 < 8u; ++d4) {
+      const f16vec4 b0 = ks_t[d4 * 4u + 0u][tx];
+      const f16vec4 b1 = ks_t[d4 * 4u + 1u][tx];
+      const f16vec4 b2 = ks_t[d4 * 4u + 2u][tx];
+      const f16vec4 b3 = ks_t[d4 * 4u + 3u][tx];
+      const f16vec4 q0 = qs[qr + 0u][d4];
+      const f16vec4 q1 = qs[qr + 1u][d4];
+      const f16vec4 q2 = qs[qr + 2u][d4];
+      const f16vec4 q3 = qs[qr + 3u][d4];
+      t0 = fma(f16vec4(q0.x), b0, t0);
+      t1 = fma(f16vec4(q1.x), b0, t1);
+      t2 = fma(f16vec4(q2.x), b0, t2);
+      t3 = fma(f16vec4(q3.x), b0, t3);
+      t0 = fma(f16vec4(q0.y), b1, t0);
+      t1 = fma(f16vec4(q1.y), b1, t1);
+      t2 = fma(f16vec4(q2.y), b1, t2);
+      t3 = fma(f16vec4(q3.y), b1, t3);
+      t0 = fma(f16vec4(q0.z), b2, t0);
+      t1 = fma(f16vec4(q1.z), b2, t1);
+      t2 = fma(f16vec4(q2.z), b2, t2);
+      t3 = fma(f16vec4(q3.z), b2, t3);
+      t0 = fma(f16vec4(q0.w), b3, t0);
+      t1 = fma(f16vec4(q1.w), b3, t1);
+      t2 = fma(f16vec4(q2.w), b3, t2);
+      t3 = fma(f16vec4(q3.w), b3, t3);
+    }
+    acc0 += sanitize_finite(vec4(t0));
+    acc1 += sanitize_finite(vec4(t1));
+    acc2 += sanitize_finite(vec4(t2));
+    acc3 += sanitize_finite(vec4(t3));
+
+    barrier();
+  }
+
+  const uint out_base = n * kPolicyVecV4 + (s0 + ty * 4u) * 16u + tx;
+  logits_v4[out_base + 0u * 16u] = acc0 * pc.SCALE;
+  logits_v4[out_base + 1u * 16u] = acc1 * pc.SCALE;
+  logits_v4[out_base + 2u * 16u] = acc2 * pc.SCALE;
+  logits_v4[out_base + 3u * 16u] = acc3 * pc.SCALE;
+}

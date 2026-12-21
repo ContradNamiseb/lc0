@@ -1,0 +1,223 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// High-Occupancy Coalesced Fused Winograd F(4x4, 3x3) Output Transform +
+// Conv2 Bias + GAP + SE (FC1 + Act + FC2 + Sigmoid/Bias) + Residual Skip +
+// Activation + optional Next-Block Winograd Input Transform.
+//
+// Key optimizations:
+//   - TILES_PAR = 2 (local_size_x = 2 * WG_C):
+//       WG_C=128 -> 256 threads (16 SG16, 18,944 B SLM)
+//       WG_C=192 -> 384 threads (24 SG16, 28,160 B SLM)
+//   - Pre-transposed SE weights W1[C][SEK] and W2[SEK][2*C]: 100% coalesced
+//     contiguous loads across all lanes.
+//   - Pre-scaled gap_s fused directly into 4-way parallel SE FC1 (eliminates
+//     GAP reduction barrier -> 5 barriers total) and full parallel SE FC2.
+//   - Scalar FP32 Winograd transforms (36 regs -> zero GRF spilling at SG=16).
+// Grid: x = NB, y = 1, z = 1 (one workgroup per board).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+#include "winograd_common.glsl"
+
+#ifndef WG_C
+#define WG_C 128
+#endif
+#ifndef MAXK
+#define MAXK 32
+#endif
+
+#define TILES_PAR 2
+#define WG_THREADS (WG_C * 2)
+
+layout(local_size_x = WG_THREADS) in;
+
+layout(push_constant) uniform PC {
+  uint NB;
+  uint C;      // == WG_C
+  uint SEK;    // 32 (== MAXK)
+  uint ACT;    // RELU / MISH
+  uint FLAGS;  // bit0: also write VNext for next block/policy1
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer M { float16_t m_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Bias2 { float b2c_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Skip { float16_t skip_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer W1 { float16_t w1_el[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B1B2 { float b1b2_el[]; };
+layout(std430, set = 0, binding = 5) readonly buffer W2 { float16_t w2_el[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer Y { float16_t y_el[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer VNext {
+  float16_t v_el[];
+};
+
+shared float16_t board_s[64][WG_C];
+shared float gap_s[2][WG_C];
+shared float sc_sh_s[WG_THREADS];
+shared float hid_part[4][MAXK];
+
+void main() {
+  const uint n = gl_WorkGroupID.x;
+  if (n >= pc.NB) return;  // workgroup-uniform
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tp = (tid >= uint(WG_C)) ? 1u : 0u;
+  const uint c = tid - tp * uint(WG_C);  // 0..WG_C-1
+  const uint total_nt = pc.NB * 4u;
+  const uint slice_stride = total_nt * uint(WG_C);
+  const float conv2_bias = b2c_el[c];
+
+  // Phase 1: 2x tile-parallel OutputTransform -> board_s + pre-scaled GAP.
+  float gap_sum = 0.0f;
+  for (uint dt = 0u; dt < 2u; ++dt) {
+    const uint t = tp * 2u + dt;
+    const uint tile_off = (n * 4u + t) * uint(WG_C) + c;
+    float tmp[4][6];
+    for (uint col = 0u; col < 6u; ++col) {
+      const float m0 = float(m_el[(0u * 6u + col) * slice_stride + tile_off]);
+      const float m1 = float(m_el[(1u * 6u + col) * slice_stride + tile_off]);
+      const float m2 = float(m_el[(2u * 6u + col) * slice_stride + tile_off]);
+      const float m3 = float(m_el[(3u * 6u + col) * slice_stride + tile_off]);
+      const float m4 = float(m_el[(4u * 6u + col) * slice_stride + tile_off]);
+      const float m5 = float(m_el[(5u * 6u + col) * slice_stride + tile_off]);
+      wino_at_6(m0, m1, m2, m3, m4, m5, tmp[0][col], tmp[1][col], tmp[2][col],
+                tmp[3][col]);
+    }
+    const uint ty_base = (t >> 1u) * 4u;
+    const uint tx_base = (t & 1u) * 4u;
+    for (uint r = 0u; r < 4u; ++r) {
+      float o0, o1, o2, o3;
+      wino_at_6(tmp[r][0], tmp[r][1], tmp[r][2], tmp[r][3], tmp[r][4],
+                tmp[r][5], o0, o1, o2, o3);
+      const float v0 = o0 + conv2_bias;
+      const float v1 = o1 + conv2_bias;
+      const float v2 = o2 + conv2_bias;
+      const float v3 = o3 + conv2_bias;
+      gap_sum += v0 + v1 + v2 + v3;
+      const uint hw0 = (ty_base + r) * 8u + tx_base;
+      board_s[hw0 + 0u][c] = to_f16_clamped(v0);
+      board_s[hw0 + 1u][c] = to_f16_clamped(v1);
+      board_s[hw0 + 2u][c] = to_f16_clamped(v2);
+      board_s[hw0 + 3u][c] = to_f16_clamped(v3);
+    }
+  }
+  gap_s[tp][c] = gap_sum * (1.0f / 64.0f);
+  barrier();
+
+  // Phase 2: Fused GAP sum + 4-way parallel coalesced SE FC1 using W1[C][32].
+  if (tid < uint(4 * MAXK)) {
+    const uint sk = tid & 31u;   // 0..31 -> contiguous coalesced W1 reads
+    const uint sp = tid >> 5u;   // 0..3
+    const uint chunk = uint(WG_C) >> 2u;
+    const uint c_beg = sp * chunk;
+    const uint c_end = c_beg + chunk;
+    float h = 0.0f;
+    for (uint cc = c_beg; cc < c_end; ++cc) {
+      const float g = gap_s[0][cc] + gap_s[1][cc];
+      h = fma(g, float(w1_el[cc * uint(MAXK) + sk]), h);
+    }
+    hid_part[sp][sk] = h;
+  }
+  barrier();
+
+  if (tid < uint(MAXK)) {
+    const float h = b1b2_el[tid] + hid_part[0][tid] + hid_part[1][tid] +
+                    hid_part[2][tid] + hid_part[3][tid];
+    hid_part[0][tid] = activate(h, pc.ACT);
+  }
+  barrier();
+
+  // Phase 3: Full-parallel coalesced SE FC2 using W2[SEK][2*C] (ALL threads!).
+  {
+    float s = b1b2_el[uint(MAXK) + tid];
+    for (uint k = 0u; k < uint(MAXK); ++k) {
+      s = fma(hid_part[0][k], float(w2_el[k * uint(WG_THREADS) + tid]), s);
+    }
+    sc_sh_s[tid] = (tid < uint(WG_C)) ? (1.0f / (1.0f + exp(-s))) : s;
+  }
+  barrier();
+
+  // Phase 4: 2x tile-parallel Scale/Bias + Skip + Act + Y store.
+  const float sc = sc_sh_s[c];
+  const float sh = sc_sh_s[uint(WG_C) + c];
+  const uint board_base = n * 64u * uint(WG_C) + c;
+  const bool write_v = (pc.FLAGS & 1u) != 0u;
+
+  for (uint dt = 0u; dt < 2u; ++dt) {
+    const uint t = tp * 2u + dt;
+    const uint ty_base = (t >> 1u) * 4u;
+    const uint tx_base = (t & 1u) * 4u;
+    for (uint r = 0u; r < 4u; ++r) {
+      const uint hw0 = (ty_base + r) * 8u + tx_base;
+      for (uint dc = 0u; dc < 4u; ++dc) {
+        const uint hw = hw0 + dc;
+        const float x = float(board_s[hw][c]);
+        const float sk = float(skip_el[board_base + hw * uint(WG_C)]);
+        const float16_t y = to_f16_clamped(activate(x * sc + sh + sk, pc.ACT));
+        y_el[board_base + hw * uint(WG_C)] = y;
+        if (write_v) board_s[hw][c] = y;
+      }
+    }
+  }
+
+  if (!write_v) return;  // workgroup-uniform
+  barrier();
+
+  // Phase 5 (fused): 2x tile-parallel Next-Block Winograd InputTransform.
+  for (uint dt = 0u; dt < 2u; ++dt) {
+    const uint t = tp * 2u + dt;
+    const int y0 = int((t >> 1u) * 4u) - 1;
+    const int x0 = int((t & 1u) * 4u) - 1;
+    float itmp[6][6];
+    for (int col = 0; col < 6; ++col) {
+      const int bx = x0 + col;
+      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f;
+      if (bx >= 0 && bx < 8) {
+        const uint ux = uint(bx);
+        if (y0 + 0 >= 0 && y0 + 0 < 8)
+          d0 = float(board_s[uint(y0 + 0) * 8u + ux][c]);
+        if (y0 + 1 >= 0 && y0 + 1 < 8)
+          d1 = float(board_s[uint(y0 + 1) * 8u + ux][c]);
+        if (y0 + 2 >= 0 && y0 + 2 < 8)
+          d2 = float(board_s[uint(y0 + 2) * 8u + ux][c]);
+        if (y0 + 3 >= 0 && y0 + 3 < 8)
+          d3 = float(board_s[uint(y0 + 3) * 8u + ux][c]);
+        if (y0 + 4 >= 0 && y0 + 4 < 8)
+          d4 = float(board_s[uint(y0 + 4) * 8u + ux][c]);
+        if (y0 + 5 >= 0 && y0 + 5 < 8)
+          d5 = float(board_s[uint(y0 + 5) * 8u + ux][c]);
+      }
+      wino_bt_6(d0, d1, d2, d3, d4, d5, itmp[0][col], itmp[1][col],
+                itmp[2][col], itmp[3][col], itmp[4][col], itmp[5][col]);
+    }
+    const uint tile_off = (n * 4u + t) * uint(WG_C) + c;
+    for (uint row = 0u; row < 6u; ++row) {
+      float v0, v1, v2, v3, v4, v5;
+      wino_bt_6(itmp[row][0], itmp[row][1], itmp[row][2], itmp[row][3],
+                itmp[row][4], itmp[row][5], v0, v1, v2, v3, v4, v5);
+      const uint p0 = row * 6u;
+      v_el[(p0 + 0u) * slice_stride + tile_off] = to_f16_clamped(v0);
+      v_el[(p0 + 1u) * slice_stride + tile_off] = to_f16_clamped(v1);
+      v_el[(p0 + 2u) * slice_stride + tile_off] = to_f16_clamped(v2);
+      v_el[(p0 + 3u) * slice_stride + tile_off] = to_f16_clamped(v3);
+      v_el[(p0 + 4u) * slice_stride + tile_off] = to_f16_clamped(v4);
+      v_el[(p0 + 5u) * slice_stride + tile_off] = to_f16_clamped(v5);
+    }
+  }
+}

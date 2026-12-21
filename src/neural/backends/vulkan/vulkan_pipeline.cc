@@ -18,49 +18,70 @@
 
 #include "vulkan_pipeline.h"
 
+#include <array>
+#include <iterator>
+
 #include "shaders.h"
 
 namespace lczero {
 namespace vulkan_backend {
 
-namespace {
-
-template <size_t N>
-constexpr uint32_t ArrayWords(const uint32_t (&)[N]) {
-  return static_cast<uint32_t>(N);
-}
-
-}  // namespace
-
 const ShaderInfo& GetShaderInfo(KernelId kernel) {
-  static const ShaderInfo shaders[] = {
-      {"expand_planes", kExpandPlanesSpv, ArrayWords(kExpandPlanesSpv), 256, 0,
-       3, false},
-      {"conv3x3_direct", kConv3x3DirectSpv, ArrayWords(kConv3x3DirectSpv), 128,
-       0, 5, true},
-      {"se_unit", kSeUnitSpv, ArrayWords(kSeUnitSpv), 128, 14720, 7, true},
-      {"gemm_f16_tiled", kGemmF16TiledSpv, ArrayWords(kGemmF16TiledSpv), 128, 0,
-       5, true},
-      {"residual_act", kResidualActSpv, ArrayWords(kResidualActSpv), 256, 0, 4,
-       false},
-      {"policy_attn_qk", kPolicyAttnQkSpv, ArrayWords(kPolicyAttnQkSpv), 64, 0,
-       2, false},
-      {"promotion_logits", kPromotionLogitsSpv, ArrayWords(kPromotionLogitsSpv),
-       64, 128, 3, false},
-      {"policy_map", kPolicyMapSpv, ArrayWords(kPolicyMapSpv), 256, 0, 3,
-       false},
-      {"heads_wdl_mlh", kHeadsWdlMlhSpv, ArrayWords(kHeadsWdlMlhSpv), 128, 2048,
-       8, true},
-      {"input_preprocess_attn", kInputPreprocessAttnSpv,
-       ArrayWords(kInputPreprocessAttnSpv), 64, 0, 3, false},
-      {"input_gating", kInputGatingSpv, ArrayWords(kInputGatingSpv), 256, 0, 4,
-       false},
-      {"layernorm", kLayernormSpv, ArrayWords(kLayernormSpv), 128, 0, 6, true},
-      {"attn_qk_softmax", kAttnQkSoftmaxSpv, ArrayWords(kAttnQkSoftmaxSpv), 128,
-       4096, 3, true},
-      {"attn_av", kAttnAvSpv, ArrayWords(kAttnAvSpv), 64, 1024, 3, false},
-      {"softmax64", kSoftmax64Spv, ArrayWords(kSoftmax64Spv), 128, 0, 2, true},
-  };
+  static constexpr std::array<ShaderInfo, static_cast<size_t>(KernelId::kCount)>
+      shaders = {{
+          {"expand_planes", kExpandPlanesSpv, std::size(kExpandPlanesSpv), 256,
+           0, 3, false, false},
+          {"conv3x3_direct", kConv3x3DirectSpv, std::size(kConv3x3DirectSpv),
+           128, 0, 5, true, false},
+          {"se_unit", kSeUnitSpv, std::size(kSeUnitSpv), 128, 14720, 7, true,
+           false},
+          {"gemm_f16_tiled", kGemmF16TiledSpv, std::size(kGemmF16TiledSpv), 128,
+           0, 5, true, false},
+          {"residual_act", kResidualActSpv, std::size(kResidualActSpv), 256, 0,
+           4, false, false},
+          {"policy_attn_qk", kPolicyAttnQkSpv, std::size(kPolicyAttnQkSpv), 64,
+           0, 2, false, false},
+          {"promotion_logits", kPromotionLogitsSpv,
+           std::size(kPromotionLogitsSpv), 64, 128, 3, false, false},
+          {"policy_map", kPolicyMapSpv, std::size(kPolicyMapSpv), 256, 0, 3,
+           false, false},
+          {"heads_wdl_mlh", kHeadsWdlMlhSpv, std::size(kHeadsWdlMlhSpv), 128, 0,
+           8, true, false},
+          {"input_preprocess_attn", kInputPreprocessAttnSpv,
+           std::size(kInputPreprocessAttnSpv), 64, 0, 3, false, false},
+          {"input_gating", kInputGatingSpv, std::size(kInputGatingSpv), 256, 0,
+           4, false, false},
+          {"layernorm", kLayernormSpv, std::size(kLayernormSpv), 128, 0, 6,
+           true, false},
+          {"attn_qk_softmax", kAttnQkSoftmaxSpv, std::size(kAttnQkSoftmaxSpv),
+           128, 4096, 3, true, false},
+          {"attn_av", kAttnAvSpv, std::size(kAttnAvSpv), 64, 1024, 3, false,
+           false},
+          {"softmax64", kSoftmax64Spv, std::size(kSoftmax64Spv), 128, 0, 2,
+           true, false},
+          {"gemm_f16_slm", kGemmF16SlmSpv, std::size(kGemmF16SlmSpv), 128, 8192,
+           5, true, true},
+          {"gemm_f16_slm_wino", kGemmF16SlmWinoSpv,
+           std::size(kGemmF16SlmWinoSpv), 128, 8192, 5, true, true},
+          {"gemm_f16_slm_small", kGemmF16SlmSmallSpv,
+           std::size(kGemmF16SlmSmallSpv), 64, 5120, 5, true, true},
+          {"gemm_f16_tinym", kGemmF16TinyMSpv, std::size(kGemmF16TinyMSpv), 128,
+           8192, 5, true, true},
+          {"winograd_input", kWinogradInputSpv, std::size(kWinogradInputSpv),
+           64, 0, 2, true, true},
+          {"winograd_out_in", kWinogradOutInSpv, std::size(kWinogradOutInSpv),
+           128, 4096, 4, true, true},
+          {"winograd_out_se_128", kWinogradOutSe128Spv,
+           std::size(kWinogradOutSe128Spv), 256, 18944, 8, true, true},
+          {"winograd_out_se_192", kWinogradOutSe192Spv,
+           std::size(kWinogradOutSe192Spv), 384, 28160, 8, true, true},
+          {"attn_fused", kAttnFusedSpv, std::size(kAttnFusedSpv), 256, 10240, 3,
+           true, true},
+          {"layernorm_f16", kLayernormF16Spv, std::size(kLayernormF16Spv), 128,
+           0, 6, true, true},
+          {"policy_attn_qk_f16", kPolicyAttnQkF16Spv,
+           std::size(kPolicyAttnQkF16Spv), 128, 6144, 2, true, true},
+      }};
   const uint32_t index = static_cast<uint32_t>(kernel);
   if (index >= static_cast<uint32_t>(KernelId::kCount)) {
     throw Exception("Unknown Vulkan kernel id.");
