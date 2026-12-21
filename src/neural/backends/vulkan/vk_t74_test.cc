@@ -144,6 +144,7 @@ float MishCpu(float x) {
 }
 
 float SwishCpu(float x) {
+  if (x < -88.0f) return 0.0f;
   return std::clamp(x / (1.0f + std::exp(-x)), -65504.0f, 65504.0f);
 }
 

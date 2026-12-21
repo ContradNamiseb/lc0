@@ -235,10 +235,26 @@ void VulkanContext::ValidateKernel(KernelId kernel,
                     " storage buffers per stage; kernel " + info.name +
                     " needs " + std::to_string(info.binding_count) + ".");
   }
-  if (required_subgroup_size != 0 &&
-      !IsSupportedSubgroupSize(required_subgroup_size)) {
-    throw Exception("Device cannot provide a subgroup size of " +
-                    std::to_string(required_subgroup_size) + ".");
+  if (required_subgroup_size == 0) {
+    if (!IsSupportedSubgroupSize(limits_.subgroup_size)) {
+      throw Exception(
+          "Device cannot provide a supported default subgroup "
+          "size (got " +
+          std::to_string(limits_.subgroup_size) + ").");
+    }
+  } else {
+    if (!IsSupportedSubgroupSize(required_subgroup_size)) {
+      throw Exception("Device cannot provide a subgroup size of " +
+                      std::to_string(required_subgroup_size) + ".");
+    }
+    if (!limits_.has_subgroup_size_control ||
+        (limits_.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) ==
+            0 ||
+        required_subgroup_size < device_.MinSubgroupSize() ||
+        required_subgroup_size > device_.MaxSubgroupSize()) {
+      throw Exception("Device cannot provide a subgroup size of " +
+                      std::to_string(required_subgroup_size) + ".");
+    }
   }
   if (required_subgroup_size != 0 && info.uses_subgroups &&
       (info.local_size_x % required_subgroup_size) == 0 &&
@@ -338,8 +354,6 @@ VkPipelineCache VulkanContext::PipelineCacheHandle() const {
 void VulkanContext::LoadPipelineCache(const std::string& path) {
   if (path.empty()) return;
   std::lock_guard<std::mutex> lock(pipeline_mutex_);
-  if (pipeline_cache_load_attempted_) return;
-  pipeline_cache_load_attempted_ = true;
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) return;
   const std::streamoff file_size = file.tellg();
@@ -357,9 +371,8 @@ void VulkanContext::LoadPipelineCache(const std::string& path) {
     return;
   }
   try {
-    auto loaded =
-        std::make_unique<PipelineCache>(device_, data.data(), data.size());
-    pipeline_cache_ = std::move(loaded);
+    PipelineCache loaded(device_, data.data(), data.size());
+    pipeline_cache_->Merge(loaded);
   } catch (const Exception& e) {
     CERR << "WARNING: ignoring invalid Vulkan pipeline cache file '" << path
          << "': " << e.what();

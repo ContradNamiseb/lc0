@@ -105,6 +105,7 @@ namespace vulkan_backend {
   X(vkDestroyPipeline)                 \
   X(vkCreatePipelineCache)             \
   X(vkDestroyPipelineCache)            \
+  X(vkMergePipelineCaches)             \
   X(vkCreateFence)                     \
   X(vkDestroyFence)                    \
   X(vkWaitForFences)                   \

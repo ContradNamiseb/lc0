@@ -114,7 +114,6 @@ class VulkanContext {
   std::array<std::unique_ptr<PipelineLayout>, kMaxDescriptorBindings>
       pipeline_layouts_;
   std::unique_ptr<PipelineCache> pipeline_cache_;
-  bool pipeline_cache_load_attempted_ = false;
   std::unordered_map<PipelineKey, std::unique_ptr<Pipeline>, PipelineKeyHash>
       pipelines_;
   std::mutex queue_mutex_;

@@ -1369,6 +1369,11 @@ class PipelineCache {
     return *this;
   }
   VkPipelineCache Get() const { return cache_.Get(); }
+  void Merge(const PipelineCache& other) const {
+    VkPipelineCache source = other.Get();
+    VK_CHECK(owner_.dispatch->vkMergePipelineCaches(owner_.device, cache_.Get(),
+                                                    1, &source));
+  }
 
  private:
   DeviceOwner owner_;

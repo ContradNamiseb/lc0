@@ -108,6 +108,11 @@ InputsOutputs::InputsOutputs(VulkanContext& context, int max_batch_size,
 InputsOutputs::~InputsOutputs() noexcept {
   if (resources_ == nullptr) return;
   if (in_flight_) {
+    if (context_->IsPoisoned()) {
+      if (timed_out_) timed_out_->store(true);
+      resources_.release();
+      return;
+    }
     try {
       context_->WaitFence(resources_->fence.Get(), timeout_ns_);
       in_flight_ = false;

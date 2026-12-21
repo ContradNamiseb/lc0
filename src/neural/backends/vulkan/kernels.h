@@ -72,6 +72,19 @@ struct ResidualActPush {
 };
 static_assert(sizeof(ResidualActPush) == 16);
 
+struct PolicyAttnQkPush {
+  uint32_t nb;
+  uint32_t dm;
+  float scale;
+};
+static_assert(sizeof(PolicyAttnQkPush) == 12);
+
+struct PromotionLogitsPush {
+  uint32_t n;
+  uint32_t dm;
+};
+static_assert(sizeof(PromotionLogitsPush) == 8);
+
 struct PolicyMapPush {
   uint32_t n;
   uint32_t used;

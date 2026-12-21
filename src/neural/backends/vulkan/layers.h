@@ -82,7 +82,7 @@ class SeUnitLayer {
 class GemmLayer {
  public:
   GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
-            ActivationFunction activation);
+            ActivationFunction activation, int output_pitch = 0);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int m,
             Tensor input, Tensor output, uint32_t subgroup_size) const;
@@ -92,12 +92,13 @@ class GemmLayer {
   Tensor bias_;
   int k_dim_ = 0;
   int n_dim_ = 0;
+  int output_pitch_ = 0;
   uint32_t activation_ = 0;
 };
 
 class PolicyMapLayer {
  public:
-  PolicyMapLayer(Tensor index, int used_size);
+  PolicyMapLayer(Tensor index, int used_size, bool input_f32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor output) const;
@@ -105,6 +106,49 @@ class PolicyMapLayer {
  private:
   Tensor index_;
   int used_size_ = 0;
+  bool input_f32_ = false;
+};
+
+class PolicyAttnQkLayer {
+ public:
+  explicit PolicyAttnQkLayer(int dm);
+  static constexpr uint32_t kDispatchCount = 1;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor qk, Tensor logits, float scale) const;
+
+ private:
+  int dm_ = 0;
+};
+
+class PromotionLogitsLayer {
+ public:
+  explicit PromotionLogitsLayer(int dm);
+  static constexpr uint32_t kDispatchCount = 1;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor qk, Tensor ppo, Tensor logits) const;
+
+ private:
+  int dm_ = 0;
+};
+
+class PolicyAttentionHeadLayer {
+ public:
+  PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q, GemmLayer k,
+                           Tensor ppo, PolicyMapLayer map, int dm);
+  static constexpr uint32_t kDispatchCount = 6;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor input, Tensor embed, Tensor qk, Tensor logits, Tensor output,
+            uint32_t subgroup_size) const;
+
+ private:
+  GemmLayer embed_;
+  GemmLayer q_;
+  GemmLayer k_;
+  Tensor ppo_;
+  PolicyMapLayer map_;
+  PolicyAttnQkLayer qk_layer_;
+  PromotionLogitsLayer promo_layer_;
+  int dm_ = 0;
 };
 
 class HeadsLayer {

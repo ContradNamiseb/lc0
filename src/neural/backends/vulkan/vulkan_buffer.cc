@@ -214,12 +214,13 @@ void Arena::Invalidate(uint64_t offset, uint64_t size) const {
       context_->DeviceHandle(), 1, &mapped_range));
 }
 
-void Arena::Upload(const void* data, uint64_t bytes, uint64_t timeout_ns) {
-  UploadAt(0, data, bytes, timeout_ns);
+void Arena::Upload(const void* data, uint64_t bytes, uint64_t timeout_ns,
+                   bool* submitted_out) {
+  UploadAt(0, data, bytes, timeout_ns, submitted_out);
 }
 
 void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
-                     uint64_t timeout_ns) {
+                     uint64_t timeout_ns, bool* submitted_out) {
   context_->EnsureNotPoisoned();
   if (bytes == 0) return;
   if (data == nullptr) {
@@ -288,12 +289,13 @@ void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &handle;
-  {
-    std::lock_guard<std::mutex> lock(
-        const_cast<VulkanContext*>(context_)->QueueMutex());
-    const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence->Get());
-  }
+  if (submitted_out != nullptr) *submitted_out = true;
   try {
+    {
+      std::lock_guard<std::mutex> lock(
+          const_cast<VulkanContext*>(context_)->QueueMutex());
+      const_cast<VulkanContext*>(context_)->SubmitLocked(&submit, fence->Get());
+    }
     context_->WaitFence(fence->Get(), timeout_ns);
   } catch (...) {
     staging.release();
