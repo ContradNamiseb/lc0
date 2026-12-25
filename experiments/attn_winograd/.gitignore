@@ -1,0 +1,10 @@
+*.exe
+*.obj
+*.pdb
+__pycache__/
+data_exp2/*.npz
+results_exp2/*.npz
+results_exp2/*.exe
+results_exp2/*.obj
+results_exp1/*.exe
+results_exp1/*.obj

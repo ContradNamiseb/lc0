@@ -1,0 +1,20 @@
+       _
+|   _ | |
+|_ |_ |_| v0.34.0-dev+git.dirty built Dec 21 2026
+Loading weights file from: C:\Users\Contrad\Documents\lc0-Engine\sycl\t1-256x10-distilled-swa-2432500.pb.gz
+size, mean nps, mean ms,   sdev,     cv, max nps,  median, min nps, first max, first mean
+
+=== LC0_VULKAN_PROFILE (13 batches, 832 pos, GPU sum=1317.58 ms, 101352.65 us/batch) ===
+  expand_planes               1x      28.58 us/batch  ( 0.03%)
+  promotion_logits            1x      20.84 us/batch  ( 0.02%)
+  policy_map                  1x      22.88 us/batch  ( 0.02%)
+  heads_wdl_mlh               1x      11.36 us/batch  ( 0.01%)
+  input_preprocess_attn       1x     140.50 us/batch  ( 0.14%)
+  input_gating                1x      71.39 us/batch  ( 0.07%)
+  gemm_f16_slm               75x   83796.79 us/batch  (82.68%)
+  gemm_f16_slm_small         12x    5322.38 us/batch  ( 5.25%)
+  attn_fused                 10x    6856.43 us/batch  ( 6.76%)
+  layernorm_f16              40x    4859.91 us/batch  ( 4.80%)
+  policy_attn_qk_f16          1x     221.59 us/batch  ( 0.22%)
+  64,      633,     101, 0.2526, 0.0025,     635,     634,     630,  101.1547,   101.1547
+

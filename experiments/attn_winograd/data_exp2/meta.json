@@ -1,0 +1,12 @@
+{
+  "total_games": 902,
+  "train_games": 631,
+  "val_games": 135,
+  "test_games": 136,
+  "train_pos": 12620,
+  "val_pos": 2700,
+  "test_pos": 2720,
+  "max_plies": 20,
+  "feature_dim": 19,
+  "policy_dim": 4096
+}
