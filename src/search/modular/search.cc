@@ -37,7 +37,7 @@
 #include <thread>
 
 #include "neural/encoder.h"
-#include "search/classic/node.h"
+#include "search/modular/node.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
 #include "utils/spinhelper.h"
@@ -179,7 +179,18 @@ Search::Search(const NodeTree& tree, Backend* backend,
           options.Get<std::string>(kExplorationId),
           options.Get<int>(kRootFloorVisitsId),
           options.Get<float>(kPolicyDecayId),
-          options.Get<float>(kGumbelScaleId))),
+          BoundAwareExplorationConfig{
+              .tb_tier_bonus = options.Get<float>(kTbTierBonusId),
+              .tb_novelty_visits = static_cast<uint32_t>(
+                  std::max(0, options.Get<int>(kTbNoveltyVisitsId))),
+              .root_floor_visits = static_cast<uint32_t>(
+                  std::max(0, options.Get<int>(kBoundRootFloorVisitsId))),
+              .deep_floor_visits = static_cast<uint32_t>(
+                  std::max(0, options.Get<int>(kDeepFloorVisitsId))),
+              .prove_first_cap_visits = static_cast<uint32_t>(
+                  std::max(0, options.Get<int>(kProveFirstCapVisitsId))),
+              .leader_commit_bonus =
+                  options.Get<float>(kLeaderCommitBonusId)})),
       propagation_policy_(MakePropagationPolicy(
           options.Get<std::string>(kPropagationId))),
       recalculation_policy_(MakeRecalculationPolicy(
@@ -188,6 +199,8 @@ Search::Search(const NodeTree& tree, Backend* backend,
           static_cast<uint32_t>(options.Get<int>(kRecalcMinVisitsId)),
           static_cast<uint32_t>(options.Get<int>(kRecalcIntervalId)))),
       refine_terminal_(options.Get<bool>(kRefineTerminalId)),
+      syzygy_soft_bounds_(options.Get<bool>(kSyzygySoftBoundsId)),
+      tb_band_epsilon_(options.Get<float>(kTbBandEpsilonId)),
       mate_proof_mode_(
           ParseMateProofMode(options.Get<std::string>(kMateProofId))),
       mate_proof_max_depth_(options.Get<int>(kMateProofMaxDepthId)),
@@ -279,9 +292,13 @@ inline double WDLRescale(float& v, float& d, float wdl_rescale_ratio,
 }
 }  // namespace
 
-void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
+void Search::SendUciInfo(bool is_final) REQUIRES(nodes_mutex_)
+    REQUIRES(counters_mutex_) {
   const auto max_pv = params_.GetMultiPv();
-  const auto edges = GetBestChildrenNoTemperature(root_node_, max_pv, 0);
+  const auto edges =
+      (is_final && syzygy_soft_bounds_)
+          ? GetFinalBestChildrenNoTemperature(max_pv)
+          : GetBestChildrenNoTemperature(root_node_, max_pv, 0);
   const auto score_type = params_.GetScoreType();
   const auto per_pv_counters = params_.GetPerPvCounters();
   const auto draw_score = GetDrawScore(false);
@@ -318,6 +335,13 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
     auto& uci_info = uci_infos.back();
     auto wl = edge.GetWL(default_wl);
     auto d = edge.GetD(default_d);
+    auto q = edge.GetQ(default_q, draw_score);
+    if (syzygy_soft_bounds_ && IsSoftTbProvenOutcome(edge)) {
+      const auto [lo, hi] = edge.GetBounds();
+      wl = (lo == GameResult::WHITE_WON) ? 1.0f : -1.0f;
+      d = 0.0f;
+      q = wl;
+    }
     float mu_uci = 0.0f;
     if (score_type == "WDL_mu" || (params_.GetWDLRescaleDiff() != 0.0f &&
                                    contempt_mode_ != ContemptMode::NONE)) {
@@ -332,7 +356,6 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
               : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
           sign, true, params_.GetWDLMaxS());
     }
-    const auto q = edge.GetQ(default_q, draw_score);
     if (edge.IsTerminal() && !edge.IsTbTerminal() && wl != 0.0f) {
       uci_info.mate = std::copysign(std::round(edge.GetM(0.0f)) / 2 + 1, wl);
     } else if (score_type == "centipawn_with_drawscore") {
@@ -625,8 +648,8 @@ void Search::MaybeTriggerStop(const IterationStats& stats,
   // If we are the first to see that stop is needed.
   if (stop_.load(std::memory_order_acquire) && ok_to_respond_bestmove_ &&
       !bestmove_is_sent_) {
-    SendUciInfo();
     EnsureBestMoveKnown();
+    SendUciInfo(/*is_final=*/true);
     SendMovesStats();
     BestMoveInfo info(final_bestmove_, final_pondermove_);
     uci_responder_->OutputBestMove(&info);
@@ -638,7 +661,7 @@ void Search::MaybeTriggerStop(const IterationStats& stats,
 
 // Return the evaluation of the actual best child, regardless of temperature
 // settings. This differs from GetBestMove, which does obey any temperature
-// settings. So, somethimes, they may return results of different moves.
+// settings. So, sometimes, they may return results of different moves.
 Eval Search::GetBestEval(Move* move, bool* is_terminal) const {
   SharedMutex::SharedLock lock(nodes_mutex_);
   Mutex::Lock counters_lock(counters_mutex_);
@@ -646,9 +669,21 @@ Eval Search::GetBestEval(Move* move, bool* is_terminal) const {
   float parent_d = root_node_->GetD();
   float parent_m = root_node_->GetM();
   if (!root_node_->HasChildren()) return {parent_wl, parent_d, parent_m};
-  EdgeAndNode best_edge = GetBestChildNoTemperature(root_node_, 0);
+  EdgeAndNode best_edge;
+  if (syzygy_soft_bounds_) {
+    const auto final_edges = GetFinalBestChildrenNoTemperature(1);
+    if (final_edges.empty()) return {parent_wl, parent_d, parent_m};
+    best_edge = final_edges.front();
+  } else {
+    best_edge = GetBestChildNoTemperature(root_node_, 0);
+  }
   if (move) *move = best_edge.GetMove(played_history_.IsBlackToMove());
   if (is_terminal) *is_terminal = best_edge.IsTerminal();
+  if (syzygy_soft_bounds_ && IsSoftTbProvenOutcome(best_edge)) {
+    const auto [lo, hi] = best_edge.GetBounds();
+    return {(lo == GameResult::WHITE_WON) ? 1.0f : -1.0f, 0.0f,
+            best_edge.GetM(parent_m - 1) + 1};
+  }
   return {best_edge.GetWL(parent_wl), best_edge.GetD(parent_d),
           best_edge.GetM(parent_m - 1) + 1};
 }
@@ -709,7 +744,8 @@ void Search::EnsureBestMoveKnown() REQUIRES(nodes_mutex_)
   auto bestmove_edge = move_selector_->SelectRootMove(
       root_node_, temperature, root_fpu, root_draw_score,
       params_.GetTemperatureVisitOffset(),
-      params_.GetTemperatureWinpctCutoff(), root_move_filter_);
+      params_.GetTemperatureWinpctCutoff(), root_move_filter_,
+      syzygy_soft_bounds_);
   final_bestmove_ = bestmove_edge.GetMove(played_history_.IsBlackToMove());
 
   if (bestmove_edge.GetN() > 0 && bestmove_edge.node()->HasChildren()) {
@@ -728,6 +764,13 @@ std::vector<EdgeAndNode> Search::GetBestChildrenNoTemperature(Node* parent,
                                        draw_score, root_move_filter_);
 }
 
+std::vector<EdgeAndNode> Search::GetFinalBestChildrenNoTemperature(
+    int count) const {
+  const float draw_score = GetDrawScore(/*is_odd_depth=*/false);
+  return move_selector_->OrderFinalRootChildren(
+      root_node_, count, draw_score, root_move_filter_, syzygy_soft_bounds_);
+}
+
 // Returns a child with most visits.
 EdgeAndNode Search::GetBestChildNoTemperature(Node* parent, int depth) const {
   auto res = GetBestChildrenNoTemperature(parent, 1, depth);
@@ -743,7 +786,8 @@ EdgeAndNode Search::GetBestRootChildWithTemperature(float temperature) const {
   return move_selector_->SelectRootMove(
       root_node_, temperature, fpu, draw_score,
       params_.GetTemperatureVisitOffset(),
-      params_.GetTemperatureWinpctCutoff(), root_move_filter_);
+      params_.GetTemperatureWinpctCutoff(), root_move_filter_,
+      syzygy_soft_bounds_);
 }
 
 void Search::StartThreads(size_t how_many) {
@@ -1414,6 +1458,17 @@ void SearchWorker::EnsureNodeTwoFoldCorrectForDepth(Node* child_node,
     }
     // Mark the prior twofold draw as non terminal to extend it again.
     child_node->MakeNotTerminal();
+    if (search_->syzygy_soft_bounds_) {
+      // Clear any non-terminal soft bounds along the reverted ancestor chain so
+      // bounds derived from the invalidated twofold draw do not linger.
+      Node* ancestor = child_node->GetParent();
+      for (int i = 1; i <= depth && ancestor != nullptr;
+           ++i, ancestor = ancestor->GetParent()) {
+        if (!ancestor->IsTerminal() && ancestor->HasTightenedBounds()) {
+          ancestor->ClearBounds();
+        }
+      }
+    }
     // When reverting the visits, we also need to revert the initial
     // visits, as we reused fewer nodes than anticipated.
     search_->initial_visits_ -= terminal_visits;
@@ -1541,11 +1596,13 @@ void SearchWorker::PickNodesToExtendTask(
       // node to stay at 64 bytes).
       const ExplorationPolicy* exploration =
           search_->exploration_policy_.get();
-      const bool use_policy_early_exit =
-          exploration->UsesPolicyOrderEarlyExit();
+      const bool use_bound_hooks = exploration->UsesBoundAwareHooks();
+      const bool needs_full_edge_scan =
+          (!exploration->UsesPolicyOrderEarlyExit() &&
+           (!use_bound_hooks || is_root_node || IsExactSoftTbNode(node))) ||
+          (is_root_node && !root_move_filter.empty());
       int max_needed = node->GetNumEdges();
-      if (use_policy_early_exit &&
-          (!is_root_node || root_move_filter.empty())) {
+      if (!needs_full_edge_scan) {
         max_needed = std::min(max_needed, node->GetNStarted() + cur_limit + 2);
       }
       node->CopyPolicy(max_needed, current_pol.data());
@@ -1559,34 +1616,53 @@ void SearchWorker::PickNodesToExtendTask(
                                    : even_draw_score;
       m_evaluator.SetParent(node);
       float visited_pol = 0.0f;
+      int max_visited_idx = -1;
       for (Node* child : node->VisitedNodes()) {
         int index = child->Index();
         visited_pol += node->GetEdgeToNode(child)->GetP();
-        float q = child->GetQ(draw_score);
-        current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        if (index < max_needed) {
+          max_visited_idx = std::max(max_visited_idx, index);
+          float q = child->GetQ(draw_score);
+          float util_val = q + m_evaluator.GetMUtility(child, q);
+          if (use_bound_hooks) {
+            util_val += exploration->ChildUtilityBonus(child, is_root_node);
+          }
+          current_util[index] = util_val;
+        }
       }
       const ExplorationParentContext explore_ctx = exploration->PrepareParent(
           params_, node, is_root_node, draw_score, visited_pol,
-          m_evaluator.GetDefaultMUtility());
+          m_evaluator.GetDefaultMUtility(),
+          is_root_node ? &root_move_filter : nullptr);
+      const bool use_policy_early_exit =
+          exploration->UsesPolicyOrderEarlyExitForParent(explore_ctx);
       const float default_util = exploration->DefaultUtility(explore_ctx);
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = default_util;
         }
       }
-      // Phase 2: populate edge iterators and score [0, max_needed) in one
-      // batched call (1 virtual dispatch per parent instead of 1 per edge).
+      // Lazy-batched edge scoring: score the active prefix in a single virtual
+      // ScoreEdges call without walking unvisited tails that policy-order early
+      // exit never reaches.
+      int cache_filled_idx = -1;
       if (max_needed > 0) {
+        const int initial_fill =
+            (!use_policy_early_exit ||
+             (is_root_node && !root_move_filter.empty()))
+                ? max_needed
+                : std::min(max_needed, std::max(max_visited_idx + 3, 2));
         cur_iters[0] = node->Edges();
         current_nstarted[0] = cur_iters[0].GetNStarted();
-        for (int idx = 1; idx < max_needed; ++idx) {
+        for (int idx = 1; idx < initial_fill; ++idx) {
           cur_iters[idx] = cur_iters[idx - 1];
           ++cur_iters[idx];
           current_nstarted[idx] = cur_iters[idx].GetNStarted();
         }
-        exploration->ScoreEdges(max_needed, current_pol.data(),
+        exploration->ScoreEdges(initial_fill, current_pol.data(),
                                 current_util.data(), current_nstarted.data(),
                                 explore_ctx, current_score.data());
+        cache_filled_idx = initial_fill - 1;
       }
       while (cur_limit > 0) {
         // Perform UCT for current node.
@@ -1597,15 +1673,24 @@ void SearchWorker::PickNodesToExtendTask(
         bool can_exit = false;
         best_edge.Reset();
         for (int idx = 0; idx < max_needed; ++idx) {
+          if (idx > cache_filled_idx) {
+            cur_iters[idx] = cur_iters[idx - 1];
+            ++cur_iters[idx];
+            current_nstarted[idx] = cur_iters[idx].GetNStarted();
+            current_score[idx] = exploration->ScoreEdge(
+                current_pol[idx], current_util[idx], current_nstarted[idx],
+                explore_ctx);
+            cache_filled_idx = idx;
+          }
           const int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
           if (is_root_node) {
             // If there's no chance to catch up to the current best node with
-            // remaining playouts, don't consider it.
-            // best_move_node_ could have changed since best_node_n was
-            // retrieved. To ensure we have at least one node to expand, always
-            // include current best node.
+            // remaining playouts, don't consider it (unless exempt, e.g.,
+            // leader-commit move in bound-aware exploration).
             if (cur_iters[idx] != search_->current_best_edge_ &&
+                (!use_bound_hooks ||
+                 !exploration->IsCatchUpExempt(cur_iters[idx], explore_ctx)) &&
                 latest_time_manager_hints_.GetEstimatedRemainingPlayouts() <
                     best_node_n - cur_iters[idx].GetN()) {
               continue;
@@ -1619,6 +1704,14 @@ void SearchWorker::PickNodesToExtendTask(
           }
 
           float score = current_score[idx];
+          if (use_bound_hooks) {
+            if (exploration->ShouldSkipEdge(cur_iters[idx], nstarted,
+                                            explore_ctx)) {
+              continue;
+            }
+            score += exploration->DynamicEdgeBonus(cur_iters[idx], nstarted,
+                                                   explore_ctx);
+          }
           if (score > best) {
             second_best = best;
             second_best_edge = best_edge;
@@ -1826,57 +1919,107 @@ void SearchWorker::ExtendNode(Node* node, int depth,
     // Neither by-position or by-rule termination, but maybe it's a TB position.
     if (search_->syzygy_tb_ && !search_->root_is_in_dtz_ &&
         board.castlings().no_legal_castle() &&
-        history->Last().GetRule50Ply() == 0 &&
         (board.ours() | board.theirs()).count() <=
             search_->syzygy_tb_->max_cardinality()) {
-      ProbeState state;
-      const WDLScore wdl =
-          search_->syzygy_tb_->probe_wdl(history->Last(), &state);
-      // Only fail state means the WDL is wrong, probe_wdl may produce correct
-      // result with a stat other than OK.
-      if (state != FAIL) {
-        // TB nodes don't have NN evaluation, assign M from parent node.
-        float m = 0.0f;
-        // Need a lock to access parent, in case MakeSolid is in progress.
-        {
-          SharedMutex::SharedLock lock(search_->nodes_mutex_);
-          auto parent = node->GetParent();
-          if (parent) {
-            m = std::max(0.0f, parent->GetM() - 1.0f);
+      const int cnt50 = history->Last().GetRule50Ply();
+      if (!search_->syzygy_soft_bounds_) {
+        if (cnt50 == 0) {
+          ProbeState state;
+          const WDLScore wdl =
+              search_->syzygy_tb_->probe_wdl(history->Last(), &state);
+          if (state != FAIL) {
+            float m = 0.0f;
+            {
+              SharedMutex::SharedLock lock(search_->nodes_mutex_);
+              auto parent = node->GetParent();
+              if (parent) {
+                m = std::max(0.0f, parent->GetM() - 1.0f);
+              }
+            }
+            if (wdl == WDL_WIN) {
+              node->MakeTerminal(GameResult::BLACK_WON, m,
+                                 Node::Terminal::Tablebase);
+            } else if (wdl == WDL_LOSS) {
+              node->MakeTerminal(GameResult::WHITE_WON, m,
+                                 Node::Terminal::Tablebase);
+            } else {
+              node->MakeTerminal(GameResult::DRAW, m,
+                                 Node::Terminal::Tablebase);
+            }
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            return;
           }
         }
-        // If the colors seem backwards, check the checkmate check above.
-        if (wdl == WDL_WIN) {
-          node->MakeTerminal(GameResult::BLACK_WON, m,
-                             Node::Terminal::Tablebase);
-        } else if (wdl == WDL_LOSS) {
-          node->MakeTerminal(GameResult::WHITE_WON, m,
-                             Node::Terminal::Tablebase);
-        } else {  // Cursed wins and blessed losses count as draws.
-          node->MakeTerminal(GameResult::DRAW, m, Node::Terminal::Tablebase);
+      } else if (cnt50 == 0) {
+        // Phase 4 (PR #2522: 3a6b5548): keep TB wins/losses as non-terminal
+        // soft bounds with tb_bound_ provenance so search continues expanding
+        // toward exact checkmates; TB draws remain hard Tablebase terminals.
+        ProbeState state;
+        const WDLScore wdl =
+            search_->syzygy_tb_->probe_wdl(history->Last(), &state);
+        if (state != FAIL) {
+          search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+          if (wdl == WDL_WIN) {
+            node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
+                            /*tb_bound=*/true);
+          } else if (wdl == WDL_LOSS) {
+            node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
+                            /*tb_bound=*/true);
+          } else {
+            float m = 0.0f;
+            {
+              SharedMutex::SharedLock lock(search_->nodes_mutex_);
+              auto parent = node->GetParent();
+              if (parent) {
+                m = std::max(0.0f, parent->GetM() - 1.0f);
+              }
+            }
+            node->MakeTerminal(GameResult::DRAW, m, Node::Terminal::Tablebase);
+            return;
+          }
         }
-        search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-        return;
+      } else {
+        // When rule50 > 0, require DTZ proof within the 50-move horizon.
+        ProbeState state;
+        const int dtz = search_->syzygy_tb_->probe_dtz(history->Last(), &state);
+        if (state != FAIL && dtz != 0 && std::abs(dtz) + cnt50 <= 99) {
+          search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+          if (dtz > 0) {
+            node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
+                            /*tb_bound=*/true);
+          } else {
+            node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
+                            /*tb_bound=*/true);
+          }
+        }
       }
     }
   }
 
-  // Phase 3: expand-time exact forced-mate-in-1 / mate-in-2 proof for
-  // non-root nodes within depth and breadth caps.
+  // Phase 3 & Phase 4 (16293d31): expand-time exact forced-mate-in-1 /
+  // mate-in-2 proof for non-root nodes within depth/breadth caps, plus narrow
+  // positions (<= 10 legal moves) inside an exact soft-bounded subtree.
   if (search_->mate_proof_mode_ != MateProofMode::kOff &&
       node != search_->root_node_ &&
-      depth <= search_->mate_proof_max_depth_ &&
       static_cast<int>(legal_moves.size()) <= search_->mate_proof_max_moves_) {
-    const int forced_mate_plies =
-        ProveForcedMate(board, legal_moves, search_->mate_proof_mode_);
-    if (forced_mate_plies == 1) {
-      node->MakeTerminal(GameResult::BLACK_WON, 1.0f,
-                         Node::Terminal::EndOfGame);
-      return;
-    } else if (forced_mate_plies == 2) {
-      node->MakeTerminal(GameResult::WHITE_WON, 2.0f,
-                         Node::Terminal::EndOfGame);
-      return;
+    bool run_mate_proof = depth <= search_->mate_proof_max_depth_;
+    if (!run_mate_proof && search_->syzygy_soft_bounds_ &&
+        legal_moves.size() <= 10u) {
+      SharedMutex::SharedLock lock(search_->nodes_mutex_);
+      run_mate_proof = IsExactSoftTbNode(node->GetParent());
+    }
+    if (run_mate_proof) {
+      const int forced_mate_plies =
+          ProveForcedMate(board, legal_moves, search_->mate_proof_mode_);
+      if (forced_mate_plies == 1) {
+        node->MakeTerminal(GameResult::BLACK_WON, 1.0f,
+                           Node::Terminal::EndOfGame);
+        return;
+      } else if (forced_mate_plies == 2) {
+        node->MakeTerminal(GameResult::WHITE_WON, 2.0f,
+                           Node::Terminal::EndOfGame);
+        return;
+      }
     }
   }
 
@@ -1953,12 +2096,18 @@ int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
       cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
   const float fpu =
       ComputeFpu(params_, node, node == search_->root_node_, draw_score);
+  const ExplorationPolicy* exploration = search_->exploration_policy_.get();
+  const bool use_bound_hooks = exploration->UsesBoundAwareHooks();
   for (auto& edge : node->Edges()) {
     if (edge.GetP() == 0.0f) continue;
     // Flip the sign of a score to be able to easily sort.
     // TODO: should this use logit_q if set??
-    scores.emplace_back(-edge.GetU(puct_mult) - edge.GetQ(fpu, draw_score),
-                        edge);
+    const float bonus =
+        use_bound_hooks
+            ? exploration->ChildUtilityBonus(edge.node(), /*is_root=*/false)
+            : 0.0f;
+    scores.emplace_back(
+        -edge.GetU(puct_mult) - edge.GetQ(fpu, draw_score) - bonus, edge);
   }
 
   size_t first_unsorted_index = 0;
@@ -2053,6 +2202,11 @@ void SearchWorker::FetchSingleNodeResult(NodeToProcess* node_to_process) {
                    : params_.GetWDLRescaleDiff(),
                sign, false, params_.GetWDLMaxS());
   }
+  if (search_->syzygy_soft_bounds_) {
+    ApplyBandedTbValueShaping(node, search_->tb_band_epsilon_,
+                              &node_to_process->eval->q,
+                              &node_to_process->eval->d);
+  }
   for (size_t p_idx = 0; auto& edge : node->Edges()) {
     edge.edge()->SetP(node_to_process->eval->p[p_idx++]);
   }
@@ -2091,9 +2245,12 @@ void SearchWorker::DoBackupUpdateSingleNode(
     return;
   }
 
-  // For the first visit to a terminal, maybe update parent bounds too.
+  // For the first visit to a terminal or soft-bounded node, maybe update
+  // parent bounds too.
   auto update_parent_bounds =
-      params_.GetStickyEndgames() && node->IsTerminal() && !node->GetN();
+      params_.GetStickyEndgames() && !node->GetN() &&
+      (node->IsTerminal() ||
+       (search_->syzygy_soft_bounds_ && node->HasTightenedBounds()));
 
   // Backup V value up to a root. After 1 visit, V = Q.
   float v = node_to_process.eval->q;
@@ -2150,7 +2307,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       if (!p->IsTerminal()) {
         update_parent_bounds =
             MaybeSetBounds(p, m, &n_to_fix, &v_delta, &d_delta, &m_delta);
-      } else if (search_->refine_terminal_) {
+      } else if (search_->refine_terminal_ || search_->syzygy_soft_bounds_) {
         update_parent_bounds =
             MaybeRefineTerminal(p, &n_to_fix, &v_delta, &d_delta, &m_delta);
       } else {
@@ -2193,8 +2350,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
 bool SearchWorker::MaybeSetBounds(Node* p, float m, int* n_to_fix,
                                   float* v_delta, float* d_delta,
                                   float* m_delta) const {
-  return MaybeSetBoundsModular(p, m, search_->refine_terminal_, n_to_fix,
-                               v_delta, d_delta, m_delta);
+  return MaybeSetBoundsModular(p, m, search_->refine_terminal_,
+                               search_->syzygy_soft_bounds_, n_to_fix, v_delta,
+                               d_delta, m_delta);
 }
 
 bool SearchWorker::MaybeRefineTerminal(Node* p, int* n_to_fix, float* v_delta,

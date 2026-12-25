@@ -35,13 +35,11 @@
 #include <string>
 #include <string_view>
 
-#include "search/classic/node.h"
+#include "search/modular/node.h"
 #include "utils/exception.h"
 
 namespace lczero {
 namespace modular {
-
-using classic::Node;
 
 // Abstraction #4 from issue #1734: non-incremental recalculation of a node's
 // value from its children (e.g., for soft minimax or Beta-MCTS hybrids).
@@ -62,7 +60,7 @@ class RecalculationPolicy {
   virtual void Recalculate(Node* node, float draw_score) const = 0;
 };
 
-// Default strategy: no recalculation (matches classic search exactly).
+// Default strategy: no recalculation (matches baseline MCTS behavior).
 class NoRecalculation : public RecalculationPolicy {
  public:
   std::string_view GetName() const override { return "none"; }
@@ -84,7 +82,7 @@ class NoRecalculation : public RecalculationPolicy {
 //     weight_i = N_i                                      (for temperature == 0)
 //   Shifting by Q_max guarantees weight_i / N_i in (0, 1] with zero overflow.
 //   As temperature -> 0+, weights concentrate on the maximum-Q child(ren)
-//   (minimax). Writes back into classic::Node via AdjustForTerminal without
+//   (minimax). Writes back into modular::Node via AdjustForTerminal without
 //   expanding Node beyond 64 bytes.
 class SoftMinimaxRecalculation : public RecalculationPolicy {
  public:
@@ -161,7 +159,7 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
 
     // AdjustForTerminal adds (multivisit * delta / n_). Passing multivisit = n_
     // sets (wl_, d_, m_) directly to (new_wl, new_d, new_m) without altering
-    // classic::Node's 64-byte layout.
+    // modular::Node's 64-byte layout.
     node->AdjustForTerminal(new_wl - node->GetWL(), new_d - node->GetD(),
                             new_m - node->GetM(), static_cast<int>(node_n));
   }

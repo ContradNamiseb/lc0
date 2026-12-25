@@ -27,9 +27,9 @@
 
 #include "chess/gamestate.h"
 #include "neural/shared_params.h"
-#include "search/classic/stoppers/factory.h"
 #include "search/modular/params.h"
 #include "search/modular/search.h"
+#include "search/modular/stoppers/factory.h"
 #include "search/register.h"
 #include "search/search.h"
 #include "utils/trace.h"
@@ -74,7 +74,7 @@ class ModularSearch : public SearchBase {
   }
 
   const OptionsDict* options_;
-  std::unique_ptr<classic::TimeManager> time_manager_;
+  std::unique_ptr<TimeManager> time_manager_;
   std::unique_ptr<Search> search_;
   std::unique_ptr<NodeTree> tree_;
   std::optional<std::chrono::steady_clock::time_point> move_start_time_;
@@ -102,14 +102,14 @@ void ModularSearch::NewGame() {
   LCTRACE_FUNCTION_SCOPE;
   search_.reset();
   tree_.reset();
-  time_manager_ = classic::MakeTimeManager(*options_);
+  time_manager_ = MakeTimeManager(*options_);
 }
 
 void ModularSearch::SetPosition(const GameState& pos) {
   LCTRACE_FUNCTION_SCOPE;
   if (!tree_) tree_ = std::make_unique<NodeTree>();
   const bool is_same_game = tree_->ResetToPosition(pos);
-  if (!is_same_game) time_manager_ = classic::MakeTimeManager(*options_);
+  if (!is_same_game) time_manager_ = MakeTimeManager(*options_);
 }
 
 void ModularSearch::StartSearch(const GoParams& params) {
@@ -122,10 +122,10 @@ void ModularSearch::StartSearch(const GoParams& params) {
       options_->Get<int>(SharedBackendParams::kNNCacheSizeId);
   const size_t kAvgNodeSize =
       sizeof(Node) +
-      classic::MemoryWatchingStopper::kAvgMovesPerPosition * sizeof(Edge);
+      MemoryWatchingStopper::kAvgMovesPerPosition * sizeof(Edge);
   const size_t kAvgCacheItemSize =
       3 * sizeof(float) + sizeof(std::unique_ptr<float[]>) +
-      sizeof(float[classic::MemoryWatchingStopper::kAvgMovesPerPosition]);
+      sizeof(float[MemoryWatchingStopper::kAvgMovesPerPosition]);
   size_t total_memory = tree_->GetCurrentHead()->GetN() * kAvgNodeSize +
                         cache_size * kAvgCacheItemSize;
   auto stopper = time_manager_->GetStopper(
@@ -154,7 +154,7 @@ class ModularSearchFactory : public SearchFactory {
     parser->Add<IntOption>(kThreadsOptionId, 0, 128) = 0;
     SearchParams::Populate(parser);
     PopulateModularParams(parser);
-    classic::PopulateTimeManagementOptions(classic::RunType::kUci, parser);
+    PopulateTimeManagementOptions(RunType::kUci, parser);
 
     parser->Add<ButtonOption>(kClearTree);
   }

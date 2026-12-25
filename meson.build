@@ -239,8 +239,20 @@ endif
 ## MODULAR SEARCH (#1734)
 #############################################################################
 if get_option('modular_search')
-  files += [
+  modular_search_files = [
+    'src/search/modular/node.cc',
+    'src/search/modular/params.cc',
     'src/search/modular/search.cc',
+    'src/search/modular/stoppers/alphazero.cc',
+    'src/search/modular/stoppers/common.cc',
+    'src/search/modular/stoppers/factory.cc',
+    'src/search/modular/stoppers/legacy.cc',
+    'src/search/modular/stoppers/simple.cc',
+    'src/search/modular/stoppers/smooth.cc',
+    'src/search/modular/stoppers/stoppers.cc',
+    'src/search/modular/stoppers/timemgr.cc',
+  ]
+  files += modular_search_files + [
     'src/search/modular/wrapper.cc',
   ]
 endif
@@ -1209,8 +1221,7 @@ if get_option('gtest')
     test('ModularSearchTest',
       executable('modular_search_test',
                  'src/search/modular/modular_search_test.cc',
-                 'src/search/classic/node.cc',
-                 'src/search/classic/params.cc',
+                 modular_search_files,
                  'src/search/register.cc',
                  pb_files,
       include_directories: includes, link_with: lc0_lib, dependencies: gtest),

@@ -37,14 +37,15 @@
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
 #include "neural/backend.h"
-#include "search/classic/node.h"
+#include "search/modular/bounds.h"
 #include "search/modular/exploration.h"
 #include "search/modular/mate_proof.h"
 #include "search/modular/move_selector.h"
+#include "search/modular/node.h"
 #include "search/modular/params.h"
 #include "search/modular/propagation.h"
 #include "search/modular/recalculation.h"
-#include "search/classic/stoppers/timemgr.h"
+#include "search/modular/stoppers/timemgr.h"
 #include "syzygy/syzygy.h"
 #include "utils/logging.h"
 #include "utils/mutex.h"
@@ -52,14 +53,7 @@
 namespace lczero {
 namespace modular {
 
-using classic::Edge;
-using classic::EdgeAndNode;
-using classic::Eval;
-using classic::IterationStats;
-using classic::Node;
-using classic::NodeTree;
-using classic::SearchStopper;
-using classic::StoppersHints;
+struct ModularSearchTestPeer;
 
 class Search {
  public:
@@ -118,13 +112,14 @@ class Search {
   EdgeAndNode GetBestChildNoTemperature(Node* parent, int depth) const;
   std::vector<EdgeAndNode> GetBestChildrenNoTemperature(Node* parent, int count,
                                                         int depth) const;
+  std::vector<EdgeAndNode> GetFinalBestChildrenNoTemperature(int count) const;
   EdgeAndNode GetBestRootChildWithTemperature(float temperature) const;
 
   int64_t GetTimeSinceStart() const;
   int64_t GetTimeSinceFirstBatch() const;
   void MaybeTriggerStop(const IterationStats& stats, StoppersHints* hints);
   void MaybeOutputInfo();
-  void SendUciInfo();  // Requires nodes_mutex_ to be held.
+  void SendUciInfo(bool is_final = false);  // Requires nodes_mutex_ to be held.
   // Sets stop to true and notifies watchdog thread.
   void FireStopInternal();
 
@@ -219,12 +214,15 @@ class Search {
   std::unique_ptr<ExplorationPolicy> exploration_policy_;
   std::unique_ptr<PropagationPolicy> propagation_policy_;
   std::unique_ptr<RecalculationPolicy> recalculation_policy_;
-  // Phase 1 (#2521) & Phase 3 (#2522 V5) feature toggles.
+  // Phase 1 (#2521), Phase 3 (#2522 mate proof), & Phase 4 (#2522 soft bounds).
   bool refine_terminal_ = false;
+  bool syzygy_soft_bounds_ = false;
+  float tb_band_epsilon_ = kDefaultTbBandEpsilon;
   MateProofMode mate_proof_mode_ = MateProofMode::kOff;
   int mate_proof_max_depth_ = 4;
   int mate_proof_max_moves_ = 40;
   friend class SearchWorker;
+  friend struct ModularSearchTestPeer;
 };
 
 // Single thread worker of the search engine.
@@ -479,6 +477,7 @@ class SearchWorker {
   std::vector<TaskWorkspace> task_workspaces_;
   TaskWorkspace main_workspace_;
   bool exiting_ = false;
+  friend struct ModularSearchTestPeer;
 };
 
 }  // namespace modular

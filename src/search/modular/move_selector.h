@@ -35,15 +35,13 @@
 #include <string_view>
 #include <vector>
 
-#include "search/classic/node.h"
+#include "search/modular/bounds.h"
+#include "search/modular/node.h"
 #include "utils/exception.h"
 #include "utils/random.h"
 
 namespace lczero {
 namespace modular {
-
-using classic::EdgeAndNode;
-using classic::Node;
 
 // Abstraction #1 from issue #1734: ordering children and selecting the move
 // to play at the root.
@@ -53,18 +51,107 @@ class MoveSelector {
 
   virtual std::string_view GetName() const = 0;
 
-  // Returns up to @count ordered child edges of @parent. Used for MultiPV,
+  // Returns up to @count ordered child edges of @parent. Used for live PV,
   // verbosemovestats, ponder move selection, and best-child queries.
   virtual std::vector<EdgeAndNode> OrderChildren(
       Node* parent, int count, bool is_root, float draw_score,
       const MoveList& root_move_filter) const = 0;
 
-  // Selects a single root move to play, respecting @temperature and
-  // @root_move_filter.
+  // Final root-move ordering (used at search end and GetBestEval). When
+  // @prefer_soft_tb_wins is true and at least one allowed root edge has exact
+  // winning bounds, prefers:
+  //   Tier 2: verified EndOfGame winning terminals (shortest M first)
+  //   Tier 1: proven soft/TB wins (shortest backed-up M when N >= 2, then
+  //           visits, Q, prior)
+  //   Tier 0: non-winning fallback (non-terminal > TB loss > terminal loss).
+  virtual std::vector<EdgeAndNode> OrderFinalRootChildren(
+      Node* root, int count, float draw_score,
+      const MoveList& root_move_filter, bool prefer_soft_tb_wins) const {
+    if (!prefer_soft_tb_wins) {
+      return OrderChildren(root, count, /*is_root=*/true, draw_score,
+                           root_move_filter);
+    }
+    if (root->GetN() == 0) return {};
+    std::vector<EdgeAndNode> edges;
+    bool has_proven_win = false;
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (IsProvenRootWin(edge)) has_proven_win = true;
+      edges.push_back(edge);
+    }
+    if (!has_proven_win) {
+      return OrderChildren(root, count, /*is_root=*/true, draw_score,
+                           root_move_filter);
+    }
+    const auto middle = (static_cast<int>(edges.size()) > count)
+                            ? edges.begin() + count
+                            : edges.end();
+    std::partial_sort(
+        edges.begin(), middle, edges.end(),
+        [draw_score](const EdgeAndNode& a, const EdgeAndNode& b) {
+          auto FinalTier = [](const EdgeAndNode& edge) {
+            if (!IsProvenRootWin(edge)) return 0;
+            return (edge.IsTerminal() && !edge.IsTbTerminal()) ? 2 : 1;
+          };
+          const int a_tier = FinalTier(a);
+          const int b_tier = FinalTier(b);
+          if (a_tier != b_tier) return a_tier > b_tier;
+
+          if (a_tier == 2) {
+            if (a.GetM(0.0f) != b.GetM(0.0f)) {
+              return a.GetM(0.0f) < b.GetM(0.0f);
+            }
+          }
+          if (a_tier >= 1) {
+            if (a_tier == 1 && IsFinalSoftMReady(a) && IsFinalSoftMReady(b) &&
+                a.GetM(0.0f) != b.GetM(0.0f)) {
+              return a.GetM(0.0f) < b.GetM(0.0f);
+            }
+            if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
+            const float a_q = a.GetQ(0.0f, draw_score);
+            const float b_q = b.GetQ(0.0f, draw_score);
+            if (a_q != b_q) return a_q > b_q;
+            return a.GetP() > b.GetP();
+          }
+
+          enum FallbackRank {
+            kFallbackTerminalLoss,
+            kFallbackTablebaseLoss,
+            kFallbackNonTerminal,
+          };
+          auto GetFallbackRank = [](const EdgeAndNode& edge) {
+            const auto wl = edge.GetWL(0.0f);
+            if (edge.GetN() == 0 || !edge.IsTerminal() || !wl) {
+              return kFallbackNonTerminal;
+            }
+            return edge.IsTbTerminal() ? kFallbackTablebaseLoss
+                                       : kFallbackTerminalLoss;
+          };
+          const auto a_rank = GetFallbackRank(a);
+          const auto b_rank = GetFallbackRank(b);
+          if (a_rank != b_rank) return a_rank > b_rank;
+          if (a_rank == kFallbackNonTerminal) {
+            if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
+            const float a_q = a.GetQ(0.0f, draw_score);
+            const float b_q = b.GetQ(0.0f, draw_score);
+            if (a_q != b_q) return a_q > b_q;
+            return a.GetP() > b.GetP();
+          }
+          return a.GetM(0.0f) > b.GetM(0.0f);
+        });
+    if (count < static_cast<int>(edges.size())) {
+      edges.resize(count);
+    }
+    return edges;
+  }
+
+  // Selects a single root move to play, respecting @temperature,
+  // @root_move_filter, and @prefer_soft_tb_wins.
   virtual EdgeAndNode SelectRootMove(
       Node* root, float temperature, float fpu, float draw_score,
       float visit_offset, float winpct_cutoff,
-      const MoveList& root_move_filter) const = 0;
+      const MoveList& root_move_filter,
+      bool prefer_soft_tb_wins = false) const = 0;
 
  protected:
   enum EdgeRank {
@@ -141,18 +228,28 @@ class MoveSelector {
     return edges;
   }
 
-  static EdgeAndNode SelectWithTemperature(Node* root, float temperature,
-                                           float fpu, float draw_score,
-                                           float visit_offset,
-                                           float winpct_cutoff,
-                                           const MoveList& root_move_filter) {
+  static EdgeAndNode SelectWithTemperature(
+      Node* root, float temperature, float fpu, float draw_score,
+      float visit_offset, float winpct_cutoff,
+      const MoveList& root_move_filter, bool prefer_soft_tb_wins) {
     std::vector<float> cumulative_sums;
     float sum = 0.0f;
     float max_n = 0.0f;
     float max_eval = -1.0f;
 
+    bool has_proven_win = false;
+    if (prefer_soft_tb_wins) {
+      for (auto& edge : root->Edges()) {
+        if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) {
+          continue;
+        }
+        if (IsProvenRootWin(edge)) has_proven_win = true;
+      }
+    }
+
     for (auto& edge : root->Edges()) {
       if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (has_proven_win && !IsProvenRootWin(edge)) continue;
       if (edge.GetN() + visit_offset > max_n) {
         max_n = edge.GetN() + visit_offset;
         max_eval = edge.GetQ(fpu, draw_score);
@@ -162,6 +259,7 @@ class MoveSelector {
     const float min_eval = max_eval - winpct_cutoff / 50.0f;
     for (auto& edge : root->Edges()) {
       if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (has_proven_win && !IsProvenRootWin(edge)) continue;
       if (edge.GetQ(fpu, draw_score) < min_eval) continue;
       sum += std::pow(
           std::max(0.0f,
@@ -181,6 +279,7 @@ class MoveSelector {
 
     for (auto& edge : root->Edges()) {
       if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (has_proven_win && !IsProvenRootWin(edge)) continue;
       if (edge.GetQ(fpu, draw_score) < min_eval) continue;
       if (idx-- == 0) return edge;
     }
@@ -189,8 +288,8 @@ class MoveSelector {
   }
 };
 
-// Default strategy: matches classic search exactly (terminal rank, then most
-// visits, then highest Q, then highest prior).
+// Default strategy: terminal rank, then most visits, then highest Q, then
+// highest prior.
 class VisitsMoveSelector : public MoveSelector {
  public:
   std::string_view GetName() const override { return "visits"; }
@@ -231,22 +330,22 @@ class VisitsMoveSelector : public MoveSelector {
   EdgeAndNode SelectRootMove(Node* root, float temperature, float fpu,
                              float draw_score, float visit_offset,
                              float winpct_cutoff,
-                             const MoveList& root_move_filter) const override {
+                             const MoveList& root_move_filter,
+                             bool prefer_soft_tb_wins = false) const override {
     if (temperature > 0.0f) {
       return SelectWithTemperature(root, temperature, fpu, draw_score,
                                    visit_offset, winpct_cutoff,
-                                   root_move_filter);
+                                   root_move_filter, prefer_soft_tb_wins);
     }
-    auto res =
-        OrderChildren(root, 1, /*is_root=*/true, draw_score, root_move_filter);
+    auto res = OrderFinalRootChildren(root, 1, draw_score, root_move_filter,
+                                      prefer_soft_tb_wins);
     return res.empty() ? EdgeAndNode() : res.front();
   }
 };
 
 // Lower-confidence-bound ordering for non-terminal edges:
 // score = Q - z / sqrt(N) for visited edges (unvisited edges fall back behind
-// visited ones ordered by prior). Uses 1 / sqrt(N) rather than sqrt((1-Q^2)/N)
-// so a single-visit +1.0 eval does not collapse to zero uncertainty.
+// visited ones ordered by prior).
 class LcbMoveSelector : public MoveSelector {
  public:
   explicit LcbMoveSelector(float z) : z_(z) {}
@@ -280,9 +379,11 @@ class LcbMoveSelector : public MoveSelector {
           if (a_visited != b_visited) return a_visited;
           if (!a_visited) return a.GetP() > b.GetP();
           const float a_lcb =
-              a.GetQ(0.0f, draw_score) - z / std::sqrt(static_cast<float>(a.GetN()));
+              a.GetQ(0.0f, draw_score) -
+              z / std::sqrt(static_cast<float>(a.GetN()));
           const float b_lcb =
-              b.GetQ(0.0f, draw_score) - z / std::sqrt(static_cast<float>(b.GetN()));
+              b.GetQ(0.0f, draw_score) -
+              z / std::sqrt(static_cast<float>(b.GetN()));
           if (a_lcb != b_lcb) return a_lcb > b_lcb;
           if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
           return a.GetP() > b.GetP();
@@ -296,14 +397,15 @@ class LcbMoveSelector : public MoveSelector {
   EdgeAndNode SelectRootMove(Node* root, float temperature, float fpu,
                              float draw_score, float visit_offset,
                              float winpct_cutoff,
-                             const MoveList& root_move_filter) const override {
+                             const MoveList& root_move_filter,
+                             bool prefer_soft_tb_wins = false) const override {
     if (temperature > 0.0f) {
       return SelectWithTemperature(root, temperature, fpu, draw_score,
                                    visit_offset, winpct_cutoff,
-                                   root_move_filter);
+                                   root_move_filter, prefer_soft_tb_wins);
     }
-    auto res =
-        OrderChildren(root, 1, /*is_root=*/true, draw_score, root_move_filter);
+    auto res = OrderFinalRootChildren(root, 1, draw_score, root_move_filter,
+                                      prefer_soft_tb_wins);
     return res.empty() ? EdgeAndNode() : res.front();
   }
 
@@ -314,17 +416,17 @@ class LcbMoveSelector : public MoveSelector {
 // Issue #1732 / #1734 policy-weighted root move sampling. Moves below
 // @min_prob are excluded; if all filtered moves fall below @min_prob, falls
 // back to the highest-prior legal move passing @root_move_filter.
-// Child ordering (PV, verbosemovestats, MakeSolid) uses VisitsMoveSelector.
 class PolicySamplingMoveSelector : public VisitsMoveSelector {
  public:
   explicit PolicySamplingMoveSelector(float min_prob) : min_prob_(min_prob) {}
 
   std::string_view GetName() const override { return "policy"; }
 
-  EdgeAndNode SelectRootMove(Node* root, float /*temperature*/, float /*fpu*/,
-                             float /*draw_score*/, float /*visit_offset*/,
-                             float /*winpct_cutoff*/,
-                             const MoveList& root_move_filter) const override {
+  EdgeAndNode SelectRootMove(
+      Node* root, float /*temperature*/, float /*fpu*/, float /*draw_score*/,
+      float /*visit_offset*/, float /*winpct_cutoff*/,
+      const MoveList& root_move_filter,
+      bool /*prefer_soft_tb_wins*/ = false) const override {
     std::vector<EdgeAndNode> candidates;
     float sum = 0.0f;
     EdgeAndNode fallback;

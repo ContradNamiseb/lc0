@@ -35,17 +35,14 @@
 #include <string>
 #include <string_view>
 
-#include "search/classic/node.h"
-#include "search/classic/params.h"
+#include "search/modular/bounds.h"
+#include "search/modular/node.h"
+#include "search/modular/params.h"
 #include "utils/exception.h"
 #include "utils/fastmath.h"
-#include "utils/random.h"
 
 namespace lczero {
 namespace modular {
-
-using classic::Node;
-using classic::SearchParams;
 
 inline float ComputeFpu(const SearchParams& params, const Node* node,
                         bool is_root_node, float draw_score) {
@@ -83,6 +80,20 @@ struct ExplorationParentContext {
   uint32_t parent_n = 0;
   int num_edges = 1;
   bool is_root = false;
+  // Bound-aware steering metadata populated by PuctBoundAwareExploration.
+  bool has_proven_soft_win = false;
+  bool has_leader = false;
+  bool expand_soft_children = false;
+  Move leader_move;
+};
+
+struct BoundAwareExplorationConfig {
+  float tb_tier_bonus = 0.10f;
+  uint32_t tb_novelty_visits = 8;
+  uint32_t root_floor_visits = 256;
+  uint32_t deep_floor_visits = 1;
+  uint32_t prove_first_cap_visits = 2000;
+  float leader_commit_bonus = 1.0f;
 };
 
 // Abstraction #2 from issue #1734: scoring edges and estimating multigather
@@ -97,19 +108,61 @@ class ExplorationPolicy {
   // (valid only when unvisited edge scores are monotonic in policy order).
   virtual bool UsesPolicyOrderEarlyExit() const = 0;
 
+  // Per-parent override allowing strategies like puct-bound-aware to keep
+  // policy-order early exit on ordinary interior nodes while scanning all
+  // moves at root or exact-soft-bounded parents.
+  virtual bool UsesPolicyOrderEarlyExitForParent(
+      const ExplorationParentContext& /*ctx*/) const {
+    return UsesPolicyOrderEarlyExit();
+  }
+
+  // Fast flag allowing PickNodesToExtendTask to skip per-edge bound hooks
+  // completely for standard policies.
+  virtual bool UsesBoundAwareHooks() const { return false; }
+
   virtual ExplorationParentContext PrepareParent(
       const SearchParams& params, const Node* node, bool is_root,
-      float draw_score, float visited_pol, float default_m_utility) const = 0;
+      float draw_score, float visited_pol, float default_m_utility,
+      const MoveList* root_move_filter = nullptr) const = 0;
 
   virtual float DefaultUtility(const ExplorationParentContext& ctx) const {
     return ctx.fpu + ctx.default_m_utility;
+  }
+
+  // Optional utility bonus added to visited children (e.g., exact soft TB
+  // tier bonus). Also consulted by PrefetchIntoCache when active.
+  virtual float ChildUtilityBonus(const Node* /*child*/,
+                                  bool /*is_root*/) const {
+    return 0.0f;
+  }
+
+  // Optional per-edge skip predicate evaluated inside the selection loop
+  // (e.g., prove-first cap on unproven root moves).
+  virtual bool ShouldSkipEdge(const EdgeAndNode& /*edge*/, int /*n_started*/,
+                              const ExplorationParentContext& /*ctx*/) const {
+    return false;
+  }
+
+  // Optional dynamic score bonus evaluated inside the selection loop using
+  // live @n_started vs completed GetN() (e.g., leader commit, deep floor,
+  // collision-free root breadth floor).
+  virtual float DynamicEdgeBonus(
+      const EdgeAndNode& /*edge*/, int /*n_started*/,
+      const ExplorationParentContext& /*ctx*/) const {
+    return 0.0f;
+  }
+
+  // Whether @edge is exempt from the root smart-pruning catch-up guard
+  // (e.g., the soft-win leader commit move).
+  virtual bool IsCatchUpExempt(const EdgeAndNode& /*edge*/,
+                               const ExplorationParentContext& /*ctx*/) const {
+    return false;
   }
 
   virtual float ScoreEdge(float prior, float util, int n_started,
                           const ExplorationParentContext& ctx) const = 0;
 
   // Batched edge scoring (1 virtual call per parent instead of 1 per edge).
-  // Subclasses may override for tight inner loops or per-parent Gumbel draws.
   virtual void ScoreEdges(int count, const float* priors, const float* utils,
                           const int* n_started,
                           const ExplorationParentContext& ctx,
@@ -126,7 +179,7 @@ class ExplorationPolicy {
       const ExplorationParentContext& ctx) const = 0;
 };
 
-// Default strategy: matches classic PUCT and multigather jump math exactly.
+// Default strategy: standard PUCT and multigather jump math.
 class PuctExploration : public ExplorationPolicy {
  public:
   std::string_view GetName() const override { return "puct"; }
@@ -135,8 +188,8 @@ class PuctExploration : public ExplorationPolicy {
 
   ExplorationParentContext PrepareParent(
       const SearchParams& params, const Node* node, bool is_root,
-      float draw_score, float visited_pol,
-      float default_m_utility) const override {
+      float draw_score, float visited_pol, float default_m_utility,
+      const MoveList* /*root_move_filter*/ = nullptr) const override {
     ExplorationParentContext ctx;
     ctx.is_root = is_root;
     ctx.draw_score = draw_score;
@@ -177,9 +230,8 @@ class PuctExploration : public ExplorationPolicy {
   }
 };
 
-// PUCT with root breadth floor (PR #2522 V3a concept) and optional uniform
-// policy decay at high visits (#1173/#2093). Prevents PUCT from starving
-// low-prior tactical sacrifices at the root.
+// PUCT with root breadth floor and optional uniform policy decay at high
+// visits. Prevents PUCT from starving low-prior tactical sacrifices at root.
 class PuctFloorExploration : public PuctExploration {
  public:
   static constexpr float kFloorBonus = 10.0f;
@@ -192,6 +244,12 @@ class PuctFloorExploration : public PuctExploration {
 
   bool UsesPolicyOrderEarlyExit() const override {
     return root_floor_visits_ == 0 && policy_decay_ <= 0.0f;
+  }
+
+  bool UsesPolicyOrderEarlyExitForParent(
+      const ExplorationParentContext& ctx) const override {
+    if (policy_decay_ > 0.0f) return false;
+    return !ctx.is_root || root_floor_visits_ == 0;
   }
 
   float ScoreEdge(float prior, float util, int n_started,
@@ -225,9 +283,6 @@ class PuctFloorExploration : public PuctExploration {
   int EstimatedVisitsToChangeBest(
       float prior, float util, int n_started, float second_best,
       const ExplorationParentContext& ctx) const override {
-    // Spread floor visits cleanly one at a time so multigather expands every
-    // floored root move without dumping a full batch onto a single unvisited
-    // sacrifice.
     if (ctx.is_root && n_started < root_floor_visits_) {
       return 1;
     }
@@ -253,69 +308,154 @@ class PuctFloorExploration : public PuctExploration {
   float policy_decay_;
 };
 
-// Uncertainty-scaled Gumbel-Thompson exploration (#1734 comment 2): adds
-// Gumbel(0, 1) noise scaled by prior/visit uncertainty in ScoreEdges so a
-// randomized exploration strategy works directly with multigather batches and
-// can be paired with SoftMinimaxRecalculation (#4).
-class GumbelThompsonExploration : public PuctExploration {
+// Phase 4 (PR #2522: 94e518df + 16293d31): bound-aware PUCT steering for
+// Syzygy soft-bounded search trees:
+// - Tier bonus (+0.10 / -0.10) for exact soft-bounded edges, sustained at root
+//   and gated by a below-root novelty limit (8 visits) so deep steering
+//   releases once bounds propagate.
+// - Collision-free root breadth floor (256 completed visits) and 1-visit deep
+//   floor under exact soft-bounded parents so sacrifices and zero-policy
+//   mating replies expand.
+// - Prove-first visit cap (2000 visits) on unproven root moves once any root
+//   move proves an exact soft win.
+// - Leader commit (+1.0 bonus and root catch-up exemption) on the shortest-M
+//   mature soft-proven root win.
+class PuctBoundAwareExploration : public PuctExploration {
  public:
-  explicit GumbelThompsonExploration(float gumbel_scale)
-      : gumbel_scale_(std::max(0.0f, gumbel_scale)) {}
+  static constexpr float kFloorBonus = 10.0f;
 
-  std::string_view GetName() const override { return "gumbel-thompson"; }
+  explicit PuctBoundAwareExploration(BoundAwareExplorationConfig config = {})
+      : config_(config) {}
 
-  bool UsesPolicyOrderEarlyExit() const override {
-    return gumbel_scale_ <= 0.0f;
+  std::string_view GetName() const override { return "puct-bound-aware"; }
+
+  bool UsesPolicyOrderEarlyExit() const override { return false; }
+
+  bool UsesPolicyOrderEarlyExitForParent(
+      const ExplorationParentContext& ctx) const override {
+    // At root (breadth floor / prove-first cap / leader commit) or exact soft
+    // parents (deep floor), scan all edges; at ordinary interior nodes keep
+    // fast policy-order early exit.
+    return !ctx.is_root && !ctx.expand_soft_children;
   }
 
-  void ScoreEdges(int count, const float* priors, const float* utils,
-                  const int* n_started, const ExplorationParentContext& ctx,
-                  float* out_scores) const override {
-    const float mult = ctx.puct_mult;
-    if (gumbel_scale_ <= 0.0f) {
-      PuctExploration::ScoreEdges(count, priors, utils, n_started, ctx,
-                                  out_scores);
-      return;
+  bool UsesBoundAwareHooks() const override { return true; }
+
+  ExplorationParentContext PrepareParent(
+      const SearchParams& params, const Node* node, bool is_root,
+      float draw_score, float visited_pol, float default_m_utility,
+      const MoveList* root_move_filter = nullptr) const override {
+    ExplorationParentContext ctx = PuctExploration::PrepareParent(
+        params, node, is_root, draw_score, visited_pol, default_m_utility,
+        root_move_filter);
+    ctx.expand_soft_children =
+        config_.deep_floor_visits > 0 && IsExactSoftTbNode(node);
+
+    if (is_root) {
+      float best_m = std::numeric_limits<float>::infinity();
+      for (const auto& edge : node->Edges()) {
+        if (root_move_filter != nullptr && !root_move_filter->empty() &&
+            std::find(root_move_filter->begin(), root_move_filter->end(),
+                      edge.GetMove()) == root_move_filter->end()) {
+          continue;
+        }
+        if (!IsSoftTbProvenWin(edge)) continue;
+        ctx.has_proven_soft_win = true;
+        if (IsFinalSoftMReady(edge) && edge.GetM(0.0f) < best_m) {
+          best_m = edge.GetM(0.0f);
+          ctx.leader_move = edge.GetMove();
+          ctx.has_leader = true;
+        }
+      }
     }
-    auto& rng = Random::Get();
-    for (int i = 0; i < count; ++i) {
-      const float u = std::clamp(rng.GetFloat(1.0f), 1e-6f, 1.0f - 1e-6f);
-      const float gumbel = -std::log(-std::log(u));
-      const float sigma =
-          gumbel_scale_ / std::sqrt(static_cast<float>(1 + n_started[i]));
-      out_scores[i] =
-          priors[i] * mult / (1 + n_started[i]) + utils[i] + sigma * gumbel;
+    return ctx;
+  }
+
+  float ChildUtilityBonus(const Node* child, bool is_root) const override {
+    if (config_.tb_tier_bonus <= 0.0f || child == nullptr ||
+        child->GetN() == 0 || child->IsTerminal()) {
+      return 0.0f;
     }
+    if (!is_root && config_.tb_novelty_visits > 0 &&
+        child->GetN() >= config_.tb_novelty_visits) {
+      return 0.0f;
+    }
+    const auto [lower, upper] = child->GetBounds();
+    if (lower != upper || lower == GameResult::DRAW) return 0.0f;
+    return lower == GameResult::WHITE_WON ? config_.tb_tier_bonus
+                                          : -config_.tb_tier_bonus;
+  }
+
+  bool ShouldSkipEdge(const EdgeAndNode& edge, int n_started,
+                      const ExplorationParentContext& ctx) const override {
+    if (!ctx.is_root || !ctx.has_proven_soft_win ||
+        config_.prove_first_cap_visits == 0) {
+      return false;
+    }
+    if (IsSoftTbProvenWin(edge)) return false;
+    const uint32_t completed_n = edge.GetN();
+    return completed_n >= config_.prove_first_cap_visits &&
+           n_started == static_cast<int>(completed_n);
+  }
+
+  float DynamicEdgeBonus(const EdgeAndNode& edge, int n_started,
+                         const ExplorationParentContext& ctx) const override {
+    float bonus = 0.0f;
+    if (ctx.is_root && ctx.has_leader && config_.leader_commit_bonus > 0.0f &&
+        edge.GetMove() == ctx.leader_move) {
+      bonus += config_.leader_commit_bonus;
+    }
+    const uint32_t completed_n = edge.GetN();
+    if (ctx.expand_soft_children &&
+        completed_n < config_.deep_floor_visits &&
+        n_started == static_cast<int>(completed_n)) {
+      bonus += kFloorBonus;
+    }
+    if (ctx.is_root && config_.root_floor_visits > 0 &&
+        completed_n < config_.root_floor_visits &&
+        n_started == static_cast<int>(completed_n)) {
+      bonus += kFloorBonus;
+    }
+    return bonus;
+  }
+
+  bool IsCatchUpExempt(const EdgeAndNode& edge,
+                       const ExplorationParentContext& ctx) const override {
+    return ctx.is_root && ctx.has_leader && edge.GetMove() == ctx.leader_move;
   }
 
   int EstimatedVisitsToChangeBest(
       float prior, float util, int n_started, float second_best,
       const ExplorationParentContext& ctx) const override {
-    if (gumbel_scale_ <= 0.0f) {
-      return PuctExploration::EstimatedVisitsToChangeBest(
-          prior, util, n_started, second_best, ctx);
+    // Spread floor visits one at a time so multigather expands every floored
+    // edge cleanly without dumping a batch into collisions on an unvisited
+    // leaf.
+    if (ctx.is_root && config_.root_floor_visits > 0 &&
+        n_started < static_cast<int>(config_.root_floor_visits)) {
+      return 1;
     }
-    // Cap batch step modestly so stochastic draws can redistribute within a
-    // minibatch without overshooting a noisy sample.
-    const int puct_est = PuctExploration::EstimatedVisitsToChangeBest(
+    if (ctx.expand_soft_children &&
+        n_started < static_cast<int>(config_.deep_floor_visits)) {
+      return 1;
+    }
+    return PuctExploration::EstimatedVisitsToChangeBest(
         prior, util, n_started, second_best, ctx);
-    return std::min(puct_est, 4);
   }
 
  private:
-  float gumbel_scale_;
+  BoundAwareExplorationConfig config_;
 };
 
 inline std::unique_ptr<ExplorationPolicy> MakeExplorationPolicy(
     const std::string& name, int root_floor_visits = 16,
-    float policy_decay = 0.0f, float gumbel_scale = 0.15f) {
+    float policy_decay = 0.0f, BoundAwareExplorationConfig bound_config = {}) {
   if (name == "puct") return std::make_unique<PuctExploration>();
   if (name == "puct-floor") {
     return std::make_unique<PuctFloorExploration>(root_floor_visits,
                                                   policy_decay);
   }
-  if (name == "gumbel-thompson") {
-    return std::make_unique<GumbelThompsonExploration>(gumbel_scale);
+  if (name == "puct-bound-aware") {
+    return std::make_unique<PuctBoundAwareExploration>(bound_config);
   }
   throw Exception("Unknown modular exploration policy: " + name);
 }
