@@ -39,6 +39,7 @@
 #include "neural/backend.h"
 #include "search/classic/node.h"
 #include "search/modular/exploration.h"
+#include "search/modular/mate_proof.h"
 #include "search/modular/move_selector.h"
 #include "search/modular/params.h"
 #include "search/modular/propagation.h"
@@ -218,6 +219,11 @@ class Search {
   std::unique_ptr<ExplorationPolicy> exploration_policy_;
   std::unique_ptr<PropagationPolicy> propagation_policy_;
   std::unique_ptr<RecalculationPolicy> recalculation_policy_;
+  // Phase 1 (#2521) & Phase 3 (#2522 V5) feature toggles.
+  bool refine_terminal_ = false;
+  MateProofMode mate_proof_mode_ = MateProofMode::kOff;
+  int mate_proof_max_depth_ = 4;
+  int mate_proof_max_moves_ = 40;
   friend class SearchWorker;
 };
 
@@ -424,6 +430,10 @@ class SearchWorker {
   // Returns whether a node's bounds were set based on its children.
   bool MaybeSetBounds(Node* p, float m, int* n_to_fix, float* v_delta,
                       float* d_delta, float* m_delta) const;
+  // Refines an already-terminal interior node's moves-left or upgrades
+  // Tablebase -> EndOfGame when a child proves a strictly better terminal.
+  bool MaybeRefineTerminal(Node* p, int* n_to_fix, float* v_delta,
+                           float* d_delta, float* m_delta) const;
   void PickNodesToExtend(int collision_limit);
   void PickNodesToExtendTask(Node* starting_point, int base_depth,
                              int collision_limit,

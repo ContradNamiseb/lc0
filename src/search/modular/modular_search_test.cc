@@ -35,6 +35,7 @@
 #include "chess/board.h"
 #include "search/classic/node.h"
 #include "search/modular/exploration.h"
+#include "search/modular/mate_proof.h"
 #include "search/modular/move_selector.h"
 #include "search/modular/propagation.h"
 #include "search/modular/recalculation.h"
@@ -303,7 +304,231 @@ TEST(ModularSearchTest, FactoriesRejectUnknownNames) {
   EXPECT_THROW(MakeExplorationPolicy("bogus"), Exception);
   EXPECT_THROW(MakePropagationPolicy("bogus"), Exception);
   EXPECT_THROW(MakeRecalculationPolicy("bogus"), Exception);
+  EXPECT_THROW(ParseMateProofMode("bogus"), Exception);
   EXPECT_EQ(MakeRecalculationPolicy("soft-minimax")->GetName(), "soft-minimax");
+  EXPECT_EQ(MakeExplorationPolicy("puct-floor")->GetName(), "puct-floor");
+  EXPECT_EQ(MakeExplorationPolicy("gumbel-thompson")->GetName(),
+            "gumbel-thompson");
+}
+
+// --- Phase 1 (#2521) terminal refinement & unvisited child guard tests ---
+
+TEST(ModularSearchTest, RefineTerminalShortensWinningM) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  // Two visited winning children: edge 0 has M=9 (initial), edge 1 has M=3.
+  AddVisits(root, 0, 1.0f, 0.0f, 9.0f, 5);
+  AddVisits(root, 1, 1.0f, 0.0f, 3.0f, 5);
+  int idx = 0;
+  for (auto& edge : root->Edges()) {
+    if (idx == 0) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 9.0f,
+                                Node::Terminal::EndOfGame);
+    } else if (idx == 1) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 3.0f,
+                                Node::Terminal::EndOfGame);
+    }
+    ++idx;
+  }
+  root->MakeTerminal(GameResult::BLACK_WON, 10.0f, Node::Terminal::EndOfGame);
+
+  int n_to_fix = 0;
+  float v_delta = 0.0f, d_delta = 0.0f, m_delta = 0.0f;
+  EXPECT_TRUE(
+      MaybeRefineTerminalModular(root, &n_to_fix, &v_delta, &d_delta, &m_delta));
+  EXPECT_FALSE(root->IsTbTerminal());
+  EXPECT_FLOAT_EQ(root->GetM(), 4.0f);
+  EXPECT_FLOAT_EQ(m_delta, -6.0f);
+  EXPECT_EQ(n_to_fix, static_cast<int>(root->GetN()));
+}
+
+TEST(ModularSearchTest, RefineTerminalUpgradesTbAndNeverDowngradesEog) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 1.0f, 0.0f, 5.0f, 2);
+  AddVisits(root, 1, 1.0f, 0.0f, 9.0f, 2);
+  int idx = 0;
+  for (auto& edge : root->Edges()) {
+    if (idx == 0) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 5.0f,
+                                Node::Terminal::Tablebase);
+    } else if (idx == 1) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 9.0f,
+                                Node::Terminal::EndOfGame);
+    }
+    ++idx;
+  }
+  // Parent initially collapsed to Tablebase M=6; EndOfGame child M=9 must still
+  // upgrade Tablebase -> EndOfGame with M=10.
+  root->MakeTerminal(GameResult::BLACK_WON, 6.0f, Node::Terminal::Tablebase);
+
+  int n_to_fix = 0;
+  float v_delta = 0.0f, d_delta = 0.0f, m_delta = 0.0f;
+  EXPECT_TRUE(
+      MaybeRefineTerminalModular(root, &n_to_fix, &v_delta, &d_delta, &m_delta));
+  EXPECT_FALSE(root->IsTbTerminal());
+  EXPECT_FLOAT_EQ(root->GetM(), 10.0f);
+
+  // Calling again must NOT downgrade EndOfGame back to shorter TB M=6.
+  EXPECT_FALSE(
+      MaybeRefineTerminalModular(root, &n_to_fix, &v_delta, &d_delta, &m_delta));
+  EXPECT_FALSE(root->IsTbTerminal());
+  EXPECT_FLOAT_EQ(root->GetM(), 10.0f);
+}
+
+TEST(ModularSearchTest, RefineTerminalWaitsForUnvisitedCheckmate) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 1.0f, 0.0f, 9.0f, 3);
+  int idx = 0;
+  for (auto& edge : root->Edges()) {
+    if (idx == 0) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 9.0f,
+                                Node::Terminal::EndOfGame);
+    } else if (idx == 1) {
+      // Unvisited child (N == 0) marked terminal in ExtendNode on another thread.
+      Node* unvisited = edge.GetOrSpawnNode(root);
+      unvisited->MakeTerminal(GameResult::WHITE_WON, 1.0f,
+                              Node::Terminal::EndOfGame);
+    }
+    ++idx;
+  }
+  root->MakeTerminal(GameResult::BLACK_WON, 10.0f, Node::Terminal::EndOfGame);
+
+  int n_to_fix = 0;
+  float v_delta = 0.0f, d_delta = 0.0f, m_delta = 0.0f;
+  // Must ignore N==0 child and NOT prematurely corrupt M to 0+1=1!
+  EXPECT_FALSE(
+      MaybeRefineTerminalModular(root, &n_to_fix, &v_delta, &d_delta, &m_delta));
+  EXPECT_FLOAT_EQ(root->GetM(), 10.0f);
+}
+
+TEST(ModularSearchTest, MaybeSetBoundsFirstCollapsePicksShortestEogWin) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 1.0f, 0.0f, 9.0f, 2);
+  AddVisits(root, 1, 1.0f, 0.0f, 3.0f, 2);
+  int idx = 0;
+  for (auto& edge : root->Edges()) {
+    if (idx == 0) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 9.0f,
+                                Node::Terminal::EndOfGame);
+    } else if (idx == 1) {
+      edge.node()->MakeTerminal(GameResult::WHITE_WON, 3.0f,
+                                Node::Terminal::EndOfGame);
+    }
+    ++idx;
+  }
+  int n_to_fix = 0;
+  float v_delta = 0.0f, d_delta = 0.0f, m_delta = 0.0f;
+  EXPECT_TRUE(MaybeSetBoundsModular(root, /*m=*/9.0f, /*refine_terminal=*/true,
+                                    &n_to_fix, &v_delta, &d_delta, &m_delta));
+  EXPECT_TRUE(root->IsTerminal());
+  EXPECT_FALSE(root->IsTbTerminal());
+  EXPECT_FLOAT_EQ(root->GetM(), 4.0f);
+}
+
+// --- Phase 2 batched exploration & recalculation safety tests ---
+
+TEST(ModularSearchTest, PuctBatchedScoreEdgesMatchesScalarScoreEdge) {
+  PuctExploration puct;
+  ExplorationParentContext ctx;
+  ctx.cpuct = 1.75f;
+  ctx.puct_mult = 12.5f;
+  ctx.fpu = -0.3f;
+  const float priors[4] = {0.45f, 0.30f, 0.15f, 0.10f};
+  const float utils[4] = {0.20f, -0.10f, -0.30f, -0.30f};
+  const int nstarted[4] = {15, 4, 0, 0};
+  float batched[4] = {};
+
+  puct.ScoreEdges(4, priors, utils, nstarted, ctx, batched);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_FLOAT_EQ(batched[i],
+                    puct.ScoreEdge(priors[i], utils[i], nstarted[i], ctx));
+  }
+}
+
+TEST(ModularSearchTest, SoftMinimaxSkipsTightProvenBounds) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 0.5f, 0.0f, 10.0f, 20);
+  root->IncrementNInFlight(20);
+  root->FinalizeScoreUpdate(-0.5f, 0.0f, 11.0f, 20);
+  root->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON);
+
+  SoftMinimaxRecalculation recalc(0.05f, 10, 1);
+  EXPECT_FALSE(recalc.ShouldRecalculate(root, 1));
+}
+
+// --- Phase 3 mate proof & exploration strategy tests ---
+
+TEST(ModularSearchTest, ProveForcedMateIn1DetectsCheckmate) {
+  // White has Rd8#.
+  ChessBoard board;
+  board.SetFromFen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
+  MoveList legal_moves = board.GenerateLegalMoves();
+  EXPECT_EQ(ProveForcedMate(board, legal_moves, MateProofMode::kOff), 0);
+  EXPECT_EQ(ProveForcedMate(board, legal_moves, MateProofMode::kMateIn1), 1);
+  EXPECT_EQ(ProveForcedMate(board, legal_moves, MateProofMode::kMateIn2), 1);
+}
+
+TEST(ModularSearchTest, ProveForcedMateIn2DetectsOperaMateAfterQueenSac) {
+  // Position right after 16. Qb8+ in Morphy's Opera Game (Black to move,
+  // normalized to White-to-move via Mirror()).
+  ChessBoard board;
+  board.SetFromFen("1Q2kb1r/p2n1ppp/4q3/4p1B1/4P3/8/PPP2PPP/2KR4 b k - 2 16");
+  MoveList legal_moves = board.GenerateLegalMoves();
+  EXPECT_EQ(ProveForcedMate(board, legal_moves, MateProofMode::kMateIn1), 0);
+  EXPECT_EQ(ProveForcedMate(board, legal_moves, MateProofMode::kMateIn2), 2);
+}
+
+TEST(ModularSearchTest, ProveForcedMateIn2RejectsStalemateEscape) {
+  // Black to move has no legal moves (stalemate) -> NOT a forced mate in 2.
+  ChessBoard board;
+  board.SetFromFen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+  MoveList legal_moves = board.GenerateLegalMoves();
+  EXPECT_EQ(ProveForcedMate(board, legal_moves, MateProofMode::kMateIn2), 0);
+}
+
+TEST(ModularSearchTest, PuctFloorGuaranteesRootFloorAndPolicyDecay) {
+  PuctFloorExploration floor_exp(/*root_floor_visits=*/8, /*policy_decay=*/0.5f);
+  EXPECT_FALSE(floor_exp.UsesPolicyOrderEarlyExit());
+
+  ExplorationParentContext ctx;
+  ctx.is_root = true;
+  ctx.puct_mult = 5.0f;
+  ctx.parent_n = 100;
+  ctx.num_edges = 4;
+
+  // Floored unvisited root move gets +10 bonus and step estimate = 1.
+  const float floored = floor_exp.ScoreEdge(0.001f, -0.5f, 0, ctx);
+  const float non_floored = floor_exp.ScoreEdge(0.9f, 0.5f, 10, ctx);
+  EXPECT_GT(floored, non_floored);
+  EXPECT_EQ(floor_exp.EstimatedVisitsToChangeBest(0.001f, -0.5f, 0, 1.0f, ctx),
+            1);
+
+  // Non-root skips root floor, but policy decay blends tiny prior upward.
+  ctx.is_root = false;
+  PuctExploration plain_puct;
+  const float decayed_s = floor_exp.ScoreEdge(0.0f, 0.0f, 0, ctx);
+  const float plain_s = plain_puct.ScoreEdge(0.0f, 0.0f, 0, ctx);
+  EXPECT_GT(decayed_s, plain_s);
+}
+
+TEST(ModularSearchTest, GumbelThompsonVariesScoresAndCapsBatchStep) {
+  GumbelThompsonExploration gt(0.25f);
+  EXPECT_FALSE(gt.UsesPolicyOrderEarlyExit());
+
+  ExplorationParentContext ctx;
+  ctx.puct_mult = 4.0f;
+  const float priors[2] = {0.5f, 0.5f};
+  const float utils[2] = {0.0f, 0.0f};
+  const int nstarted[2] = {1, 1};
+  float s1[2] = {}, s2[2] = {};
+  gt.ScoreEdges(2, priors, utils, nstarted, ctx, s1);
+  gt.ScoreEdges(2, priors, utils, nstarted, ctx, s2);
+  EXPECT_NE(s1[0], s2[0]);
+  EXPECT_LE(gt.EstimatedVisitsToChangeBest(0.5f, 0.9f, 0, 0.1f, ctx), 4);
 }
 
 }  // namespace

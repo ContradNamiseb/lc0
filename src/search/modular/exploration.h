@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -38,6 +39,7 @@
 #include "search/classic/params.h"
 #include "utils/exception.h"
 #include "utils/fastmath.h"
+#include "utils/random.h"
 
 namespace lczero {
 namespace modular {
@@ -78,6 +80,8 @@ struct ExplorationParentContext {
   float fpu = 0.0f;
   float default_m_utility = 0.0f;
   float draw_score = 0.0f;
+  uint32_t parent_n = 0;
+  int num_edges = 1;
   bool is_root = false;
 };
 
@@ -104,6 +108,17 @@ class ExplorationPolicy {
   virtual float ScoreEdge(float prior, float util, int n_started,
                           const ExplorationParentContext& ctx) const = 0;
 
+  // Batched edge scoring (1 virtual call per parent instead of 1 per edge).
+  // Subclasses may override for tight inner loops or per-parent Gumbel draws.
+  virtual void ScoreEdges(int count, const float* priors, const float* utils,
+                          const int* n_started,
+                          const ExplorationParentContext& ctx,
+                          float* out_scores) const {
+    for (int i = 0; i < count; ++i) {
+      out_scores[i] = ScoreEdge(priors[i], utils[i], n_started[i], ctx);
+    }
+  }
+
   // Replacement for GetVisitsToReachU(): estimates how many visits can be
   // assigned to the best edge before its score drops below @second_best.
   virtual int EstimatedVisitsToChangeBest(
@@ -126,6 +141,8 @@ class PuctExploration : public ExplorationPolicy {
     ctx.is_root = is_root;
     ctx.draw_score = draw_score;
     ctx.default_m_utility = default_m_utility;
+    ctx.parent_n = node->GetN();
+    ctx.num_edges = std::max(1, static_cast<int>(node->GetNumEdges()));
     ctx.fpu = ComputeFpu(params, node, is_root, draw_score, visited_pol);
     ctx.cpuct = ComputeCpuct(params, node->GetN(), is_root);
     ctx.puct_mult =
@@ -137,6 +154,15 @@ class PuctExploration : public ExplorationPolicy {
   float ScoreEdge(float prior, float util, int n_started,
                   const ExplorationParentContext& ctx) const override {
     return prior * ctx.puct_mult / (1 + n_started) + util;
+  }
+
+  void ScoreEdges(int count, const float* priors, const float* utils,
+                  const int* n_started, const ExplorationParentContext& ctx,
+                  float* out_scores) const override {
+    const float mult = ctx.puct_mult;
+    for (int i = 0; i < count; ++i) {
+      out_scores[i] = priors[i] * mult / (1 + n_started[i]) + utils[i];
+    }
   }
 
   int EstimatedVisitsToChangeBest(
@@ -151,9 +177,146 @@ class PuctExploration : public ExplorationPolicy {
   }
 };
 
+// PUCT with root breadth floor (PR #2522 V3a concept) and optional uniform
+// policy decay at high visits (#1173/#2093). Prevents PUCT from starving
+// low-prior tactical sacrifices at the root.
+class PuctFloorExploration : public PuctExploration {
+ public:
+  static constexpr float kFloorBonus = 10.0f;
+
+  PuctFloorExploration(int root_floor_visits, float policy_decay)
+      : root_floor_visits_(std::max(0, root_floor_visits)),
+        policy_decay_(std::clamp(policy_decay, 0.0f, 1.0f)) {}
+
+  std::string_view GetName() const override { return "puct-floor"; }
+
+  bool UsesPolicyOrderEarlyExit() const override {
+    return root_floor_visits_ == 0 && policy_decay_ <= 0.0f;
+  }
+
+  float ScoreEdge(float prior, float util, int n_started,
+                  const ExplorationParentContext& ctx) const override {
+    const float eff_prior = EffectivePrior(prior, ctx);
+    float score = eff_prior * ctx.puct_mult / (1 + n_started) + util;
+    if (ctx.is_root && n_started < root_floor_visits_) {
+      score += kFloorBonus;
+    }
+    return score;
+  }
+
+  void ScoreEdges(int count, const float* priors, const float* utils,
+                  const int* n_started, const ExplorationParentContext& ctx,
+                  float* out_scores) const override {
+    const float mult = ctx.puct_mult;
+    const float alpha = DecayAlpha(ctx);
+    const float inv_k = 1.0f / static_cast<float>(std::max(1, ctx.num_edges));
+    const bool apply_floor = ctx.is_root && root_floor_visits_ > 0;
+    for (int i = 0; i < count; ++i) {
+      const float eff_p =
+          alpha > 0.0f ? (1.0f - alpha) * priors[i] + alpha * inv_k : priors[i];
+      float s = eff_p * mult / (1 + n_started[i]) + utils[i];
+      if (apply_floor && n_started[i] < root_floor_visits_) {
+        s += kFloorBonus;
+      }
+      out_scores[i] = s;
+    }
+  }
+
+  int EstimatedVisitsToChangeBest(
+      float prior, float util, int n_started, float second_best,
+      const ExplorationParentContext& ctx) const override {
+    // Spread floor visits cleanly one at a time so multigather expands every
+    // floored root move without dumping a full batch onto a single unvisited
+    // sacrifice.
+    if (ctx.is_root && n_started < root_floor_visits_) {
+      return 1;
+    }
+    return PuctExploration::EstimatedVisitsToChangeBest(
+        EffectivePrior(prior, ctx), util, n_started, second_best, ctx);
+  }
+
+ private:
+  float DecayAlpha(const ExplorationParentContext& ctx) const {
+    if (policy_decay_ <= 0.0f) return 0.0f;
+    const float n = static_cast<float>(ctx.parent_n);
+    return policy_decay_ * (n / (n + 100.0f));
+  }
+
+  float EffectivePrior(float prior, const ExplorationParentContext& ctx) const {
+    const float alpha = DecayAlpha(ctx);
+    if (alpha <= 0.0f) return prior;
+    const float inv_k = 1.0f / static_cast<float>(std::max(1, ctx.num_edges));
+    return (1.0f - alpha) * prior + alpha * inv_k;
+  }
+
+  int root_floor_visits_;
+  float policy_decay_;
+};
+
+// Uncertainty-scaled Gumbel-Thompson exploration (#1734 comment 2): adds
+// Gumbel(0, 1) noise scaled by prior/visit uncertainty in ScoreEdges so a
+// randomized exploration strategy works directly with multigather batches and
+// can be paired with SoftMinimaxRecalculation (#4).
+class GumbelThompsonExploration : public PuctExploration {
+ public:
+  explicit GumbelThompsonExploration(float gumbel_scale)
+      : gumbel_scale_(std::max(0.0f, gumbel_scale)) {}
+
+  std::string_view GetName() const override { return "gumbel-thompson"; }
+
+  bool UsesPolicyOrderEarlyExit() const override {
+    return gumbel_scale_ <= 0.0f;
+  }
+
+  void ScoreEdges(int count, const float* priors, const float* utils,
+                  const int* n_started, const ExplorationParentContext& ctx,
+                  float* out_scores) const override {
+    const float mult = ctx.puct_mult;
+    if (gumbel_scale_ <= 0.0f) {
+      PuctExploration::ScoreEdges(count, priors, utils, n_started, ctx,
+                                  out_scores);
+      return;
+    }
+    auto& rng = Random::Get();
+    for (int i = 0; i < count; ++i) {
+      const float u = std::clamp(rng.GetFloat(1.0f), 1e-6f, 1.0f - 1e-6f);
+      const float gumbel = -std::log(-std::log(u));
+      const float sigma =
+          gumbel_scale_ / std::sqrt(static_cast<float>(1 + n_started[i]));
+      out_scores[i] =
+          priors[i] * mult / (1 + n_started[i]) + utils[i] + sigma * gumbel;
+    }
+  }
+
+  int EstimatedVisitsToChangeBest(
+      float prior, float util, int n_started, float second_best,
+      const ExplorationParentContext& ctx) const override {
+    if (gumbel_scale_ <= 0.0f) {
+      return PuctExploration::EstimatedVisitsToChangeBest(
+          prior, util, n_started, second_best, ctx);
+    }
+    // Cap batch step modestly so stochastic draws can redistribute within a
+    // minibatch without overshooting a noisy sample.
+    const int puct_est = PuctExploration::EstimatedVisitsToChangeBest(
+        prior, util, n_started, second_best, ctx);
+    return std::min(puct_est, 4);
+  }
+
+ private:
+  float gumbel_scale_;
+};
+
 inline std::unique_ptr<ExplorationPolicy> MakeExplorationPolicy(
-    const std::string& name) {
+    const std::string& name, int root_floor_visits = 16,
+    float policy_decay = 0.0f, float gumbel_scale = 0.15f) {
   if (name == "puct") return std::make_unique<PuctExploration>();
+  if (name == "puct-floor") {
+    return std::make_unique<PuctFloorExploration>(root_floor_visits,
+                                                  policy_decay);
+  }
+  if (name == "gumbel-thompson") {
+    return std::make_unique<GumbelThompsonExploration>(gumbel_scale);
+  }
   throw Exception("Unknown modular exploration policy: " + name);
 }
 

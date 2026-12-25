@@ -176,14 +176,22 @@ Search::Search(const NodeTree& tree, Backend* backend,
           options.Get<float>(kLcbZId),
           options.Get<float>(kPolicyMinProbId))),
       exploration_policy_(MakeExplorationPolicy(
-          options.Get<std::string>(kExplorationId))),
+          options.Get<std::string>(kExplorationId),
+          options.Get<int>(kRootFloorVisitsId),
+          options.Get<float>(kPolicyDecayId),
+          options.Get<float>(kGumbelScaleId))),
       propagation_policy_(MakePropagationPolicy(
           options.Get<std::string>(kPropagationId))),
       recalculation_policy_(MakeRecalculationPolicy(
           options.Get<std::string>(kRecalculationId),
           options.Get<float>(kRecalcTempId),
           static_cast<uint32_t>(options.Get<int>(kRecalcMinVisitsId)),
-          static_cast<uint32_t>(options.Get<int>(kRecalcIntervalId)))) {
+          static_cast<uint32_t>(options.Get<int>(kRecalcIntervalId)))),
+      refine_terminal_(options.Get<bool>(kRefineTerminalId)),
+      mate_proof_mode_(
+          ParseMateProofMode(options.Get<std::string>(kMateProofId))),
+      mate_proof_max_depth_(options.Get<int>(kMateProofMaxDepthId)),
+      mate_proof_max_moves_(options.Get<int>(kMateProofMaxMovesId)) {
   if (params_.GetMaxConcurrentSearchers() != 0) {
     pending_searchers_.store(params_.GetMaxConcurrentSearchers(),
                              std::memory_order_release);
@@ -325,10 +333,8 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
           sign, true, params_.GetWDLMaxS());
     }
     const auto q = edge.GetQ(default_q, draw_score);
-    if (edge.IsTerminal() && wl != 0.0f) {
-      uci_info.mate = std::copysign(
-          std::round(edge.GetM(0.0f)) / 2 + (edge.IsTbTerminal() ? 101 : 1),
-          wl);
+    if (edge.IsTerminal() && !edge.IsTbTerminal() && wl != 0.0f) {
+      uci_info.mate = std::copysign(std::round(edge.GetM(0.0f)) / 2 + 1, wl);
     } else if (score_type == "centipawn_with_drawscore") {
       uci_info.score = 90 * tan(1.5637541897 * q);
     } else if (score_type == "centipawn") {
@@ -1533,8 +1539,13 @@ void SearchWorker::PickNodesToExtendTask(
       // Which we are putting off until after policy is copied so we can create
       // visited policy without having to cache it in the node (allowing the
       // node to stay at 64 bytes).
+      const ExplorationPolicy* exploration =
+          search_->exploration_policy_.get();
+      const bool use_policy_early_exit =
+          exploration->UsesPolicyOrderEarlyExit();
       int max_needed = node->GetNumEdges();
-      if (!is_root_node || root_move_filter.empty()) {
+      if (use_policy_early_exit &&
+          (!is_root_node || root_move_filter.empty())) {
         max_needed = std::min(max_needed, node->GetNStarted() + cur_limit + 2);
       }
       node->CopyPolicy(max_needed, current_pol.data());
@@ -1554,8 +1565,6 @@ void SearchWorker::PickNodesToExtendTask(
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
       }
-      const ExplorationPolicy* exploration =
-          search_->exploration_policy_.get();
       const ExplorationParentContext explore_ctx = exploration->PrepareParent(
           params_, node, is_root_node, draw_score, visited_pol,
           m_evaluator.GetDefaultMUtility());
@@ -1565,7 +1574,20 @@ void SearchWorker::PickNodesToExtendTask(
           current_util[i] = default_util;
         }
       }
-      int cache_filled_idx = -1;
+      // Phase 2: populate edge iterators and score [0, max_needed) in one
+      // batched call (1 virtual dispatch per parent instead of 1 per edge).
+      if (max_needed > 0) {
+        cur_iters[0] = node->Edges();
+        current_nstarted[0] = cur_iters[0].GetNStarted();
+        for (int idx = 1; idx < max_needed; ++idx) {
+          cur_iters[idx] = cur_iters[idx - 1];
+          ++cur_iters[idx];
+          current_nstarted[idx] = cur_iters[idx].GetNStarted();
+        }
+        exploration->ScoreEdges(max_needed, current_pol.data(),
+                                current_util.data(), current_nstarted.data(),
+                                explore_ctx, current_score.data());
+      }
       while (cur_limit > 0) {
         // Perform UCT for current node.
         float best = std::numeric_limits<float>::lowest();
@@ -1575,22 +1597,8 @@ void SearchWorker::PickNodesToExtendTask(
         bool can_exit = false;
         best_edge.Reset();
         for (int idx = 0; idx < max_needed; ++idx) {
-          if (idx > cache_filled_idx) {
-            if (idx == 0) {
-              cur_iters[idx] = node->Edges();
-            } else {
-              cur_iters[idx] = cur_iters[idx - 1];
-              ++cur_iters[idx];
-            }
-            current_nstarted[idx] = cur_iters[idx].GetNStarted();
-          }
-          int nstarted = current_nstarted[idx];
+          const int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
-          if (idx > cache_filled_idx) {
-            current_score[idx] = exploration->ScoreEdge(
-                current_pol[idx], util, nstarted, explore_ctx);
-            cache_filled_idx++;
-          }
           if (is_root_node) {
             // If there's no chance to catch up to the current best node with
             // remaining playouts, don't consider it.
@@ -1623,7 +1631,7 @@ void SearchWorker::PickNodesToExtendTask(
             second_best_edge = cur_iters[idx];
           }
           if (can_exit) break;
-          if (nstarted == 0 && exploration->UsesPolicyOrderEarlyExit()) {
+          if (nstarted == 0 && use_policy_early_exit) {
             // One more loop will get 2 unvisited nodes, which is sufficient to
             // ensure second best is correct. This relies upon the fact that
             // edges are sorted in policy decreasing order.
@@ -1850,6 +1858,25 @@ void SearchWorker::ExtendNode(Node* node, int depth,
         search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
         return;
       }
+    }
+  }
+
+  // Phase 3: expand-time exact forced-mate-in-1 / mate-in-2 proof for
+  // non-root nodes within depth and breadth caps.
+  if (search_->mate_proof_mode_ != MateProofMode::kOff &&
+      node != search_->root_node_ &&
+      depth <= search_->mate_proof_max_depth_ &&
+      static_cast<int>(legal_moves.size()) <= search_->mate_proof_max_moves_) {
+    const int forced_mate_plies =
+        ProveForcedMate(board, legal_moves, search_->mate_proof_mode_);
+    if (forced_mate_plies == 1) {
+      node->MakeTerminal(GameResult::BLACK_WON, 1.0f,
+                         Node::Terminal::EndOfGame);
+      return;
+    } else if (forced_mate_plies == 2) {
+      node->MakeTerminal(GameResult::WHITE_WON, 2.0f,
+                         Node::Terminal::EndOfGame);
+      return;
     }
   }
 
@@ -2117,10 +2144,21 @@ void SearchWorker::DoBackupUpdateSingleNode(
     bool old_update_parent_bounds = update_parent_bounds;
     // If parent already is terminal further adjustment is not required.
     if (p->IsTerminal()) n_to_fix = 0;
-    // Try setting parent bounds except the root or those already terminal.
-    update_parent_bounds =
-        update_parent_bounds && p != search_->root_node_ && !p->IsTerminal() &&
-        MaybeSetBounds(p, m, &n_to_fix, &v_delta, &d_delta, &m_delta);
+    // Try setting parent bounds except the root, or refining already-terminal
+    // interior nodes when Phase 1 (#2521) terminal refinement is enabled.
+    if (update_parent_bounds && p != search_->root_node_) {
+      if (!p->IsTerminal()) {
+        update_parent_bounds =
+            MaybeSetBounds(p, m, &n_to_fix, &v_delta, &d_delta, &m_delta);
+      } else if (search_->refine_terminal_) {
+        update_parent_bounds =
+            MaybeRefineTerminal(p, &n_to_fix, &v_delta, &d_delta, &m_delta);
+      } else {
+        update_parent_bounds = false;
+      }
+    } else {
+      update_parent_bounds = false;
+    }
 
     // Q will be flipped for opponent.
     v = -v;
@@ -2155,70 +2193,13 @@ void SearchWorker::DoBackupUpdateSingleNode(
 bool SearchWorker::MaybeSetBounds(Node* p, float m, int* n_to_fix,
                                   float* v_delta, float* d_delta,
                                   float* m_delta) const {
-  auto losing_m = 0.0f;
-  auto prefer_tb = false;
+  return MaybeSetBoundsModular(p, m, search_->refine_terminal_, n_to_fix,
+                               v_delta, d_delta, m_delta);
+}
 
-  // Determine the maximum (lower, upper) bounds across all children.
-  // (-1,-1) Loss (initial and lowest bounds)
-  // (-1, 0) Can't Win
-  // (-1, 1) Regular node
-  // ( 0, 0) Draw
-  // ( 0, 1) Can't Lose
-  // ( 1, 1) Win (highest bounds)
-  auto lower = GameResult::BLACK_WON;
-  auto upper = GameResult::BLACK_WON;
-  for (const auto& edge : p->Edges()) {
-    const auto [edge_lower, edge_upper] = edge.GetBounds();
-    lower = std::max(edge_lower, lower);
-    upper = std::max(edge_upper, upper);
-
-    // Checkmate is the best, so short-circuit.
-    const auto is_tb = edge.IsTbTerminal();
-    if (edge_lower == GameResult::WHITE_WON && !is_tb) {
-      prefer_tb = false;
-      break;
-    } else if (edge_upper == GameResult::BLACK_WON) {
-      // Track the longest loss.
-      losing_m = std::max(losing_m, edge.GetM(0.0f));
-    }
-    prefer_tb = prefer_tb || is_tb;
-  }
-
-  // The parent's bounds are flipped from the children (-max(U), -max(L))
-  // aggregated as if it was a single child (forced move) of the same bound.
-  //       Loss (-1,-1) -> ( 1, 1) Win
-  //  Can't Win (-1, 0) -> ( 0, 1) Can't Lose
-  //    Regular (-1, 1) -> (-1, 1) Regular
-  //       Draw ( 0, 0) -> ( 0, 0) Draw
-  // Can't Lose ( 0, 1) -> (-1, 0) Can't Win
-  //        Win ( 1, 1) -> (-1,-1) Loss
-
-  // Nothing left to do for ancestors if the parent would be a regular node.
-  if (lower == GameResult::BLACK_WON && upper == GameResult::WHITE_WON) {
-    return false;
-  } else if (lower == upper) {
-    // Search can stop at the parent if the bounds can't change anymore, so make
-    // it terminal preferring shorter wins and longer losses.
-    *n_to_fix = p->GetN();
-    assert(*n_to_fix > 0);
-    float cur_v = p->GetWL();
-    float cur_d = p->GetD();
-    float cur_m = p->GetM();
-    p->MakeTerminal(
-        -upper,
-        (upper == GameResult::BLACK_WON ? std::max(losing_m, m) : m) + 1.0f,
-        prefer_tb ? Node::Terminal::Tablebase : Node::Terminal::EndOfGame);
-    // Negate v_delta because we're calculating for the parent, but immediately
-    // afterwards we'll negate v_delta in case it has come from the child.
-    *v_delta = -(p->GetWL() - cur_v);
-    *d_delta = p->GetD() - cur_d;
-    *m_delta = p->GetM() - cur_m;
-  } else {
-    p->SetBounds(-upper, -lower);
-  }
-
-  // Bounds were set, so indicate we should check the parent too.
-  return true;
+bool SearchWorker::MaybeRefineTerminal(Node* p, int* n_to_fix, float* v_delta,
+                                       float* d_delta, float* m_delta) const {
+  return MaybeRefineTerminalModular(p, n_to_fix, v_delta, d_delta, m_delta);
 }
 
 // 7. Update the Search's status and progress information.

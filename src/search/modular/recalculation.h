@@ -98,6 +98,8 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
 
   bool ShouldRecalculate(const Node* node, int multivisit) const override {
     if (!node || node->IsTerminal() || !node->HasChildren()) return false;
+    const auto [lo, hi] = node->GetBounds();
+    if (lo == hi && lo != GameResult::DRAW) return false;
     const uint32_t n = node->GetN();
     if (n < min_visits_) return false;
     if (interval_ <= 1u) return true;
@@ -109,6 +111,8 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
 
   void Recalculate(Node* node, float draw_score) const override {
     if (!node || node->IsTerminal() || !node->HasChildren()) return;
+    const auto [lo, hi] = node->GetBounds();
+    if (lo == hi && lo != GameResult::DRAW) return;
     const uint32_t node_n = node->GetN();
     if (node_n == 0 ||
         node_n > static_cast<uint32_t>(std::numeric_limits<int>::max())) {

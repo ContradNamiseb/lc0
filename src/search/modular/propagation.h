@@ -27,6 +27,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cassert>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -69,6 +72,168 @@ class IncrementalAveragePropagation : public PropagationPolicy {
     node->AdjustForTerminal(v_delta, d_delta, m_delta, multivisit);
   }
 };
+
+// Phase 1 (PR #2521: 807fd807 + 856fe980):
+// Sets bounds / collapses @p to terminal from its children. When
+// @refine_terminal is true:
+// - Ignores unvisited children (GetN() == 0) whose first visit is still in
+//   ExtendNode on another thread so GetM(0.0f) == 0 cannot corrupt terminal M.
+// - Scans all visited winning children to pick the shortest EndOfGame win
+//   (falling back to shortest Tablebase win) instead of short-circuiting on
+//   the triggering backup's m.
+inline bool MaybeSetBoundsModular(Node* p, float m, bool refine_terminal,
+                                  int* n_to_fix, float* v_delta,
+                                  float* d_delta, float* m_delta) {
+  auto losing_m = 0.0f;
+  auto best_eog_win_m = std::numeric_limits<float>::infinity();
+  auto best_tb_win_m = std::numeric_limits<float>::infinity();
+  auto has_eog_win = false;
+  auto prefer_tb = false;
+
+  auto lower = GameResult::BLACK_WON;
+  auto upper = GameResult::BLACK_WON;
+  for (const auto& edge : p->Edges()) {
+    if (refine_terminal && edge.GetN() == 0) {
+      upper = GameResult::WHITE_WON;
+      continue;
+    }
+    const auto [edge_lower, edge_upper] = edge.GetBounds();
+    lower = std::max(edge_lower, lower);
+    upper = std::max(edge_upper, upper);
+
+    const auto is_tb = edge.IsTbTerminal();
+    if (edge_lower == GameResult::WHITE_WON) {
+      if (!refine_terminal) {
+        if (!is_tb) {
+          prefer_tb = false;
+          break;
+        }
+      } else {
+        if (!is_tb) {
+          has_eog_win = true;
+          best_eog_win_m = std::min(best_eog_win_m, edge.GetM(m));
+        } else {
+          best_tb_win_m = std::min(best_tb_win_m, edge.GetM(m));
+        }
+      }
+    } else if (edge_upper == GameResult::BLACK_WON) {
+      losing_m = std::max(losing_m, edge.GetM(0.0f));
+    }
+    prefer_tb = prefer_tb || is_tb;
+  }
+
+  if (lower == GameResult::BLACK_WON && upper == GameResult::WHITE_WON) {
+    return false;
+  } else if (lower == upper) {
+    *n_to_fix = static_cast<int>(p->GetN());
+    assert(*n_to_fix > 0);
+    const float cur_v = p->GetWL();
+    const float cur_d = p->GetD();
+    const float cur_m = p->GetM();
+    float terminal_m = m;
+    if (refine_terminal) {
+      if (upper == GameResult::WHITE_WON) {
+        prefer_tb = !has_eog_win;
+        terminal_m = has_eog_win ? best_eog_win_m : best_tb_win_m;
+      } else if (upper == GameResult::BLACK_WON) {
+        terminal_m = std::max(losing_m, m);
+      }
+    } else if (upper == GameResult::BLACK_WON) {
+      terminal_m = std::max(losing_m, m);
+    }
+    p->MakeTerminal(
+        -upper, terminal_m + 1.0f,
+        prefer_tb ? Node::Terminal::Tablebase : Node::Terminal::EndOfGame);
+    *v_delta = -(p->GetWL() - cur_v);
+    *d_delta = p->GetD() - cur_d;
+    *m_delta = p->GetM() - cur_m;
+  } else {
+    p->SetBounds(-upper, -lower);
+  }
+  return true;
+}
+
+// Phase 1 (PR #2521: 807fd807 + 856fe980):
+// Refines an already-terminal interior node's moves-left or upgrades
+// Tablebase -> EndOfGame (never downgrading EndOfGame -> Tablebase) when a
+// child proves a strictly better terminal outcome.
+inline bool MaybeRefineTerminalModular(Node* p, int* n_to_fix, float* v_delta,
+                                       float* d_delta, float* m_delta) {
+  if (!p->HasChildren() || p->IsTwoFoldTerminal()) return false;
+
+  const float cur_m = p->GetM();
+  const bool cur_is_tb = p->IsTbTerminal();
+  float new_m = cur_m;
+  Node::Terminal new_type =
+      cur_is_tb ? Node::Terminal::Tablebase : Node::Terminal::EndOfGame;
+  GameResult result = GameResult::DRAW;
+
+  if (p->GetWL() < 0.0f) {
+    // Previous mover lost: p's mover has at least one proven winning child.
+    bool has_eog_win = false;
+    bool has_tb_win = false;
+    float best_eog_m = std::numeric_limits<float>::infinity();
+    float best_tb_m = std::numeric_limits<float>::infinity();
+    for (const auto& edge : p->Edges()) {
+      if (edge.GetN() == 0 || !edge.IsTerminal()) continue;
+      if (edge.GetBounds().first != GameResult::WHITE_WON) continue;
+      if (!edge.IsTbTerminal()) {
+        has_eog_win = true;
+        best_eog_m = std::min(best_eog_m, edge.GetM(0.0f));
+      } else {
+        has_tb_win = true;
+        best_tb_m = std::min(best_tb_m, edge.GetM(0.0f));
+      }
+    }
+    if (has_eog_win) {
+      const float candidate_m = best_eog_m + 1.0f;
+      if (!cur_is_tb && candidate_m >= cur_m) return false;
+      new_m = candidate_m;
+      new_type = Node::Terminal::EndOfGame;
+      result = GameResult::BLACK_WON;
+    } else if (has_tb_win && cur_is_tb) {
+      const float candidate_m = best_tb_m + 1.0f;
+      if (candidate_m >= cur_m) return false;
+      new_m = candidate_m;
+      new_type = Node::Terminal::Tablebase;
+      result = GameResult::BLACK_WON;
+    } else {
+      return false;
+    }
+  } else if (p->GetWL() > 0.0f) {
+    // Previous mover won: every child of p must be a proven loss for p's mover.
+    float losing_m = 0.0f;
+    bool prefer_tb = false;
+    for (const auto& edge : p->Edges()) {
+      if (edge.GetN() == 0 || !edge.IsTerminal() ||
+          edge.GetBounds().second != GameResult::BLACK_WON) {
+        return false;
+      }
+      losing_m = std::max(losing_m, edge.GetM(0.0f));
+      prefer_tb = prefer_tb || edge.IsTbTerminal();
+    }
+    const float candidate_m = losing_m + 1.0f;
+    const bool upgrade_to_eog = cur_is_tb && !prefer_tb;
+    if (!upgrade_to_eog && candidate_m == cur_m) return false;
+    new_m = candidate_m;
+    new_type = (cur_is_tb && prefer_tb) ? Node::Terminal::Tablebase
+                                        : Node::Terminal::EndOfGame;
+    result = GameResult::WHITE_WON;
+  } else {
+    return false;
+  }
+
+  p->MakeTerminal(result, new_m, new_type);
+  const float delta_m = p->GetM() - cur_m;
+  if (delta_m != 0.0f) {
+    *n_to_fix = static_cast<int>(p->GetN());
+    assert(*n_to_fix > 0);
+    *v_delta = 0.0f;
+    *d_delta = 0.0f;
+    *m_delta = delta_m;
+  }
+  return true;
+}
 
 inline std::unique_ptr<PropagationPolicy> MakePropagationPolicy(
     const std::string& name) {
