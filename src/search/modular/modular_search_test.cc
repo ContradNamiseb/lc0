@@ -55,7 +55,8 @@ namespace modular {
 
 struct ModularSearchTestPeer {
   static void Backup(SearchWorker& worker, Node* leaf, float q, float d,
-                     float m, uint16_t depth, int multivisit = 1) {
+                     float m, uint16_t depth, int multivisit = 1,
+                     bool defer_recalc = false) {
     SearchWorker::NodeToProcess ntp =
         SearchWorker::NodeToProcess::Visit(leaf, depth);
     ntp.eval->q = q;
@@ -63,7 +64,37 @@ struct ModularSearchTestPeer {
     ntp.eval->m = m;
     ntp.multivisit = multivisit;
     SharedMutex::Lock lock(worker.search_->nodes_mutex_);
-    worker.DoBackupUpdateSingleNode(ntp);
+    worker.DoBackupUpdateSingleNode(ntp, defer_recalc);
+  }
+
+  static void FlushRecalc(SearchWorker& worker) {
+    SharedMutex::Lock lock(worker.search_->nodes_mutex_);
+    worker.FlushRecalculationCandidates();
+  }
+
+  static EdgeAndNode CurrentBestEdge(const Search& search) {
+    SharedMutex::SharedLock lock(search.nodes_mutex_);
+    return search.current_best_edge_;
+  }
+
+  static IterationStats PopulateStats(Search& search) {
+    IterationStats stats;
+    search.PopulateCommonIterationStats(&stats);
+    return stats;
+  }
+
+  static std::vector<Node*> MultiPick(SearchWorker& worker, Node* parent,
+                                      int collision_limit) {
+    std::vector<SearchWorker::NodeToProcess> receiver;
+    SearchWorker::TaskWorkspace workspace;
+    const std::vector<Move> no_moves;
+    worker.PickNodesToExtendTask(parent, 0, collision_limit, no_moves,
+                                 &receiver, &workspace);
+    std::vector<Node*> picked;
+    for (auto& ntp : receiver) {
+      if (!ntp.IsCollision()) picked.push_back(ntp.node);
+    }
+    return picked;
   }
 
   static void EnsureTwoFoldCorrect(SearchWorker& worker, Node* child,
@@ -609,6 +640,11 @@ TEST(ModularSearchTest, ProveForcedMateIn2RejectsStalemateAndQuietWin) {
 TEST(ModularSearchTest, PuctFloorGuaranteesRootFloorAndPolicyDecay) {
   PuctFloorExploration floor_exp(/*root_floor_visits=*/8, /*policy_decay=*/0.5f);
   EXPECT_FALSE(floor_exp.UsesPolicyOrderEarlyExit());
+  EXPECT_TRUE(floor_exp.UsesBoundAwareHooks());
+
+  auto tree = MakeRootWithMoves({{"e2e4", 0.9f}, {"d2d4", 0.1f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 0.5f, 0.0f, 1.0f, 10);
 
   ExplorationParentContext ctx;
   ctx.is_root = true;
@@ -616,9 +652,20 @@ TEST(ModularSearchTest, PuctFloorGuaranteesRootFloorAndPolicyDecay) {
   ctx.parent_n = 100;
   ctx.num_edges = 4;
 
-  const float floored = floor_exp.ScoreEdge(0.001f, -0.5f, 0, ctx);
-  const float non_floored = floor_exp.ScoreEdge(0.9f, 0.5f, 10, ctx);
+  auto it = root->Edges();
+  EdgeAndNode visited_edge = it;
+  ++it;
+  EdgeAndNode unvisited_edge = it;
+  const float floored =
+      floor_exp.ScoreEdge(0.001f, -0.5f, 0, ctx) +
+      floor_exp.DynamicEdgeBonus(unvisited_edge, /*n_started=*/0, ctx);
+  const float non_floored =
+      floor_exp.ScoreEdge(0.9f, 0.5f, 10, ctx) +
+      floor_exp.DynamicEdgeBonus(visited_edge, /*n_started=*/10, ctx);
   EXPECT_GT(floored, non_floored);
+  // Once 1 visit is in flight on an unvisited edge, collision-free bonus drops.
+  EXPECT_FLOAT_EQ(
+      floor_exp.DynamicEdgeBonus(unvisited_edge, /*n_started=*/1, ctx), 0.0f);
   EXPECT_EQ(floor_exp.EstimatedVisitsToChangeBest(0.001f, -0.5f, 0, 1.0f, ctx),
             1);
 
@@ -627,6 +674,11 @@ TEST(ModularSearchTest, PuctFloorGuaranteesRootFloorAndPolicyDecay) {
   const float decayed_s = floor_exp.ScoreEdge(0.0f, 0.0f, 0, ctx);
   const float plain_s = plain_puct.ScoreEdge(0.0f, 0.0f, 0, ctx);
   EXPECT_GT(decayed_s, plain_s);
+
+  // With policy_decay == 0, interior nodes do not need a full edge scan.
+  PuctFloorExploration no_decay(/*root_floor_visits=*/8, /*policy_decay=*/0.0f);
+  EXPECT_TRUE(no_decay.NeedsFullEdgeScan(root, /*is_root=*/true));
+  EXPECT_FALSE(no_decay.NeedsFullEdgeScan(root, /*is_root=*/false));
 }
 
 // --- Phase 4 (#2522) standalone Node, soft bounds, GHI, shaping, final pick,
@@ -706,7 +758,7 @@ TEST(ModularSearchTest, SeededSoftBoundNotWidenedByLooserPartialBound) {
   Node* root = tree->GetCurrentHead();
   // Seed exact soft TB loss on root; child 0 is a hard draw, child 1 unvisited.
   root->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
-                  /*tb_bound=*/true);
+                  /*tb_bound=*/true, /*tb_seeded=*/true);
   AddVisits(root, 0, 0.0f, 1.0f, 4.0f, 2);
   root->Edges().node()->MakeTerminal(GameResult::DRAW, 4.0f,
                                      Node::Terminal::EndOfGame);
@@ -720,6 +772,7 @@ TEST(ModularSearchTest, SeededSoftBoundNotWidenedByLooserPartialBound) {
   EXPECT_EQ(root->GetBounds(),
             (Node::Bounds{GameResult::BLACK_WON, GameResult::BLACK_WON}));
   EXPECT_TRUE(root->IsTbBound());
+  EXPECT_TRUE(root->IsTbSeeded());
 }
 
 TEST(ModularSearchTest, DisjointDrawOverridesHistoryBlindTbLoss) {
@@ -729,7 +782,7 @@ TEST(ModularSearchTest, DisjointDrawOverridesHistoryBlindTbLoss) {
   // but its only child is a hard EndOfGame draw -> parent is DRAW, disjoint
   // from (WHITE_WON, WHITE_WON), and must collapse to hard DRAW!
   root->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
-                  /*tb_bound=*/true);
+                  /*tb_bound=*/true, /*tb_seeded=*/true);
   AddVisits(root, 0, 0.0f, 1.0f, 2.0f, 2);
   root->Edges().node()->MakeTerminal(GameResult::DRAW, 2.0f,
                                      Node::Terminal::EndOfGame);
@@ -1231,6 +1284,439 @@ TEST(ModularSearchTest, PuctBoundAwareLeaderCommitAndCatchUpExemption) {
   Node* picked = ModularSearchTestPeer::FirstPick(worker, root);
   ASSERT_NE(picked, nullptr);
   EXPECT_EQ(picked->GetParent(), leader);
+}
+
+// --- Audit solidification regression tests (Patches 1-5) ---
+
+TEST(ModularSearchTest, MakeNotTerminalResetsLeafAccumulatorsAndInteriorM) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  Node* leaf = root->Edges().GetOrSpawnNode(root);
+  leaf->MakeTerminal(GameResult::WHITE_WON, 7.0f, Node::Terminal::EndOfGame);
+  leaf->MakeNotTerminal();
+  EXPECT_FALSE(leaf->IsTerminal());
+  EXPECT_EQ(leaf->GetN(), 0u);
+  EXPECT_FLOAT_EQ(leaf->GetWL(), 0.0f);
+  EXPECT_FLOAT_EQ(leaf->GetD(), 0.0f);
+  EXPECT_FLOAT_EQ(leaf->GetM(), 0.0f);
+
+  // Interior node with visited children recomputes wl, d, and m.
+  AddVisits(root, 0, 0.5f, 0.2f, 11.0f, 3);
+  root->MakeTerminal(GameResult::WHITE_WON, 2.0f, Node::Terminal::EndOfGame);
+  root->MakeNotTerminal();
+  EXPECT_EQ(root->GetN(), 4u);
+  // (2.0 + 3 * (11.0 + 1.0)) / 4 = 38 / 4 = 9.5
+  EXPECT_NEAR(root->GetM(), 9.5f, 1e-5f);
+}
+
+TEST(ModularSearchTest, ReleaseChildrenClearsSolidFlagAndFlushesCleanly) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.6f}, {"d2d4", 0.4f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 0.2f, 0.4f, 10.0f, 5);
+  AddVisits(root, 1, 0.1f, 0.5f, 12.0f, 5);
+  ASSERT_TRUE(root->MakeSolid());
+  ASSERT_TRUE(root->IsSolid());
+
+  root->ReleaseChildren();
+  EXPECT_FALSE(root->IsSolid());
+  // Synchronous drain exercises solid_size != 0 deallocation path cleanly.
+  FlushNodeGc();
+}
+
+TEST(ModularSearchTest, PropagatedSoftBoundClearedOnDescendantGhiOverride) {
+  // root -> r_fake (propagated WHITE_WON) -> p1 (propagated BLACK_WON, has
+  // q1 + unvisited q_other) -> q1 (directly TB-seeded WHITE_WON).
+  // When q1 discovers a path-local 3-fold DRAW child while another child is
+  // unvisited, q1 updates to (BLACK_WON, DRAW); p1 and r_fake MUST clear their
+  // stale propagated soft bounds instead of staying frozen as proven root win.
+  NodeTree tree;
+  tree.ResetToPosition(ChessBoard::kStartposFen, {});
+  Node* root = tree.GetCurrentHead();
+  root->CreateEdges({MakeWhiteMove("e2e4")});
+  ASSERT_TRUE(root->TryStartScoreUpdate());
+  root->FinalizeScoreUpdate(0.0f, 0.0f, 20.0f, 1);
+
+  Node* r_fake = root->Edges().GetOrSpawnNode(root);
+  r_fake->CreateEdges({MakeWhiteMove("e7e5")});
+  ASSERT_TRUE(r_fake->TryStartScoreUpdate());
+  r_fake->FinalizeScoreUpdate(0.9f, 0.0f, 18.0f, 1);
+
+  Node* p1 = r_fake->Edges().GetOrSpawnNode(r_fake);
+  p1->CreateEdges({MakeWhiteMove("g1f3"), MakeWhiteMove("b1c3")});
+  ASSERT_TRUE(p1->TryStartScoreUpdate());
+  p1->FinalizeScoreUpdate(-0.9f, 0.0f, 16.0f, 1);
+
+  auto p1_it = p1->Edges();
+  Node* q1 = p1_it.GetOrSpawnNode(p1);
+  q1->CreateEdges({MakeWhiteMove("b8c6"), MakeWhiteMove("g8f6")});
+  q1->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
+                /*tb_bound=*/true, /*tb_seeded=*/true);
+  ASSERT_TRUE(q1->TryStartScoreUpdate());
+  q1->FinalizeScoreUpdate(0.98f, 0.0f, 14.0f, 1);
+
+  int n_to_fix = 0;
+  float v_delta = 0.0f, d_delta = 0.0f, m_delta = 0.0f;
+  ASSERT_TRUE(MaybeSetBoundsModular(p1, 14.0f, /*refine_terminal=*/true,
+                                    /*syzygy_soft_bounds=*/true, &n_to_fix,
+                                    &v_delta, &d_delta, &m_delta));
+  EXPECT_EQ(p1->GetBounds(),
+            (Node::Bounds{GameResult::BLACK_WON, GameResult::BLACK_WON}));
+  EXPECT_FALSE(p1->IsTbSeeded());
+
+  ASSERT_TRUE(MaybeSetBoundsModular(r_fake, 15.0f, /*refine_terminal=*/true,
+                                    /*syzygy_soft_bounds=*/true, &n_to_fix,
+                                    &v_delta, &d_delta, &m_delta));
+  EXPECT_EQ(r_fake->GetBounds(),
+            (Node::Bounds{GameResult::WHITE_WON, GameResult::WHITE_WON}));
+  EXPECT_FALSE(r_fake->IsTbSeeded());
+
+  // Now q1's first child proves a hard path-local 3-fold DRAW while its second
+  // child remains unvisited.
+  Node* b_rep = q1->Edges().GetOrSpawnNode(q1);
+  b_rep->MakeTerminal(GameResult::DRAW, 0.0f, Node::Terminal::EndOfGame);
+  ASSERT_TRUE(b_rep->TryStartScoreUpdate());
+  b_rep->FinalizeScoreUpdate(0.0f, 1.0f, 0.0f, 1);
+
+  EXPECT_TRUE(MaybeSetBoundsModular(q1, 0.0f, /*refine_terminal=*/true,
+                                    /*syzygy_soft_bounds=*/true, &n_to_fix,
+                                    &v_delta, &d_delta, &m_delta));
+  EXPECT_EQ(q1->GetBounds(),
+            (Node::Bounds{GameResult::BLACK_WON, GameResult::DRAW}));
+  EXPECT_FALSE(q1->IsTbSeeded());
+
+  // p1's children are now q1=(BLACK_WON, DRAW) and q_other=unvisited -> clears!
+  EXPECT_TRUE(MaybeSetBoundsModular(p1, 1.0f, /*refine_terminal=*/true,
+                                    /*syzygy_soft_bounds=*/true, &n_to_fix,
+                                    &v_delta, &d_delta, &m_delta));
+  EXPECT_FALSE(p1->HasTightenedBounds());
+
+  // r_fake's only child p1 is now unbounded -> r_fake clears too!
+  EXPECT_TRUE(MaybeSetBoundsModular(r_fake, 2.0f, /*refine_terminal=*/true,
+                                    /*syzygy_soft_bounds=*/true, &n_to_fix,
+                                    &v_delta, &d_delta, &m_delta));
+  EXPECT_FALSE(r_fake->HasTightenedBounds());
+}
+
+TEST(ModularSearchTest, ProveForcedMateIn2RespectsRule50AndRepetitions) {
+  // 1) Opera mate position: Black's only legal move is Nxb8 (a capture ->
+  //    resets rule50 to 0!), so even at rule50 == 99 it IS still forced mate-2!
+  {
+    PositionHistory hist;
+    ChessBoard board;
+    board.SetFromFen("1Q2kb1r/p2n1ppp/4q3/4p1B1/4P3/8/PPP2PPP/2KR4 b k - 99 16");
+    hist.Reset(board, /*rule50_ply=*/99, /*game_ply=*/31);
+    EXPECT_EQ(ProveForcedMate(&hist, board.GenerateLegalMoves(),
+                              MateProofMode::kMateIn2),
+              2);
+    EXPECT_EQ(hist.GetLength(), 1);
+  }
+
+  // 2) Forced mate-in-2 where defender's only legal move is non-zeroing (...Kg8
+  //    in 7k/8/6K1/8/8/8/8/R7 b): at rule50 == 0 White mates with Ra8#; at
+  //    rule50 == 99, ...Kg8 reaches rule50 == 100 DRAW before Ra8#!
+  {
+    PositionHistory hist;
+    ChessBoard board;
+    board.SetFromFen("7k/8/6K1/8/8/8/8/R7 b - - 99 1");
+    const MoveList legal = board.GenerateLegalMoves();
+    ASSERT_EQ(legal.size(), 1u);
+    hist.Reset(board, /*rule50_ply=*/0, /*game_ply=*/1);
+    EXPECT_EQ(ProveForcedMate(&hist, legal, MateProofMode::kMateIn2), 2);
+
+    hist.Reset(board, /*rule50_ply=*/99, /*game_ply=*/1);
+    EXPECT_EQ(ProveForcedMate(&hist, legal, MateProofMode::kMateIn2), 0);
+    EXPECT_EQ(hist.GetLength(), 1);
+  }
+
+  // 3) Immediate mate-in-1 at rule50 == 99 is STILL valid checkmate!
+  {
+    PositionHistory hist;
+    ChessBoard board;
+    board.SetFromFen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 99 1");
+    hist.Reset(board, /*rule50_ply=*/99, /*game_ply=*/0);
+    EXPECT_EQ(ProveForcedMate(&hist, board.GenerateLegalMoves(),
+                              MateProofMode::kMateIn2),
+              1);
+  }
+
+  // 4) 3-fold and tree 2-fold repetition on defender's quiet move preempts
+  //    mate-in-2. Start with Black on g8 (White Kg6, Ra2):
+  //    1...Kh8 2.Ra1 Kg8 3.Ra2 Kh8 4.Ra1 -> Black's only move ...Kg8 repeats!
+  {
+    PositionHistory hist;
+    ChessBoard start;
+    start.SetFromFen("6k1/8/6K1/8/8/8/R7/8 b - - 0 1");
+    hist.Reset(start, /*rule50_ply=*/0, /*game_ply=*/1);
+    auto play = [&](std::string_view uci) {
+      hist.Append(hist.Last().GetBoard().ParseMove(std::string(uci)));
+    };
+    play("g8h8");  // idx 1
+    play("a2a1");  // idx 2
+    play("h8g8");  // idx 3: (Kg8, Ra1, w)
+    play("a1a2");  // idx 4
+    play("g8h8");  // idx 5
+    play("a2a1");  // idx 6: (Kh8, Ra1, b) -> only legal move is h8g8 (cycle=4)
+    const MoveList legal = hist.Last().GetBoard().GenerateLegalMoves();
+    ASSERT_EQ(legal.size(), 1u);
+    // With two_fold_draws=true and depth=6 (>= 4 and >= cycle 4), 2-fold
+    // preempts mate-in-2!
+    EXPECT_EQ(ProveForcedMate(&hist, legal, MateProofMode::kMateIn2,
+                              /*two_fold_draws=*/true, /*depth=*/6),
+              0);
+    // With two_fold_draws=false, 1 repetition is not yet 3-fold -> still mate2.
+    EXPECT_EQ(ProveForcedMate(&hist, legal, MateProofMode::kMateIn2,
+                              /*two_fold_draws=*/false, /*depth=*/6),
+              2);
+    // Add one more cycle so h8g8 hits repetitions == 2 (3-fold draw!).
+    play("h8g8");  // idx 7: (Kg8, Ra1, w) repetitions=1
+    play("a1a2");  // idx 8
+    play("g8h8");  // idx 9
+    play("a2a1");  // idx 10
+    EXPECT_EQ(ProveForcedMate(&hist, hist.Last().GetBoard().GenerateLegalMoves(),
+                              MateProofMode::kMateIn2,
+                              /*two_fold_draws=*/false, /*depth=*/10),
+              0);
+  }
+}
+
+TEST(ModularSearchTest, PuctBoundAwareImmatureSoftWinExemptFromCatchUpNoCrash) {
+  // Reproducer for P0-1: Move A is current_best_edge_ with N=2500 >= cap(2000),
+  // Move B just discovered a soft TB win on N=1 (< kFinalSoftMMinVisits=2),
+  // remaining_playouts=10 < 2500 - 1. Previously Move A was skipped by
+  // ShouldSkipEdge and Move B was skipped by smart pruning, leaving best_idx=-1.
+  NodeTree tree;
+  tree.ResetToPosition(ChessBoard::kStartposFen, {});
+  Node* root = tree.GetCurrentHead();
+  root->CreateEdges({MakeWhiteMove("e2e4"), MakeWhiteMove("d2d4")});
+  auto pit = root->Edges();
+  pit.edge()->SetP(0.9f);
+  ++pit;
+  pit.edge()->SetP(0.1f);
+  root->SortEdges();
+  for (int i = 0; i < 2502; ++i) {
+    ASSERT_TRUE(root->TryStartScoreUpdate());
+    root->FinalizeScoreUpdate(0.0f, 0.0f, 15.0f, 1);
+  }
+
+  auto rit = root->Edges();
+  EdgeAndNode rival_edge = rit;
+  Node* rival = rit.GetOrSpawnNode(root);
+  rival->CreateEdges({MakeWhiteMove("e7e5")});
+  for (int i = 0; i < 2500; ++i) {
+    ASSERT_TRUE(rival->TryStartScoreUpdate());
+    rival->FinalizeScoreUpdate(0.90f, 0.0f, 14.0f, 1);
+  }
+  ++rit;
+  Node* immature_soft = rit.GetOrSpawnNode(root);
+  immature_soft->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
+                           /*tb_bound=*/true, /*tb_seeded=*/true);
+  immature_soft->CreateEdges({MakeWhiteMove("e7e5")});
+  ASSERT_TRUE(immature_soft->TryStartScoreUpdate());
+  immature_soft->FinalizeScoreUpdate(0.98f, 0.0f, 8.0f, 1);
+  ASSERT_EQ(immature_soft->GetN(), 1u);
+
+  DummyBackend backend;
+  ModularOptions opts;
+  opts.Mutable()->Set<bool>(kSyzygySoftBoundsId, true);
+  opts.Mutable()->Set<std::string>(kExplorationId, "puct-bound-aware");
+  Search search(tree, &backend, std::make_unique<NullUciResponder>(), {},
+                std::chrono::steady_clock::now(),
+                std::make_unique<ChainedSearchStopper>(), false, false,
+                opts.Get(), nullptr);
+  SearchWorker worker(&search, search.GetParams());
+
+  ModularSearchTestPeer::SetCurrentBestAndRemainingPlayouts(
+      search, worker, EdgeAndNode(rival_edge.edge(), rival),
+      /*remaining_playouts=*/10);
+  Node* picked = ModularSearchTestPeer::FirstPick(worker, root);
+  ASSERT_NE(picked, nullptr);
+  EXPECT_EQ(picked->GetParent(), immature_soft);
+
+  // Also verify PopulateCommonIterationStats suppresses visit-gap SmartPruning
+  // while soft TB win trails unproven visit leader.
+  IterationStats stats = ModularSearchTestPeer::PopulateStats(search);
+  EXPECT_FALSE(stats.allow_visit_smart_pruning);
+}
+
+TEST(ModularSearchTest, PuctBoundAwareRootFloorScalesWithBudgetAndGating) {
+  auto tree = MakeRootWithMoves(
+      {{"e2e4", 0.4f}, {"d2d4", 0.3f}, {"c2c4", 0.2f}, {"g1f3", 0.1f}});
+  Node* root = tree->GetCurrentHead();
+  for (int i = 0; i < 60; ++i) {
+    ASSERT_TRUE(root->TryStartScoreUpdate());
+    root->FinalizeScoreUpdate(0.0f, 0.0f, 20.0f, 1);
+  }
+
+  DummyBackend backend;
+  ModularOptions opts;
+  SearchParams params(opts.Get());
+  PuctBoundAwareExploration exp;
+
+  // When gated off (e.g., 32-piece middlegame with Syzygy loaded), floor is 0.
+  auto ctx_gated = exp.PrepareParent(params, root, /*is_root=*/true, 0.0f, 0.0f,
+                                     0.0f, nullptr,
+                                     /*allow_bound_root_floor=*/false);
+  EXPECT_EQ(ctx_gated.effective_root_floor_visits, 0u);
+
+  // When enabled at N=61 with 4 edges, floor caps at 61 / (2 * 4) = 7 (< 256).
+  auto ctx_low_n = exp.PrepareParent(params, root, /*is_root=*/true, 0.0f, 0.0f,
+                                     0.0f, nullptr,
+                                     /*allow_bound_root_floor=*/true);
+  EXPECT_EQ(ctx_low_n.effective_root_floor_visits, 7u);
+}
+
+TEST(ModularSearchTest, PuctFloorMultigatherExpandsDistinctRootChildren) {
+  auto tree = MakeRootWithMoves(
+      {{"e2e4", 0.70f}, {"d2d4", 0.15f}, {"c2c4", 0.10f}, {"g1f3", 0.05f}});
+  Node* root = tree->GetCurrentHead();
+
+  DummyBackend backend;
+  ModularOptions opts;
+  opts.Mutable()->Set<std::string>(kExplorationId, "puct-floor");
+  opts.Mutable()->Set<int>(kRootFloorVisitsId, 8);
+  Search search(*tree, &backend, std::make_unique<NullUciResponder>(), {},
+                std::chrono::steady_clock::now(),
+                std::make_unique<ChainedSearchStopper>(), false, false,
+                opts.Get(), nullptr);
+  SearchWorker worker(&search, search.GetParams());
+
+  // With collision_limit = 4, all 4 distinct unexpanded root children must be
+  // picked in a single multigather pass instead of colliding on edge 0.
+  auto picked = ModularSearchTestPeer::MultiPick(worker, root, 4);
+  ASSERT_EQ(picked.size(), 4u);
+  for (size_t i = 0; i < picked.size(); ++i) {
+    EXPECT_EQ(picked[i]->GetParent(), root);
+    for (size_t j = i + 1; j < picked.size(); ++j) {
+      EXPECT_NE(picked[i], picked[j]);
+    }
+  }
+}
+
+TEST(ModularSearchTest, LcbUpdatesBestEdgeWithFewerVisitsAndDisablesPruning) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.6f}, {"d2d4", 0.4f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, 0.05f, 0.0f, 15.0f, 80);
+  AddVisits(root, 1, 0.85f, 0.0f, 15.0f, 49);
+  auto it = root->Edges();
+  EdgeAndNode edge_a = it;
+  ++it;
+  Node* node_b = it.node();
+
+  DummyBackend backend;
+  ModularOptions opts;
+  opts.Mutable()->Set<std::string>(kMoveSelectorId, "lcb");
+  opts.Mutable()->Set<float>(kLcbZId, 2.0f);
+  Search search(*tree, &backend, std::make_unique<NullUciResponder>(), {},
+                std::chrono::steady_clock::now(),
+                std::make_unique<ChainedSearchStopper>(), false, false,
+                opts.Get(), nullptr);
+  SearchWorker worker(&search, search.GetParams());
+
+  // Seed stale current_best_edge_ on higher-visit lower-Q edge A (N=80).
+  ModularSearchTestPeer::SetCurrentBestAndRemainingPlayouts(
+      search, worker, edge_a, /*remaining_playouts=*/5);
+
+  // Backup 1 visit to lower-visit higher-LCB node B (N=50 < 80):
+  // LCB(B) = 0.85 - 2/sqrt(50) = +0.567 >> LCB(A) = 0.05 - 2/sqrt(80) = -0.174.
+  ASSERT_TRUE(node_b->TryStartScoreUpdate());
+  ASSERT_TRUE(root->TryStartScoreUpdate());
+  ModularSearchTestPeer::Backup(worker, node_b, 0.85f, 0.0f, 15.0f,
+                                /*depth=*/2);
+  EXPECT_EQ(ModularSearchTestPeer::CurrentBestEdge(search).node(), node_b);
+
+  IterationStats stats = ModularSearchTestPeer::PopulateStats(search);
+  EXPECT_FALSE(stats.allow_visit_smart_pruning);
+}
+
+TEST(ModularSearchTest, SelectWithTemperatureZeroSumFallsBackDeterministically) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.6f}, {"d2d4", 0.4f}});
+  Node* root = tree->GetCurrentHead();
+  AddVisits(root, 0, -1.0f, 0.0f, 3.0f, 2);
+  AddVisits(root, 1, -1.0f, 0.0f, 9.0f, 2);
+  int idx = 0;
+  for (auto& edge : root->Edges()) {
+    // MakeTerminal(BLACK_WON) zeroes edge prior P = 0.0f.
+    edge.node()->MakeTerminal(GameResult::BLACK_WON, idx == 0 ? 3.0f : 9.0f,
+                              Node::Terminal::EndOfGame);
+    ++idx;
+  }
+
+  VisitsMoveSelector selector;
+  // 1) Negative visit_offset forces max_n == 0 and SetP(0.0f) -> GetP() ==
+  //    2^-31; at temperature = 0.1f, pow(2^-31, 10) underflows to 0.0f ->
+  //    sum == 0.0f -> must fall back deterministically (longest loss: d2d4).
+  EdgeAndNode chosen = selector.SelectRootMove(
+      root, /*temperature=*/0.1f, /*fpu=*/0.0f, /*draw_score=*/0.0f,
+      /*visit_offset=*/-10.0f, /*winpct_cutoff=*/100.0f, {});
+  ASSERT_TRUE(static_cast<bool>(chosen));
+  EXPECT_EQ(chosen.GetMove().ToString(false), "d2d4");
+
+  // 2) Negative draw_score with winpct_cutoff == 0.0f filters all moves below
+  //    min_eval (-1.0f) -> cumulative_sums empty -> deterministic fallback.
+  auto tree2 = MakeRootWithMoves({{"e2e4", 0.6f}, {"d2d4", 0.4f}});
+  Node* root2 = tree2->GetCurrentHead();
+  AddVisits(root2, 0, -0.5f, 0.6f, 10.0f, 3);
+  AddVisits(root2, 1, -0.5f, 0.6f, 10.0f, 5);
+  EdgeAndNode chosen2 = selector.SelectRootMove(
+      root2, /*temperature=*/1.0f, /*fpu=*/0.0f, /*draw_score=*/-1.0f,
+      /*visit_offset=*/-10.0f, /*winpct_cutoff=*/0.0f, {});
+  ASSERT_TRUE(static_cast<bool>(chosen2));
+  EXPECT_EQ(chosen2.GetMove().ToString(false), "d2d4");
+}
+
+TEST(ModularSearchTest, SoftMinimaxBackupDrawScoreParityAndBottomUpBatchSync) {
+  // Verify P0-3 (1-based cur_depth parity for DrawScore != 0) and P1-1
+  // (batch-deferred bottom-up recalculation updates child then parent).
+  NodeTree tree;
+  tree.ResetToPosition(ChessBoard::kStartposFen, {});  // White to move (even).
+  Node* root = tree.GetCurrentHead();
+  root->CreateEdges({MakeWhiteMove("e2e4"), MakeWhiteMove("d2d4")});
+  ASSERT_TRUE(root->TryStartScoreUpdate());
+  root->FinalizeScoreUpdate(0.0f, 0.0f, 20.0f, 1);
+
+  // Child 0 (e2e4): WL=0.0, D=1.0 (pure draw).
+  // Child 1 (d2d4): WL=0.1, D=0.0 (slight advantage).
+  // With DrawScore = +0.5 (White's perspective):
+  //   GetDrawScore(false) at root (White to move, even) == -0.5!
+  //   Wait: Search::GetDrawScore(is_odd_depth) returns
+  //   (is_odd_depth == IsBlackToMove() ? DrawScore : -DrawScore).
+  //   For White to move (IsBlackToMove == false):
+  //     even depth (root, is_odd_depth=false): +DrawScore = +0.5!
+  //     odd depth (child, is_odd_depth=true):  -DrawScore = -0.5!
+  // So at root with DrawScore = +0.5, Child 0 has Q = 0.0 + 0.5*1.0 = +0.5 >
+  // Child 1's Q = 0.1 -> root should prefer Child 0 (D -> 1.0)!
+  // Previously (inverted parity), root used -0.5 and preferred Child 1 (D -> 0)!
+  AddVisits(root, 0, 0.0f, 1.0f, 20.0f, 60);
+  AddVisits(root, 1, 0.1f, 0.0f, 20.0f, 59);
+  root->IncrementNInFlight(119);
+  root->FinalizeScoreUpdate(-0.05f, 0.5f, 21.0f, 119);
+
+  auto it = root->Edges();
+  ++it;
+  Node* child1 = it.node();
+
+  DummyBackend backend;
+  ModularOptions opts;
+  opts.Mutable()->Set<std::string>(kRecalculationId, "soft-minimax");
+  opts.Mutable()->Set<float>(kRecalcTempId, 0.02f);
+  opts.Mutable()->Set<int>(kRecalcMinVisitsId, 10);
+  opts.Mutable()->Set<int>(kRecalcIntervalId, 1);
+  opts.Mutable()->Set<float>(BaseSearchParams::kDrawScoreId, 0.5f);
+  Search search(tree, &backend, std::make_unique<NullUciResponder>(), {},
+                std::chrono::steady_clock::now(),
+                std::make_unique<ChainedSearchStopper>(), false, false,
+                opts.Get(), nullptr);
+  SearchWorker worker(&search, search.GetParams());
+
+  ASSERT_TRUE(child1->TryStartScoreUpdate());
+  ASSERT_TRUE(root->TryStartScoreUpdate());
+  ModularSearchTestPeer::Backup(worker, child1, 0.1f, 0.0f, 20.0f,
+                                /*depth=*/2, /*multivisit=*/1,
+                                /*defer_recalc=*/true);
+  ModularSearchTestPeer::FlushRecalc(worker);
+  // Root must have selected draw child (D ~= 1.0, WL ~= 0.0) using +0.5!
+  EXPECT_NEAR(root->GetD(), 1.0f, 1e-3f);
+  EXPECT_NEAR(root->GetWL(), 0.0f, 1e-3f);
 }
 
 }  // namespace

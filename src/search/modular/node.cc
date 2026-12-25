@@ -70,11 +70,17 @@ class NodeGarbageCollector {
     }
     stop_signal_.notify_one();
     gc_thread_.join();
+    // Drain any remaining subtrees (especially solid child arrays allocated via
+    // std::allocator<Node>::allocate(solid_size)) so ~vector<unique_ptr<Node>>
+    // never invokes scalar delete on a multi-element solid array.
+    DrainQueue(/*check_stop=*/false);
   }
 
+  void Flush() { DrainQueue(/*check_stop=*/false); }
+
  private:
-  void GarbageCollect() {
-    while (!stop_.load()) {
+  void DrainQueue(bool check_stop) {
+    while (!check_stop || !stop_.load()) {
       std::unique_ptr<Node> node_to_gc;
       size_t solid_size = 0;
       {
@@ -94,6 +100,8 @@ class NodeGarbageCollector {
       }
     }
   }
+
+  void GarbageCollect() { DrainQueue(/*check_stop=*/true); }
 
   void Worker() {
     while (true) {
@@ -215,7 +223,7 @@ std::string Node::DebugString() const {
       << " Edges:" << static_cast<int>(num_edges_)
       << " Bounds:" << static_cast<int>(lower_bound_) - 2 << ","
       << static_cast<int>(upper_bound_) - 2 << " Solid:" << solid_children_
-      << " TbBound:" << tb_bound_;
+      << " TbBound:" << IsTbBound() << " TbSeeded:" << IsTbSeeded();
   return oss.str();
 }
 
@@ -266,7 +274,8 @@ void Node::SortEdges() {
 
 void Node::MakeTerminal(GameResult result, float plies_left, Terminal type) {
   if (type != Terminal::TwoFold) {
-    SetBounds(result, result, type == Terminal::Tablebase);
+    SetBounds(result, result, type == Terminal::Tablebase,
+              /*tb_seeded=*/false);
   }
   terminal_type_ = type;
   m_ = plies_left;
@@ -287,7 +296,7 @@ void Node::MakeNotTerminal() {
   terminal_type_ = Terminal::NonTerminal;
   lower_bound_ = GameResult::BLACK_WON;
   upper_bound_ = GameResult::WHITE_WON;
-  tb_bound_ = false;
+  tb_flags_ = 0;
   n_ = 0;
 
   if (edges_) {
@@ -298,18 +307,26 @@ void Node::MakeNotTerminal() {
         n_ += n;
         wl_ += -child.GetWL(0.0f) * n;
         d_ += child.GetD(0.0f) * n;
+        m_ += (child.GetM(0.0f) + 1.0f) * n;
       }
     }
 
     wl_ /= n_;
     d_ /= n_;
+    m_ /= n_;
+  } else {
+    wl_ = 0.0;
+    d_ = 0.0f;
+    m_ = 0.0f;
   }
 }
 
-void Node::SetBounds(GameResult lower, GameResult upper, bool tb_bound) {
+void Node::SetBounds(GameResult lower, GameResult upper, bool tb_bound,
+                     bool tb_seeded) {
   lower_bound_ = lower;
   upper_bound_ = upper;
-  tb_bound_ = tb_bound;
+  tb_flags_ =
+      (tb_bound ? kTbBoundFlag : 0) | (tb_seeded ? kTbSeededFlag : 0);
 }
 
 bool Node::TryStartScoreUpdate() {
@@ -367,6 +384,7 @@ void Node::UpdateChildrenParents() {
 
 void Node::ReleaseChildren() {
   GetNodeGc().AddToGcQueue(std::move(child_), solid_children_ ? num_edges_ : 0);
+  solid_children_ = false;
 }
 
 void Node::ReleaseChildrenExceptOne(Node* node_to_save) {
@@ -487,6 +505,8 @@ void NodeTree::DeallocateTree() {
   gamebegin_node_ = nullptr;
   current_head_ = nullptr;
 }
+
+void FlushNodeGc() { GetNodeGc().Flush(); }
 
 }  // namespace modular
 }  // namespace lczero

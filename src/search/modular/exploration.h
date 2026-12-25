@@ -84,6 +84,7 @@ struct ExplorationParentContext {
   bool has_proven_soft_win = false;
   bool has_leader = false;
   bool expand_soft_children = false;
+  uint32_t effective_root_floor_visits = 0;
   Move leader_move;
 };
 
@@ -116,14 +117,21 @@ class ExplorationPolicy {
     return UsesPolicyOrderEarlyExit();
   }
 
-  // Fast flag allowing PickNodesToExtendTask to skip per-edge bound hooks
+  // Whether PickNodesToExtendTask must copy/scan all edges of @node instead of
+  // capping to node->GetNStarted() + cur_limit + 2.
+  virtual bool NeedsFullEdgeScan(const Node* /*node*/, bool /*is_root*/) const {
+    return !UsesPolicyOrderEarlyExit();
+  }
+
+  // Fast flag allowing PickNodesToExtendTask to skip per-edge dynamic hooks
   // completely for standard policies.
   virtual bool UsesBoundAwareHooks() const { return false; }
 
   virtual ExplorationParentContext PrepareParent(
       const SearchParams& params, const Node* node, bool is_root,
       float draw_score, float visited_pol, float default_m_utility,
-      const MoveList* root_move_filter = nullptr) const = 0;
+      const MoveList* root_move_filter = nullptr,
+      bool allow_bound_root_floor = true) const = 0;
 
   virtual float DefaultUtility(const ExplorationParentContext& ctx) const {
     return ctx.fpu + ctx.default_m_utility;
@@ -143,9 +151,18 @@ class ExplorationPolicy {
     return false;
   }
 
-  // Optional dynamic score bonus evaluated inside the selection loop using
-  // live @n_started vs completed GetN() (e.g., leader commit, deep floor,
-  // collision-free root breadth floor).
+  // Optional sustained score bonus that remains constant as @n_started grows
+  // within a multigather batch (e.g., leader commit). Included in
+  // best_without_u so EstimatedVisitsToChangeBest can jump in a single step.
+  virtual float SustainedEdgeBonus(
+      const EdgeAndNode& /*edge*/,
+      const ExplorationParentContext& /*ctx*/) const {
+    return 0.0f;
+  }
+
+  // Optional transient dynamic score bonus evaluated inside the selection loop
+  // using live @n_started vs completed GetN() (e.g., deep floor, collision-free
+  // root breadth floor).
   virtual float DynamicEdgeBonus(
       const EdgeAndNode& /*edge*/, int /*n_started*/,
       const ExplorationParentContext& /*ctx*/) const {
@@ -189,7 +206,8 @@ class PuctExploration : public ExplorationPolicy {
   ExplorationParentContext PrepareParent(
       const SearchParams& params, const Node* node, bool is_root,
       float draw_score, float visited_pol, float default_m_utility,
-      const MoveList* /*root_move_filter*/ = nullptr) const override {
+      const MoveList* /*root_move_filter*/ = nullptr,
+      bool /*allow_bound_root_floor*/ = true) const override {
     ExplorationParentContext ctx;
     ctx.is_root = is_root;
     ctx.draw_score = draw_score;
@@ -252,14 +270,16 @@ class PuctFloorExploration : public PuctExploration {
     return !ctx.is_root || root_floor_visits_ == 0;
   }
 
+  bool NeedsFullEdgeScan(const Node* /*node*/, bool is_root) const override {
+    return policy_decay_ > 0.0f || (is_root && root_floor_visits_ > 0);
+  }
+
+  bool UsesBoundAwareHooks() const override { return root_floor_visits_ > 0; }
+
   float ScoreEdge(float prior, float util, int n_started,
                   const ExplorationParentContext& ctx) const override {
     const float eff_prior = EffectivePrior(prior, ctx);
-    float score = eff_prior * ctx.puct_mult / (1 + n_started) + util;
-    if (ctx.is_root && n_started < root_floor_visits_) {
-      score += kFloorBonus;
-    }
-    return score;
+    return eff_prior * ctx.puct_mult / (1 + n_started) + util;
   }
 
   void ScoreEdges(int count, const float* priors, const float* utils,
@@ -268,16 +288,23 @@ class PuctFloorExploration : public PuctExploration {
     const float mult = ctx.puct_mult;
     const float alpha = DecayAlpha(ctx);
     const float inv_k = 1.0f / static_cast<float>(std::max(1, ctx.num_edges));
-    const bool apply_floor = ctx.is_root && root_floor_visits_ > 0;
     for (int i = 0; i < count; ++i) {
       const float eff_p =
           alpha > 0.0f ? (1.0f - alpha) * priors[i] + alpha * inv_k : priors[i];
-      float s = eff_p * mult / (1 + n_started[i]) + utils[i];
-      if (apply_floor && n_started[i] < root_floor_visits_) {
-        s += kFloorBonus;
-      }
-      out_scores[i] = s;
+      out_scores[i] = eff_p * mult / (1 + n_started[i]) + utils[i];
     }
+  }
+
+  float DynamicEdgeBonus(const EdgeAndNode& edge, int n_started,
+                         const ExplorationParentContext& ctx) const override {
+    if (ctx.is_root && root_floor_visits_ > 0) {
+      const uint32_t completed_n = edge.GetN();
+      if (completed_n < static_cast<uint32_t>(root_floor_visits_) &&
+          n_started == static_cast<int>(completed_n)) {
+        return kFloorBonus;
+      }
+    }
+    return 0.0f;
   }
 
   int EstimatedVisitsToChangeBest(
@@ -339,19 +366,33 @@ class PuctBoundAwareExploration : public PuctExploration {
     return !ctx.is_root && !ctx.expand_soft_children;
   }
 
+  bool NeedsFullEdgeScan(const Node* node, bool is_root) const override {
+    return is_root || (config_.deep_floor_visits > 0 && IsExactSoftTbNode(node));
+  }
+
   bool UsesBoundAwareHooks() const override { return true; }
 
   ExplorationParentContext PrepareParent(
       const SearchParams& params, const Node* node, bool is_root,
       float draw_score, float visited_pol, float default_m_utility,
-      const MoveList* root_move_filter = nullptr) const override {
+      const MoveList* root_move_filter = nullptr,
+      bool allow_bound_root_floor = true) const override {
     ExplorationParentContext ctx = PuctExploration::PrepareParent(
         params, node, is_root, draw_score, visited_pol, default_m_utility,
-        root_move_filter);
+        root_move_filter, allow_bound_root_floor);
     ctx.expand_soft_children =
         config_.deep_floor_visits > 0 && IsExactSoftTbNode(node);
 
     if (is_root) {
+      if (allow_bound_root_floor && config_.root_floor_visits > 0) {
+        // Reserve at least half of root playouts for PUCT best-line deepening
+        // in low-budget searches while reaching full root_floor_visits on
+        // deeper searches.
+        const uint32_t budget_cap = std::max<uint32_t>(
+            1u, ctx.parent_n / (2u * static_cast<uint32_t>(ctx.num_edges)));
+        ctx.effective_root_floor_visits =
+            std::min(config_.root_floor_visits, budget_cap);
+      }
       float best_m = std::numeric_limits<float>::infinity();
       for (const auto& edge : node->Edges()) {
         if (root_move_filter != nullptr && !root_move_filter->empty() &&
@@ -398,21 +439,27 @@ class PuctBoundAwareExploration : public PuctExploration {
            n_started == static_cast<int>(completed_n);
   }
 
+  float SustainedEdgeBonus(
+      const EdgeAndNode& edge,
+      const ExplorationParentContext& ctx) const override {
+    if (ctx.is_root && ctx.has_leader && config_.leader_commit_bonus > 0.0f &&
+        edge.GetMove() == ctx.leader_move) {
+      return config_.leader_commit_bonus;
+    }
+    return 0.0f;
+  }
+
   float DynamicEdgeBonus(const EdgeAndNode& edge, int n_started,
                          const ExplorationParentContext& ctx) const override {
     float bonus = 0.0f;
-    if (ctx.is_root && ctx.has_leader && config_.leader_commit_bonus > 0.0f &&
-        edge.GetMove() == ctx.leader_move) {
-      bonus += config_.leader_commit_bonus;
-    }
     const uint32_t completed_n = edge.GetN();
     if (ctx.expand_soft_children &&
         completed_n < config_.deep_floor_visits &&
         n_started == static_cast<int>(completed_n)) {
       bonus += kFloorBonus;
     }
-    if (ctx.is_root && config_.root_floor_visits > 0 &&
-        completed_n < config_.root_floor_visits &&
+    if (ctx.is_root && ctx.effective_root_floor_visits > 0 &&
+        completed_n < ctx.effective_root_floor_visits &&
         n_started == static_cast<int>(completed_n)) {
       bonus += kFloorBonus;
     }
@@ -421,7 +468,12 @@ class PuctBoundAwareExploration : public PuctExploration {
 
   bool IsCatchUpExempt(const EdgeAndNode& edge,
                        const ExplorationParentContext& ctx) const override {
-    return ctx.is_root && ctx.has_leader && edge.GetMove() == ctx.leader_move;
+    if (!ctx.is_root) return false;
+    if (ctx.has_leader && edge.GetMove() == ctx.leader_move) return true;
+    // Exempt all soft-proven wins (including immature N == 1 soft wins) so
+    // smart-pruning catch-up never starves them or combines with ShouldSkipEdge
+    // to skip every root edge.
+    return IsSoftTbProvenWin(edge);
   }
 
   int EstimatedVisitsToChangeBest(
@@ -430,8 +482,8 @@ class PuctBoundAwareExploration : public PuctExploration {
     // Spread floor visits one at a time so multigather expands every floored
     // edge cleanly without dumping a batch into collisions on an unvisited
     // leaf.
-    if (ctx.is_root && config_.root_floor_visits > 0 &&
-        n_started < static_cast<int>(config_.root_floor_visits)) {
+    if (ctx.is_root && ctx.effective_root_floor_visits > 0 &&
+        n_started < static_cast<int>(ctx.effective_root_floor_visits)) {
       return 1;
     }
     if (ctx.expand_soft_children &&

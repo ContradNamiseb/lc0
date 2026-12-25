@@ -142,6 +142,14 @@ class Search {
   // Depth of a root node is 0 (even number).
   float GetDrawScore(bool is_odd_depth) const;
 
+  // Returns whether bound-aware root breadth floor should be active at root.
+  bool IsBoundRootFloorAllowed() const {
+    if (!syzygy_tb_ || syzygy_tb_->max_cardinality() <= 0) return true;
+    return root_piece_count_ <= syzygy_tb_->max_cardinality() + 2 ||
+           tb_hits_.load(std::memory_order_relaxed) > 0 ||
+           root_node_->HasTightenedBounds();
+  }
+
   // Ensure that all shared collisions are cancelled and clear them out.
   void CancelSharedCollisions();
 
@@ -178,7 +186,8 @@ class Search {
   const SearchParams params_;
   const MoveList searchmoves_;
   const std::chrono::steady_clock::time_point start_time_;
-  int64_t initial_visits_;
+  std::atomic<int64_t> initial_visits_;
+  const int root_piece_count_;
   // root_is_in_dtz_ must be initialized before root_move_filter_.
   bool root_is_in_dtz_ = false;
   // tb_hits_ must be initialized before root_move_filter_.
@@ -424,7 +433,9 @@ class SearchWorker {
 
   NodeToProcess PickNodeToExtend(int collision_limit);
   int PrefetchIntoCache(Node* node, int budget, bool is_odd_depth);
-  void DoBackupUpdateSingleNode(const NodeToProcess& node_to_process);
+  void DoBackupUpdateSingleNode(const NodeToProcess& node_to_process,
+                                bool defer_recalc = false);
+  void FlushRecalculationCandidates();
   // Returns whether a node's bounds were set based on its children.
   bool MaybeSetBounds(Node* p, float m, int* n_to_fix, float* v_delta,
                       float* d_delta, float* m_delta) const;
@@ -476,6 +487,9 @@ class SearchWorker {
   std::vector<std::thread> task_threads_;
   std::vector<TaskWorkspace> task_workspaces_;
   TaskWorkspace main_workspace_;
+  // Batch-deduplicated (1-based depth, Node*) candidates for bottom-up
+  // recalculation, flushed before MakeSolid() and at batch end.
+  std::vector<std::pair<int, Node*>> recalc_candidates_;
   bool exiting_ = false;
   friend struct ModularSearchTestPeer;
 };

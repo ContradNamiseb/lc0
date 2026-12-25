@@ -51,6 +51,11 @@ class MoveSelector {
 
   virtual std::string_view GetName() const = 0;
 
+  // Whether non-terminal root ordering is monotonic in visit count N (required
+  // for visit-difference smart pruning and visit-gated current_best_edge_
+  // updates).
+  virtual bool OrdersByVisitCount() const { return false; }
+
   // Returns up to @count ordered child edges of @parent. Used for live PV,
   // verbosemovestats, ponder move selection, and best-child queries.
   virtual std::vector<EdgeAndNode> OrderChildren(
@@ -103,9 +108,13 @@ class MoveSelector {
             }
           }
           if (a_tier >= 1) {
-            if (a_tier == 1 && IsFinalSoftMReady(a) && IsFinalSoftMReady(b) &&
-                a.GetM(0.0f) != b.GetM(0.0f)) {
-              return a.GetM(0.0f) < b.GetM(0.0f);
+            if (a_tier == 1) {
+              const bool a_ready = IsFinalSoftMReady(a);
+              const bool b_ready = IsFinalSoftMReady(b);
+              if (a_ready != b_ready) return a_ready;
+              if (a_ready && a.GetM(0.0f) != b.GetM(0.0f)) {
+                return a.GetM(0.0f) < b.GetM(0.0f);
+              }
             }
             if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
             const float a_q = a.GetQ(0.0f, draw_score);
@@ -228,10 +237,10 @@ class MoveSelector {
     return edges;
   }
 
-  static EdgeAndNode SelectWithTemperature(
+  EdgeAndNode SelectWithTemperature(
       Node* root, float temperature, float fpu, float draw_score,
       float visit_offset, float winpct_cutoff,
-      const MoveList& root_move_filter, bool prefer_soft_tb_wins) {
+      const MoveList& root_move_filter, bool prefer_soft_tb_wins) const {
     std::vector<float> cumulative_sums;
     float sum = 0.0f;
     float max_n = 0.0f;
@@ -270,7 +279,13 @@ class MoveSelector {
           1.0f / temperature);
       cumulative_sums.push_back(sum);
     }
-    assert(sum > 0.0f);
+    if (cumulative_sums.empty() || sum <= 0.0f) {
+      // Matches TempVisitOffset contract: if no moves can be picked with
+      // temperature, fall back to deterministic ordering.
+      auto fallback = OrderFinalRootChildren(
+          root, 1, draw_score, root_move_filter, prefer_soft_tb_wins);
+      return fallback.empty() ? EdgeAndNode() : fallback.front();
+    }
 
     const float toss = Random::Get().GetFloat(cumulative_sums.back());
     int idx = static_cast<int>(
@@ -293,6 +308,7 @@ class MoveSelector {
 class VisitsMoveSelector : public MoveSelector {
  public:
   std::string_view GetName() const override { return "visits"; }
+  bool OrdersByVisitCount() const override { return true; }
 
   std::vector<EdgeAndNode> OrderChildren(
       Node* parent, int count, bool is_root, float draw_score,
@@ -421,6 +437,7 @@ class PolicySamplingMoveSelector : public VisitsMoveSelector {
   explicit PolicySamplingMoveSelector(float min_prob) : min_prob_(min_prob) {}
 
   std::string_view GetName() const override { return "policy"; }
+  bool OrdersByVisitCount() const override { return false; }
 
   EdgeAndNode SelectRootMove(
       Node* root, float /*temperature*/, float /*fpu*/, float /*draw_score*/,

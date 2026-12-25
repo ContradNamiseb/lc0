@@ -109,7 +109,7 @@ class Node {
         lower_bound_(GameResult::BLACK_WON),
         upper_bound_(GameResult::WHITE_WON),
         solid_children_(false),
-        tb_bound_(false) {}
+        tb_flags_(0) {}
 
   // We have a custom destructor, but its behavior does not need to be emulated
   // during move operations so default is fine.
@@ -146,9 +146,11 @@ class Node {
   bool IsTerminal() const { return terminal_type_ != Terminal::NonTerminal; }
   bool IsTbTerminal() const { return terminal_type_ == Terminal::Tablebase; }
   bool IsTwoFoldTerminal() const { return terminal_type_ == Terminal::TwoFold; }
-  bool IsTbBound() const { return tb_bound_; }
+  bool IsSolid() const { return solid_children_; }
+  bool IsTbBound() const { return (tb_flags_ & kTbBoundFlag) != 0; }
+  bool IsTbSeeded() const { return (tb_flags_ & kTbSeededFlag) != 0; }
   bool HasTbProvenance() const {
-    return IsTerminal() ? IsTbTerminal() : tb_bound_;
+    return IsTerminal() ? IsTbTerminal() : IsTbBound();
   }
   bool HasTightenedBounds() const {
     return lower_bound_ != GameResult::BLACK_WON ||
@@ -172,9 +174,10 @@ class Node {
                     Terminal type = Terminal::EndOfGame);
   // Makes the node not terminal, clears bounds/provenance, and updates visits.
   void MakeNotTerminal();
-  void SetBounds(GameResult lower, GameResult upper, bool tb_bound = false);
+  void SetBounds(GameResult lower, GameResult upper, bool tb_bound = false,
+                 bool tb_seeded = false);
   void ClearBounds() {
-    SetBounds(GameResult::BLACK_WON, GameResult::WHITE_WON, false);
+    SetBounds(GameResult::BLACK_WON, GameResult::WHITE_WON, false, false);
   }
 
   // If this node is not in the process of being expanded by another thread
@@ -262,13 +265,19 @@ class Node {
   // 1 byte fields.
   uint8_t num_edges_ = 0;
 
-  // Bit fields packed into 1 byte (keeps sizeof(Node) == 64 on 64-bit).
+  // Bit fields packed into 1 byte (terminal + bounds).
   Terminal terminal_type_ : 2;
   GameResult lower_bound_ : 2;
   GameResult upper_bound_ : 2;
-  bool solid_children_ : 1;
-  // Whether non-terminal bounds were derived from a tablebase probe.
-  bool tb_bound_ : 1;
+  // Separate 1-byte flags in trailing padding (keeps sizeof(Node) == 64 on
+  // 64-bit and 48 on 32-bit while avoiding cross-field bitfield RMW races).
+  bool solid_children_ = false;
+  // Bit 0: non-terminal bounds derived from a tablebase probe.
+  // Bit 1: non-terminal soft bounds directly seeded by a TB probe on this node.
+  uint8_t tb_flags_ = 0;
+
+  static constexpr uint8_t kTbBoundFlag = 1u << 0;
+  static constexpr uint8_t kTbSeededFlag = 1u << 1;
 
   friend class NodeTree;
   friend class Edge_Iterator<true>;
@@ -524,6 +533,9 @@ class NodeTree {
   std::unique_ptr<Node> gamebegin_node_;
   PositionHistory history_;
 };
+
+// Drains pending subtrees from the background node GC queue synchronously.
+void FlushNodeGc();
 
 }  // namespace modular
 }  // namespace lczero

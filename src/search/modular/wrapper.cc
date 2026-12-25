@@ -114,6 +114,10 @@ void ModularSearch::SetPosition(const GameState& pos) {
 
 void ModularSearch::StartSearch(const GoParams& params) {
   LCTRACE_FUNCTION_SCOPE;
+  // Destroy any previous Search before mutating or inspecting tree_ so old
+  // worker threads cannot race with ClearTree / TrimTreeAtHead().
+  search_.reset();
+  if (!tree_) tree_ = std::make_unique<NodeTree>();
   auto forwarder =
       std::make_unique<NonOwningUciRespondForwarder>(uci_responder_);
   if (options_->Get<Button>(kClearTree).TestAndReset()) tree_->TrimTreeAtHead();
@@ -131,14 +135,16 @@ void ModularSearch::StartSearch(const GoParams& params) {
   auto stopper = time_manager_->GetStopper(
       params, tree_->HeadPosition(), total_memory, kAvgNodeSize,
       tree_->GetCurrentHead()->GetN());
+  const auto start_time =
+      move_start_time_.value_or(std::chrono::steady_clock::now());
   search_ = std::make_unique<Search>(
       *tree_, backend_, std::move(forwarder),
       StringsToMovelist(params.searchmoves, tree_->HeadPosition().GetBoard()),
-      *move_start_time_, std::move(stopper), params.infinite, params.ponder,
-      *options_, syzygy_tb_);
+      start_time, std::move(stopper), params.infinite, params.ponder, *options_,
+      syzygy_tb_);
 
   LOGFILE << "Timer started at "
-          << FormatTime(SteadyClockToSystemClock(*move_start_time_));
+          << FormatTime(SteadyClockToSystemClock(start_time));
   search_->StartThreads(options_->Get<int>(kThreadsOptionId));
 }
 

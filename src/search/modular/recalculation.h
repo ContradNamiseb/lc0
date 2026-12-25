@@ -37,6 +37,7 @@
 
 #include "search/modular/node.h"
 #include "utils/exception.h"
+#include "utils/fastmath.h"
 
 namespace lczero {
 namespace modular {
@@ -50,6 +51,10 @@ class RecalculationPolicy {
   virtual ~RecalculationPolicy() = default;
 
   virtual std::string_view GetName() const = 0;
+
+  // Fast flag allowing SearchWorker to skip candidate tracking completely when
+  // recalculation is disabled.
+  virtual bool IsEnabled() const { return false; }
 
   // Returns true if @node should be recalculated after receiving @multivisit
   // newly finalized visits.
@@ -94,6 +99,8 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
 
   std::string_view GetName() const override { return "soft-minimax"; }
 
+  bool IsEnabled() const override { return true; }
+
   bool ShouldRecalculate(const Node* node, int multivisit) const override {
     if (!node || node->IsTerminal() || !node->HasChildren()) return false;
     const auto [lo, hi] = node->GetBounds();
@@ -130,20 +137,30 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
     double wl_sum = 0.0;
     double d_sum = 0.0;
     double m_sum = 0.0;
-    const double inv_temp =
-        temperature_ > 0.0f ? 1.0 / static_cast<double>(temperature_) : 0.0;
+    // Smoothly ramp inverse temperature from 0 at min_visits_ toward
+    // 1 / temperature_ as node_n matures, avoiding a one-sided cliff at
+    // N == min_visits_ before depth+1 children have matured.
+    float inv_temp = 0.0f;
+    if (temperature_ > 0.0f) {
+      const float maturity =
+          (min_visits_ <= 1u)
+              ? 1.0f
+              : (node_n > min_visits_
+                     ? static_cast<float>(node_n - min_visits_) /
+                           static_cast<float>(node_n)
+                     : 0.0f);
+      inv_temp = maturity / temperature_;
+    }
 
     for (const Node* child : node->VisitedNodes()) {
       const uint32_t cn = child->GetN();
       if (cn == 0) continue;
-      double r = 1.0;
-      if (temperature_ > 0.0f) {
-        const double diff =
-            static_cast<double>(child->GetQ(draw_score)) -
-            static_cast<double>(max_q);
-        r = std::exp(diff * inv_temp);
+      float r = 1.0f;
+      if (inv_temp > 0.0f) {
+        const float diff = child->GetQ(draw_score) - max_q;
+        r = FastExp(diff * inv_temp);
       }
-      const double w = r * static_cast<double>(cn);
+      const double w = static_cast<double>(r) * static_cast<double>(cn);
       weight_sum += w;
       wl_sum += w * static_cast<double>(child->GetWL());
       d_sum += w * static_cast<double>(child->GetD());

@@ -55,6 +55,10 @@ struct IterationStats {
   bool win_found = false;
   bool may_resign = false;
   int num_losing_edges = 0;
+  // False when visit-count differences do not bound move-selection overtaking
+  // (e.g., lcb/policy move selectors or an active soft TB root win behind an
+  // unproven visit leader).
+  bool allow_visit_smart_pruning = true;
 
   enum class TimeUsageHint { kNormal, kNeedMoreTime, kImmediateMove };
   TimeUsageHint time_usage_hint_ = TimeUsageHint::kNormal;

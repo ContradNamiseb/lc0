@@ -147,6 +147,13 @@ inline bool MaybeSetBoundsModular(Node* p, float m, bool refine_terminal,
   }
 
   if (lower == GameResult::BLACK_WON && upper == GameResult::WHITE_WON) {
+    // If @p held a child-propagated (not directly TB-seeded) soft bound and
+    // its children no longer support any bound (e.g. after a descendant GHI
+    // 3-fold draw override), clear @p's stale bound and propagate upward.
+    if (syzygy_soft_bounds && p->HasTightenedBounds() && !p->IsTbSeeded()) {
+      p->ClearBounds();
+      return true;
+    }
     return false;
   }
 
@@ -202,15 +209,21 @@ inline bool MaybeSetBoundsModular(Node* p, float m, bool refine_terminal,
 
   const auto [old_lower, old_upper] = p->GetBounds();
   const bool old_tb = p->IsTbBound();
-  // Never widen an existing soft bound (e.g. a TB soft bound seeded on p) when
-  // children only prove a looser partial bound. Disjoint bounds (e.g. a
-  // path-local 3-fold draw overriding a history-blind TB loss) are accepted.
-  if (new_lower <= old_lower && new_upper >= old_upper) {
-    if (new_lower < old_lower || new_upper > old_upper) return false;
-    if (!old_tb || bound_is_tb) return false;
+  const bool old_seeded = p->IsTbSeeded();
+  if (old_seeded) {
+    // Never widen a directly TB-seeded soft bound on @p when unvisited
+    // children only prove a looser partial bound. Disjoint bounds (e.g. a
+    // path-local 3-fold draw overriding a history-blind TB loss) are accepted.
+    if (new_lower <= old_lower && new_upper >= old_upper) {
+      if (new_lower < old_lower || new_upper > old_upper) return false;
+      if (!old_tb || bound_is_tb) return false;
+    }
+  } else if (new_lower == old_lower && new_upper == old_upper &&
+             bound_is_tb == old_tb) {
+    return false;
   }
 
-  p->SetBounds(new_lower, new_upper, bound_is_tb);
+  p->SetBounds(new_lower, new_upper, bound_is_tb, /*tb_seeded=*/false);
   return true;
 }
 

@@ -239,6 +239,7 @@ bool SmartPruningStopper::ShouldStop(const IterationStats& stats,
   // very realistic.
   hints->UpdateEstimatedRemainingPlayouts(remaining_playouts);
   if (stats.batches_since_movestart < minimum_batches_) return false;
+  if (!stats.allow_visit_smart_pruning) return false;
 
   uint32_t largest_n = 0;
   uint32_t second_largest_n = 0;

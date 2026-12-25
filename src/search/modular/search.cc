@@ -167,6 +167,10 @@ Search::Search(const NodeTree& tree, Backend* backend,
       searchmoves_(searchmoves),
       start_time_(start_time),
       initial_visits_(root_node_->GetN()),
+      root_piece_count_(
+          (played_history_.Last().GetBoard().ours() |
+           played_history_.Last().GetBoard().theirs())
+              .count()),
       root_move_filter_(MakeRootMoveFilter(
           searchmoves_, syzygy_tb_, played_history_,
           params_.GetSyzygyFastPlay(), &tb_hits_, &root_is_in_dtz_)),
@@ -311,7 +315,8 @@ void Search::SendUciInfo(bool is_final) REQUIRES(nodes_mutex_)
   common_info.seldepth = max_depth_;
   common_info.time = GetTimeSinceStart();
   if (!per_pv_counters) {
-    common_info.nodes = total_playouts_ + initial_visits_;
+    common_info.nodes =
+        total_playouts_ + initial_visits_.load(std::memory_order_relaxed);
   }
   if (nps_start_time_) {
     const auto time_since_first_batch_ms =
@@ -835,7 +840,8 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
       nps_start_time_ = std::chrono::steady_clock::now();
     }
   }
-  stats->total_nodes = total_playouts_ + initial_visits_;
+  stats->total_nodes =
+      total_playouts_ + initial_visits_.load(std::memory_order_relaxed);
   stats->nodes_since_movestart = total_playouts_;
   stats->batches_since_movestart = total_batches_;
   stats->average_depth = cum_depth_ / (total_playouts_ ? total_playouts_ : 1);
@@ -843,6 +849,7 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
   stats->win_found = false;
   stats->may_resign = true;
   stats->num_losing_edges = 0;
+  stats->allow_visit_smart_pruning = move_selector_->OrdersByVisitCount();
   stats->time_usage_hint_ = IterationStats::TimeUsageHint::kNormal;
   stats->mate_depth = std::numeric_limits<int>::max();
 
@@ -853,6 +860,8 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
         ComputeFpu(params_, root_node_, /* is_root_node */ true, draw_score);
     float max_q_plus_m = -1000;
     uint64_t max_n = 0;
+    uint64_t max_soft_win_n = 0;
+    bool any_soft_win = false;
     bool max_n_has_max_q_plus_m = true;
     const auto m_evaluator = backend_attributes_.has_mlh
                                  ? MEvaluator(params_, root_node_)
@@ -875,6 +884,10 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
             std::min(stats->mate_depth,
                      static_cast<int>(std::round(edge.GetM(0.0f))) / 2 + 1);
       }
+      if (syzygy_soft_bounds_ && IsSoftTbProvenWin(edge)) {
+        any_soft_win = true;
+        max_soft_win_n = std::max<uint64_t>(max_soft_win_n, n);
+      }
 
       // If game is resignable, no need for moving quicker. This allows
       // proving mate when losing anyway for better score output.
@@ -893,6 +906,9 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
     }
     if (!max_n_has_max_q_plus_m) {
       stats->time_usage_hint_ = IterationStats::TimeUsageHint::kNeedMoreTime;
+    }
+    if (any_soft_win && max_soft_win_n < max_n) {
+      stats->allow_visit_smart_pruning = false;
     }
   }
 }
@@ -1078,7 +1094,9 @@ void SearchWorker::ExecuteOneIteration() {
       // want to, so we can safely skip all below. But make sure we have done
       // at least one iteration.
       if (search_->stop_.load(std::memory_order_acquire) &&
-          search_->GetTotalPlayouts() + search_->initial_visits_ > 0) {
+          search_->GetTotalPlayouts() +
+                  search_->initial_visits_.load(std::memory_order_relaxed) >
+              0) {
         return;
       }
 
@@ -1289,6 +1307,8 @@ void SearchWorker::GatherMinibatch() {
     if (some_ooo) {
       LCTRACE_FUNCTION_SCOPE;
       SharedMutex::Lock lock(search_->nodes_mutex_);
+      const bool defer_recalc = search_->recalculation_policy_->IsEnabled();
+      if (defer_recalc) recalc_candidates_.clear();
       for (int i = static_cast<int>(minibatch_.size()) - 1; i >= new_start;
            i--) {
         // If there was any OOO, revert 'all' new collisions - it isn't possible
@@ -1304,12 +1324,13 @@ void SearchWorker::GatherMinibatch() {
           }
           minibatch_.erase(minibatch_.begin() + i);
         } else if (minibatch_[i].ooo_completed) {
-          DoBackupUpdateSingleNode(minibatch_[i]);
+          DoBackupUpdateSingleNode(minibatch_[i], defer_recalc);
           minibatch_.erase(minibatch_.begin() + i);
           --minibatch_size;
           ++number_out_of_order_;
         }
       }
+      if (defer_recalc) FlushRecalculationCandidates();
     }
 
     LCTRACE_FUNCTION_SCOPE;
@@ -1437,6 +1458,9 @@ void SearchWorker::EnsureNodeTwoFoldCorrectForDepth(Node* child_node,
     // Take a mutex - any SearchWorker specific mutex... since this is
     // not safe to do concurrently between multiple tasks.
     Mutex::Lock lock(picking_tasks_mutex_);
+    if (!child_node->IsTwoFoldTerminal() || depth >= child_node->GetM()) {
+      return;
+    }
     int depth_counter = 0;
     // Cache node's values as we reset them in the process. We could
     // manually set wl and d, but if we want to reuse this for reverting
@@ -1471,7 +1495,8 @@ void SearchWorker::EnsureNodeTwoFoldCorrectForDepth(Node* child_node,
     }
     // When reverting the visits, we also need to revert the initial
     // visits, as we reused fewer nodes than anticipated.
-    search_->initial_visits_ -= terminal_visits;
+    search_->initial_visits_.fetch_sub(terminal_visits,
+                                       std::memory_order_relaxed);
     // Max depth doesn't change when reverting the visits, and
     // cum_depth_ only counts the average depth of new nodes, not reused
     // ones.
@@ -1598,8 +1623,7 @@ void SearchWorker::PickNodesToExtendTask(
           search_->exploration_policy_.get();
       const bool use_bound_hooks = exploration->UsesBoundAwareHooks();
       const bool needs_full_edge_scan =
-          (!exploration->UsesPolicyOrderEarlyExit() &&
-           (!use_bound_hooks || is_root_node || IsExactSoftTbNode(node))) ||
+          exploration->NeedsFullEdgeScan(node, is_root_node) ||
           (is_root_node && !root_move_filter.empty());
       int max_needed = node->GetNumEdges();
       if (!needs_full_edge_scan) {
@@ -1630,10 +1654,13 @@ void SearchWorker::PickNodesToExtendTask(
           current_util[index] = util_val;
         }
       }
+      const bool allow_bound_root_floor =
+          !is_root_node || !use_bound_hooks ||
+          search_->IsBoundRootFloorAllowed();
       const ExplorationParentContext explore_ctx = exploration->PrepareParent(
           params_, node, is_root_node, draw_score, visited_pol,
           m_evaluator.GetDefaultMUtility(),
-          is_root_node ? &root_move_filter : nullptr);
+          is_root_node ? &root_move_filter : nullptr, allow_bound_root_floor);
       const bool use_policy_early_exit =
           exploration->UsesPolicyOrderEarlyExitForParent(explore_ctx);
       const float default_util = exploration->DefaultUtility(explore_ctx);
@@ -1686,9 +1713,11 @@ void SearchWorker::PickNodesToExtendTask(
           const float util = current_util[idx];
           if (is_root_node) {
             // If there's no chance to catch up to the current best node with
-            // remaining playouts, don't consider it (unless exempt, e.g.,
-            // leader-commit move in bound-aware exploration).
-            if (cur_iters[idx] != search_->current_best_edge_ &&
+            // remaining playouts, don't consider it (only valid when the root
+            // move selector orders by visit count, and unless exempt such as
+            // soft-proven wins in bound-aware exploration).
+            if (search_->move_selector_->OrdersByVisitCount() &&
+                cur_iters[idx] != search_->current_best_edge_ &&
                 (!use_bound_hooks ||
                  !exploration->IsCatchUpExempt(cur_iters[idx], explore_ctx)) &&
                 latest_time_manager_hints_.GetEstimatedRemainingPlayouts() <
@@ -1704,12 +1733,16 @@ void SearchWorker::PickNodesToExtendTask(
           }
 
           float score = current_score[idx];
+          float sustained_bonus = 0.0f;
           if (use_bound_hooks) {
             if (exploration->ShouldSkipEdge(cur_iters[idx], nstarted,
                                             explore_ctx)) {
               continue;
             }
-            score += exploration->DynamicEdgeBonus(cur_iters[idx], nstarted,
+            sustained_bonus =
+                exploration->SustainedEdgeBonus(cur_iters[idx], explore_ctx);
+            score += sustained_bonus +
+                     exploration->DynamicEdgeBonus(cur_iters[idx], nstarted,
                                                    explore_ctx);
           }
           if (score > best) {
@@ -1717,7 +1750,7 @@ void SearchWorker::PickNodesToExtendTask(
             second_best_edge = best_edge;
             best = score;
             best_idx = idx;
-            best_without_u = util;
+            best_without_u = util + sustained_bonus;
             best_edge = cur_iters[idx];
           } else if (score > second_best) {
             second_best = score;
@@ -1730,6 +1763,33 @@ void SearchWorker::PickNodesToExtendTask(
             // edges are sorted in policy decreasing order.
             can_exit = true;
           }
+        }
+        if (best_idx < 0) {
+          // Defense-in-depth: never index visits_to_perform[-1] or dereference
+          // an empty best_edge if every edge was filtered or skipped.
+          for (int idx = 0; idx < max_needed; ++idx) {
+            if (idx > cache_filled_idx) {
+              cur_iters[idx] = cur_iters[idx - 1];
+              ++cur_iters[idx];
+              current_nstarted[idx] = cur_iters[idx].GetNStarted();
+              current_score[idx] = exploration->ScoreEdge(
+                  current_pol[idx], current_util[idx], current_nstarted[idx],
+                  explore_ctx);
+              cache_filled_idx = idx;
+            }
+            if (is_root_node && !root_move_filter.empty() &&
+                std::find(root_move_filter.begin(), root_move_filter.end(),
+                          cur_iters[idx].GetMove()) == root_move_filter.end()) {
+              continue;
+            }
+            if (best_idx < 0 || cur_iters[idx] == search_->current_best_edge_) {
+              best_idx = idx;
+              best_edge = cur_iters[idx];
+              best_without_u = current_util[idx];
+              if (cur_iters[idx] == search_->current_best_edge_) break;
+            }
+          }
+          if (best_idx < 0) break;
         }
         int new_visits = 0;
         if (second_best_edge) {
@@ -1937,6 +1997,10 @@ void SearchWorker::ExtendNode(Node* node, int depth,
               }
             }
             if (wdl == WDL_WIN) {
+              // MakeTerminal(BLACK_WON) writes parent->edges_[index].SetP(0),
+              // which requires exclusive nodes_mutex_ in case grandparent's
+              // MakeSolid() relocates parent concurrently.
+              SharedMutex::Lock lock(search_->nodes_mutex_);
               node->MakeTerminal(GameResult::BLACK_WON, m,
                                  Node::Terminal::Tablebase);
             } else if (wdl == WDL_LOSS) {
@@ -1952,8 +2016,9 @@ void SearchWorker::ExtendNode(Node* node, int depth,
         }
       } else if (cnt50 == 0) {
         // Phase 4 (PR #2522: 3a6b5548): keep TB wins/losses as non-terminal
-        // soft bounds with tb_bound_ provenance so search continues expanding
-        // toward exact checkmates; TB draws remain hard Tablebase terminals.
+        // soft bounds with tb_bound_ + tb_seeded_ provenance so search
+        // continues expanding toward exact checkmates; TB draws remain hard
+        // Tablebase terminals.
         ProbeState state;
         const WDLScore wdl =
             search_->syzygy_tb_->probe_wdl(history->Last(), &state);
@@ -1961,10 +2026,10 @@ void SearchWorker::ExtendNode(Node* node, int depth,
           search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
           if (wdl == WDL_WIN) {
             node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
-                            /*tb_bound=*/true);
+                            /*tb_bound=*/true, /*tb_seeded=*/true);
           } else if (wdl == WDL_LOSS) {
             node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
-                            /*tb_bound=*/true);
+                            /*tb_bound=*/true, /*tb_seeded=*/true);
           } else {
             float m = 0.0f;
             {
@@ -1980,16 +2045,33 @@ void SearchWorker::ExtendNode(Node* node, int depth,
         }
       } else {
         // When rule50 > 0, require DTZ proof within the 50-move horizon.
+        // probe_dtz returns 0 with state != FAIL iff WDL == WDL_DRAW; a
+        // non-zero 50-move clock can never turn a theoretical draw into a win
+        // or loss, so collapse proven WDL_DRAW positions immediately.
         ProbeState state;
         const int dtz = search_->syzygy_tb_->probe_dtz(history->Last(), &state);
-        if (state != FAIL && dtz != 0 && std::abs(dtz) + cnt50 <= 99) {
-          search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
-          if (dtz > 0) {
-            node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
-                            /*tb_bound=*/true);
-          } else {
-            node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
-                            /*tb_bound=*/true);
+        if (state != FAIL) {
+          if (dtz == 0) {
+            float m = 0.0f;
+            {
+              SharedMutex::SharedLock lock(search_->nodes_mutex_);
+              auto parent = node->GetParent();
+              if (parent) {
+                m = std::max(0.0f, parent->GetM() - 1.0f);
+              }
+            }
+            node->MakeTerminal(GameResult::DRAW, m, Node::Terminal::Tablebase);
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            return;
+          } else if (std::abs(dtz) + cnt50 <= 99) {
+            search_->tb_hits_.fetch_add(1, std::memory_order_acq_rel);
+            if (dtz > 0) {
+              node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
+                              /*tb_bound=*/true, /*tb_seeded=*/true);
+            } else {
+              node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
+                              /*tb_bound=*/true, /*tb_seeded=*/true);
+            }
           }
         }
       }
@@ -2009,9 +2091,13 @@ void SearchWorker::ExtendNode(Node* node, int depth,
       run_mate_proof = IsExactSoftTbNode(node->GetParent());
     }
     if (run_mate_proof) {
-      const int forced_mate_plies =
-          ProveForcedMate(board, legal_moves, search_->mate_proof_mode_);
+      const int forced_mate_plies = ProveForcedMate(
+          history, legal_moves, search_->mate_proof_mode_,
+          params_.GetTwoFoldDraws(), depth);
       if (forced_mate_plies == 1) {
+        // MakeTerminal(BLACK_WON) writes parent->edges_[index].SetP(0), so hold
+        // exclusive nodes_mutex_ against concurrent grandparent->MakeSolid().
+        SharedMutex::Lock lock(search_->nodes_mutex_);
         node->MakeTerminal(GameResult::BLACK_WON, 1.0f,
                            Node::Terminal::EndOfGame);
         return;
@@ -2088,14 +2174,13 @@ int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
   if (node->IsTerminal()) return 0;
 
   // Populate all subnodes and their scores.
-  typedef std::pair<float, EdgeAndNode> ScoredEdge;
+  typedef std::tuple<float, float, EdgeAndNode> ScoredEdge;
   std::vector<ScoredEdge> scores;
-  const float cpuct =
-      ComputeCpuct(params_, node->GetN(), node == search_->root_node_);
+  const bool is_root = (node == search_->root_node_);
+  const float cpuct = ComputeCpuct(params_, node->GetN(), is_root);
   const float puct_mult =
       cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
-  const float fpu =
-      ComputeFpu(params_, node, node == search_->root_node_, draw_score);
+  const float fpu = ComputeFpu(params_, node, is_root, draw_score);
   const ExplorationPolicy* exploration = search_->exploration_policy_.get();
   const bool use_bound_hooks = exploration->UsesBoundAwareHooks();
   for (auto& edge : node->Edges()) {
@@ -2103,11 +2188,11 @@ int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
     // Flip the sign of a score to be able to easily sort.
     // TODO: should this use logit_q if set??
     const float bonus =
-        use_bound_hooks
-            ? exploration->ChildUtilityBonus(edge.node(), /*is_root=*/false)
-            : 0.0f;
+        use_bound_hooks ? exploration->ChildUtilityBonus(edge.node(), is_root)
+                        : 0.0f;
     scores.emplace_back(
-        -edge.GetU(puct_mult) - edge.GetQ(fpu, draw_score) - bonus, edge);
+        -edge.GetU(puct_mult) - edge.GetQ(fpu, draw_score) - bonus, bonus,
+        edge);
   }
 
   size_t first_unsorted_index = 0;
@@ -2127,18 +2212,19 @@ int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
       std::partial_sort(scores.begin() + first_unsorted_index,
                         scores.begin() + new_unsorted_index, scores.end(),
                         [](const ScoredEdge& a, const ScoredEdge& b) {
-                          return a.first < b.first;
+                          return std::get<0>(a) < std::get<0>(b);
                         });
       first_unsorted_index = new_unsorted_index;
     }
 
-    auto edge = scores[i].second;
+    auto edge = std::get<2>(scores[i]);
+    const float bonus = std::get<1>(scores[i]);
     // Last node gets the same budget as prev-to-last node.
     if (i != scores.size() - 1) {
       // Sign of the score was flipped for sorting, so flip it back.
-      const float next_score = -scores[i + 1].first;
+      const float next_score = -std::get<0>(scores[i + 1]);
       // TODO: As above - should this use logit_q if set?
-      const float q = edge.GetQ(-fpu, draw_score);
+      const float q = edge.GetQ(-fpu, draw_score) + bonus;
       if (next_score > q) {
         budget_to_spend =
             std::min(budget, int(edge.GetP() * puct_mult / (next_score - q) -
@@ -2225,20 +2311,75 @@ void SearchWorker::DoBackupUpdate() {
   // Nodes mutex for doing node updates.
   SharedMutex::Lock lock(search_->nodes_mutex_);
 
+  const bool defer_recalc = search_->recalculation_policy_->IsEnabled();
+  if (defer_recalc) recalc_candidates_.clear();
+
   bool work_done = number_out_of_order_ > 0;
   for (const NodeToProcess& node_to_process : minibatch_) {
-    DoBackupUpdateSingleNode(node_to_process);
+    DoBackupUpdateSingleNode(node_to_process, defer_recalc);
     if (!node_to_process.IsCollision()) {
       work_done = true;
     }
   }
+  if (defer_recalc) FlushRecalculationCandidates();
   if (!work_done) return;
   search_->CancelSharedCollisions();
   search_->total_batches_ += 1;
 }
 
+void SearchWorker::FlushRecalculationCandidates()
+    REQUIRES(search_->nodes_mutex_) {
+  if (recalc_candidates_.empty()) return;
+
+  // Include non-terminal ancestors up to root_node_ so parent values absorb
+  // freshly recalculated children in the same batch without interval lag.
+  Node* const root_parent = search_->root_node_->GetParent();
+  const size_t initial_count = recalc_candidates_.size();
+  for (size_t i = 0; i < initial_count; ++i) {
+    int anc_depth = recalc_candidates_[i].first - 1;
+    for (Node* anc = recalc_candidates_[i].second->GetParent();
+         anc != nullptr && anc != root_parent && anc_depth >= 1;
+         anc = anc->GetParent(), --anc_depth) {
+      if (!anc->IsTerminal()) {
+        recalc_candidates_.emplace_back(anc_depth, anc);
+      }
+    }
+  }
+
+  // Process bottom-up (largest 1-based depth first) and deduplicate so each
+  // dirty node recalculates at most once per batch.
+  std::sort(recalc_candidates_.begin(), recalc_candidates_.end(),
+            [](const auto& a, const auto& b) {
+              if (a.first != b.first) return a.first > b.first;
+              return a.second < b.second;
+            });
+  recalc_candidates_.erase(
+      std::unique(recalc_candidates_.begin(), recalc_candidates_.end(),
+                  [](const auto& a, const auto& b) {
+                    return a.second == b.second;
+                  }),
+      recalc_candidates_.end());
+
+  const float even_draw_score = search_->GetDrawScore(false);
+  const float odd_draw_score = search_->GetDrawScore(true);
+  for (const auto& [depth, node] : recalc_candidates_) {
+    // Depth is 1-based (root == 1), matching PickNodesToExtendTask.
+    const float draw_score =
+        ((depth % 2) == 0) ? odd_draw_score : even_draw_score;
+    search_->recalculation_policy_->Recalculate(node, draw_score);
+  }
+  recalc_candidates_.clear();
+
+  if (!search_->move_selector_->OrdersByVisitCount() &&
+      search_->root_node_->HasChildren()) {
+    search_->current_best_edge_ =
+        search_->GetBestChildNoTemperature(search_->root_node_, 0);
+  }
+}
+
 void SearchWorker::DoBackupUpdateSingleNode(
-    const NodeToProcess& node_to_process) REQUIRES(search_->nodes_mutex_) {
+    const NodeToProcess& node_to_process, bool defer_recalc)
+    REQUIRES(search_->nodes_mutex_) {
   Node* node = node_to_process.node;
   if (node_to_process.IsCollision()) {
     // Collisions are handled via shared_collisions instead.
@@ -2282,11 +2423,21 @@ void SearchWorker::DoBackupUpdateSingleNode(
     if (!n->IsTerminal() &&
         search_->recalculation_policy_->ShouldRecalculate(
             n, node_to_process.multivisit)) {
-      const bool is_odd_depth = (cur_depth % 2) != 0;
-      search_->recalculation_policy_->Recalculate(
-          n, search_->GetDrawScore(is_odd_depth));
+      if (defer_recalc) {
+        recalc_candidates_.emplace_back(cur_depth, n);
+      } else {
+        // Depth is 1-based (root == 1), so even cur_depth is 0-based odd depth.
+        const bool is_odd_depth = (cur_depth % 2) == 0;
+        search_->recalculation_policy_->Recalculate(
+            n, search_->GetDrawScore(is_odd_depth));
+      }
     }
     if (n->GetN() >= solid_threshold) {
+      // Flush any deferred recalculation pointers before MakeSolid() relocates
+      // @n's children to a new contiguous allocation.
+      if (!n->IsSolid() && !recalc_candidates_.empty()) {
+        FlushRecalculationCandidates();
+      }
       if (n->MakeSolid() && n == search_->root_node_) {
         // If we make the root solid, the current_best_edge_ becomes invalid and
         // we should repopulate it.
@@ -2328,11 +2479,12 @@ void SearchWorker::DoBackupUpdateSingleNode(
     // If update_parent_bounds was set, we just adjusted bounds on the
     // previous loop or there was no previous loop, so if n is a terminal, it
     // just became that way and could be a candidate for changing the current
-    // best edge. Otherwise a visit can only change best edge if its to an edge
-    // that isn't already the best and the new n is equal or greater to the old
-    // n.
+    // best edge. Otherwise a visit can only change best edge if the selector
+    // does not order monotonically by visit count (e.g., lcb), or if the visit
+    // is to a non-best edge whose new N >= old best N.
     if (p == search_->root_node_ &&
-        ((old_update_parent_bounds && n->IsTerminal()) ||
+        (!search_->move_selector_->OrdersByVisitCount() ||
+         (old_update_parent_bounds && n->IsTerminal()) ||
          (n != search_->current_best_edge_.node() &&
           search_->current_best_edge_.GetN() <= n->GetN()))) {
       search_->current_best_edge_ =
@@ -2350,9 +2502,11 @@ void SearchWorker::DoBackupUpdateSingleNode(
 bool SearchWorker::MaybeSetBounds(Node* p, float m, int* n_to_fix,
                                   float* v_delta, float* d_delta,
                                   float* m_delta) const {
-  return MaybeSetBoundsModular(p, m, search_->refine_terminal_,
-                               search_->syzygy_soft_bounds_, n_to_fix, v_delta,
-                               d_delta, m_delta);
+  return MaybeSetBoundsModular(
+      p, m,
+      search_->refine_terminal_ ||
+          search_->mate_proof_mode_ != MateProofMode::kOff,
+      search_->syzygy_soft_bounds_, n_to_fix, v_delta, d_delta, m_delta);
 }
 
 bool SearchWorker::MaybeRefineTerminal(Node* p, int* n_to_fix, float* v_delta,
