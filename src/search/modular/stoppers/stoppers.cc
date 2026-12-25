@@ -241,6 +241,18 @@ bool SmartPruningStopper::ShouldStop(const IterationStats& stats,
   if (stats.batches_since_movestart < minimum_batches_) return false;
   if (!stats.allow_visit_smart_pruning) return false;
 
+  if (stats.custom_smart_pruning_gap.has_value()) {
+    const uint64_t gap = *stats.custom_smart_pruning_gap;
+    if (remaining_playouts < static_cast<double>(gap)) {
+      LOGFILE << std::fixed << remaining_playouts
+              << " playouts remaining. Selector overtake gap is " << gap
+              << ", so stopping the search after "
+              << stats.batches_since_movestart << " batches.";
+      return true;
+    }
+    return false;
+  }
+
   uint32_t largest_n = 0;
   uint32_t second_largest_n = 0;
   for (auto n : stats.edge_n) {

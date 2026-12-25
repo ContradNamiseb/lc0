@@ -31,6 +31,7 @@
 #include <cassert>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,6 +56,17 @@ class MoveSelector {
   // for visit-difference smart pruning and visit-gated current_best_edge_
   // updates).
   virtual bool OrdersByVisitCount() const { return false; }
+
+  // Optional custom smart-pruning overtake gap (in remaining playouts) for
+  // selectors that do not order strictly by visits (e.g., LCB). Returns
+  // std::nullopt to disable smart pruning for this selector, or the minimum
+  // remaining playouts below which no other move can plausibly overtake the
+  // current best move. Not consulted when OrdersByVisitCount() is true.
+  virtual std::optional<uint64_t> SmartPruningOvertakeGap(
+      Node* /*root*/, float /*draw_score*/,
+      const MoveList& /*root_move_filter*/) const {
+    return std::nullopt;
+  }
 
   // Returns up to @count ordered child edges of @parent. Used for live PV,
   // verbosemovestats, ponder move selection, and best-child queries.
@@ -371,13 +383,64 @@ class LcbMoveSelector : public MoveSelector {
   std::vector<EdgeAndNode> OrderChildren(
       Node* parent, int count, bool is_root, float draw_score,
       const MoveList& root_move_filter) const override {
-    if (parent->GetN() == 0) return {};
+    if (parent->GetN() == 0 || count <= 0) return {};
+    const float z = z_;
+    if (count == 1) {
+      // Zero-allocation single-pass fast path for GetBestChildNoTemperature.
+      EdgeAndNode best;
+      bool has_best = false;
+      float best_lcb = std::numeric_limits<float>::lowest();
+      for (auto& edge : parent->Edges()) {
+        if (!PassesRootFilter(edge, is_root, root_move_filter)) continue;
+        const uint32_t n = edge.GetN();
+        const float lcb =
+            n > 0 ? edge.GetQ(0.0f, draw_score) -
+                        z / std::sqrt(static_cast<float>(n))
+                  : std::numeric_limits<float>::lowest();
+        if (!has_best) {
+          best = edge;
+          best_lcb = lcb;
+          has_best = true;
+          continue;
+        }
+        const auto a_rank = GetEdgeRank(edge);
+        const auto b_rank = GetEdgeRank(best);
+        const bool both_non_terminal =
+            (a_rank == kNonTerminal && b_rank == kNonTerminal &&
+             !(n != 0 && best.GetN() != 0 && edge.IsTerminal() &&
+               best.IsTerminal()));
+        bool better = false;
+        if (!both_non_terminal) {
+          better = CompareTerminalState(edge, best) > 0;
+        } else {
+          const bool a_visited = n > 0;
+          const bool b_visited = best.GetN() > 0;
+          if (a_visited != b_visited) {
+            better = a_visited;
+          } else if (!a_visited) {
+            better = edge.GetP() > best.GetP();
+          } else if (lcb != best_lcb) {
+            better = lcb > best_lcb;
+          } else if (n != best.GetN()) {
+            better = n > best.GetN();
+          } else {
+            better = edge.GetP() > best.GetP();
+          }
+        }
+        if (better) {
+          best = edge;
+          best_lcb = lcb;
+        }
+      }
+      if (!has_best) return {};
+      return {best};
+    }
+
     std::vector<EdgeAndNode> edges =
         CollectFilteredEdges(parent, is_root, root_move_filter);
     const auto middle = (static_cast<int>(edges.size()) > count)
                             ? edges.begin() + count
                             : edges.end();
-    const float z = z_;
     std::partial_sort(
         edges.begin(), middle, edges.end(),
         [draw_score, z](const auto& a, const auto& b) {
@@ -408,6 +471,61 @@ class LcbMoveSelector : public MoveSelector {
       edges.resize(count);
     }
     return edges;
+  }
+
+  std::optional<uint64_t> SmartPruningOvertakeGap(
+      Node* root, float draw_score,
+      const MoveList& root_move_filter) const override {
+    if (!root || root->GetN() == 0 || !root->HasChildren()) return std::nullopt;
+    auto best_vec =
+        OrderChildren(root, 1, /*is_root=*/true, draw_score, root_move_filter);
+    if (best_vec.empty()) return std::nullopt;
+    const EdgeAndNode& best = best_vec.front();
+    const uint32_t best_n = best.GetN();
+    if (best_n == 0) return std::nullopt;
+
+    uint32_t largest_n = 0;
+    uint32_t second_largest_n = 0;
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      const uint32_t n = edge.GetN();
+      if (n > largest_n) {
+        second_largest_n = largest_n;
+        largest_n = n;
+      } else if (n > second_largest_n) {
+        second_largest_n = n;
+      }
+    }
+    // Never smart-prune while a lower-visit move leads LCB (active flip).
+    if (best_n < largest_n) return std::nullopt;
+
+    uint64_t gap = static_cast<uint64_t>(largest_n - second_largest_n);
+    const double best_lcb =
+        static_cast<double>(best.GetQ(0.0f, draw_score)) -
+        static_cast<double>(z_) / std::sqrt(static_cast<double>(best_n));
+
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (edge == best) continue;
+      const uint32_t n = edge.GetN();
+      if (n == 0) continue;
+      if (edge.IsTerminal() && edge.GetWL(0.0f) < 0.0f) continue;
+      const double q = static_cast<double>(edge.GetQ(0.0f, draw_score));
+      if (q > best_lcb) {
+        // Minimum additional visits needed for @edge to reach best_lcb if its
+        // current mean Q holds: q - z / sqrt(n + extra) >= best_lcb.
+        const double diff = q - best_lcb;
+        const double needed_total =
+            (static_cast<double>(z_) / diff) * (static_cast<double>(z_) / diff);
+        const uint64_t needed_extra =
+            needed_total <= static_cast<double>(n)
+                ? 0ULL
+                : static_cast<uint64_t>(std::ceil(
+                      std::min(needed_total - static_cast<double>(n), 1e15)));
+        gap = std::min(gap, needed_extra);
+      }
+    }
+    return gap;
   }
 
   EdgeAndNode SelectRootMove(Node* root, float temperature, float fpu,

@@ -1536,6 +1536,7 @@ TEST(ModularSearchTest, PuctBoundAwareImmatureSoftWinExemptFromCatchUpNoCrash) {
   // while soft TB win trails unproven visit leader.
   IterationStats stats = ModularSearchTestPeer::PopulateStats(search);
   EXPECT_FALSE(stats.allow_visit_smart_pruning);
+  EXPECT_FALSE(stats.custom_smart_pruning_gap.has_value());
 }
 
 TEST(ModularSearchTest, PuctBoundAwareRootFloorScalesWithBudgetAndGating) {
@@ -1626,6 +1627,90 @@ TEST(ModularSearchTest, LcbUpdatesBestEdgeWithFewerVisitsAndDisablesPruning) {
 
   IterationStats stats = ModularSearchTestPeer::PopulateStats(search);
   EXPECT_FALSE(stats.allow_visit_smart_pruning);
+  EXPECT_FALSE(stats.custom_smart_pruning_gap.has_value());
+}
+
+TEST(ModularSearchTest, LcbSmartPruningAllowsObviousMoveAndGuardsHigherQChallenger) {
+  // 1) Obvious move: LCB leader A is also visit leader (N=1000, Q=+0.50) and
+  //    challenger B has much lower Q (N=100, Q=-0.20 <= LCB(A)). Smart pruning
+  //    is enabled with overtake gap == visit_gap (900).
+  {
+    auto tree = MakeRootWithMoves({{"e2e4", 0.7f}, {"d2d4", 0.3f}});
+    Node* root = tree->GetCurrentHead();
+    AddVisits(root, 0, 0.50f, 0.0f, 15.0f, 1000);
+    AddVisits(root, 1, -0.20f, 0.0f, 15.0f, 100);
+    root->IncrementNInFlight(1100);
+    root->FinalizeScoreUpdate(-0.43f, 0.0f, 16.0f, 1100);
+
+    DummyBackend backend;
+    ModularOptions opts;
+    opts.Mutable()->Set<std::string>(kMoveSelectorId, "lcb");
+    opts.Mutable()->Set<float>(kLcbZId, 2.0f);
+    Search search(*tree, &backend, std::make_unique<NullUciResponder>(), {},
+                  std::chrono::steady_clock::now(),
+                  std::make_unique<ChainedSearchStopper>(), false, false,
+                  opts.Get(), nullptr);
+
+    IterationStats stats = ModularSearchTestPeer::PopulateStats(search);
+    EXPECT_TRUE(stats.allow_visit_smart_pruning);
+    ASSERT_TRUE(stats.custom_smart_pruning_gap.has_value());
+    EXPECT_EQ(*stats.custom_smart_pruning_gap, 900u);
+
+    SmartPruningStopper stopper(/*smart_pruning_factor=*/1.0f,
+                                /*minimum_batches=*/0);
+    StoppersHints hints;
+    stats.nodes_since_movestart = 1100;
+    stats.time_since_movestart = 10;
+    EXPECT_FALSE(stopper.ShouldStop(stats, &hints));  // sets first_eval_time_
+    stats.time_since_movestart = 500;
+    hints.UpdateEstimatedNps(1000.0f);
+    hints.UpdateEstimatedRemainingTimeMs(500);  // ~500 < 900 playouts left
+    EXPECT_TRUE(stopper.ShouldStop(stats, &hints));
+  }
+
+  // 2) Higher-Q challenger: A (N=1000, Q=0.10 -> LCB=0.0368) leads LCB & visits,
+  //    but B (N=100, Q=0.20 -> LCB=0.0000) has Q > LCB(A) and only needs
+  //    ceil((2 / (0.20 - 0.03675))^2) - 100 = 150 - 100 = 50 extra playouts!
+  //    SmartPruningStopper must refuse to stop with 200 playouts remaining
+  //    even though visit_gap is 900, and stop only when remaining < ~50.
+  {
+    auto tree = MakeRootWithMoves({{"e2e4", 0.7f}, {"d2d4", 0.3f}});
+    Node* root = tree->GetCurrentHead();
+    AddVisits(root, 0, 0.10f, 0.0f, 15.0f, 1000);
+    AddVisits(root, 1, 0.20f, 0.0f, 15.0f, 100);
+    root->IncrementNInFlight(1100);
+    root->FinalizeScoreUpdate(-0.11f, 0.0f, 16.0f, 1100);
+
+    DummyBackend backend;
+    ModularOptions opts;
+    opts.Mutable()->Set<std::string>(kMoveSelectorId, "lcb");
+    opts.Mutable()->Set<float>(kLcbZId, 2.0f);
+    Search search(*tree, &backend, std::make_unique<NullUciResponder>(), {},
+                  std::chrono::steady_clock::now(),
+                  std::make_unique<ChainedSearchStopper>(), false, false,
+                  opts.Get(), nullptr);
+
+    IterationStats stats = ModularSearchTestPeer::PopulateStats(search);
+    EXPECT_TRUE(stats.allow_visit_smart_pruning);
+    ASSERT_TRUE(stats.custom_smart_pruning_gap.has_value());
+    EXPECT_GE(*stats.custom_smart_pruning_gap, 49u);
+    EXPECT_LE(*stats.custom_smart_pruning_gap, 52u);
+
+    SmartPruningStopper stopper(/*smart_pruning_factor=*/1.0f,
+                                /*minimum_batches=*/0);
+    StoppersHints hints;
+    stats.nodes_since_movestart = 1100;
+    stats.time_since_movestart = 10;
+    EXPECT_FALSE(stopper.ShouldStop(stats, &hints));
+    stats.time_since_movestart = 500;
+    hints.UpdateEstimatedNps(1000.0f);
+    hints.UpdateEstimatedRemainingTimeMs(200);  // 200 >= 51 -> do NOT stop!
+    EXPECT_FALSE(stopper.ShouldStop(stats, &hints));
+    hints.Reset();
+    hints.UpdateEstimatedNps(1000.0f);
+    hints.UpdateEstimatedRemainingTimeMs(20);  // 20 < 50 -> SAFE to stop!
+    EXPECT_TRUE(stopper.ShouldStop(stats, &hints));
+  }
 }
 
 TEST(ModularSearchTest, SelectWithTemperatureZeroSumFallsBackDeterministically) {

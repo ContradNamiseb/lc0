@@ -850,6 +850,7 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
   stats->may_resign = true;
   stats->num_losing_edges = 0;
   stats->allow_visit_smart_pruning = move_selector_->OrdersByVisitCount();
+  stats->custom_smart_pruning_gap.reset();
   stats->time_usage_hint_ = IterationStats::TimeUsageHint::kNormal;
   stats->mate_depth = std::numeric_limits<int>::max();
 
@@ -907,8 +908,17 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
     if (!max_n_has_max_q_plus_m) {
       stats->time_usage_hint_ = IterationStats::TimeUsageHint::kNeedMoreTime;
     }
+    if (!move_selector_->OrdersByVisitCount()) {
+      const auto custom_gap = move_selector_->SmartPruningOvertakeGap(
+          root_node_, GetDrawScore(/*is_odd_depth=*/false), root_move_filter_);
+      if (custom_gap.has_value()) {
+        stats->allow_visit_smart_pruning = true;
+        stats->custom_smart_pruning_gap = custom_gap;
+      }
+    }
     if (any_soft_win && max_soft_win_n < max_n) {
       stats->allow_visit_smart_pruning = false;
+      stats->custom_smart_pruning_gap.reset();
     }
   }
 }
@@ -1324,13 +1334,19 @@ void SearchWorker::GatherMinibatch() {
           }
           minibatch_.erase(minibatch_.begin() + i);
         } else if (minibatch_[i].ooo_completed) {
-          DoBackupUpdateSingleNode(minibatch_[i], defer_recalc);
+          DoBackupUpdateSingleNode(minibatch_[i], defer_recalc,
+                                   /*defer_best_edge_refresh=*/true);
           minibatch_.erase(minibatch_.begin() + i);
           --minibatch_size;
           ++number_out_of_order_;
         }
       }
       if (defer_recalc) FlushRecalculationCandidates();
+      if (!search_->move_selector_->OrdersByVisitCount() &&
+          search_->root_node_->HasChildren()) {
+        search_->current_best_edge_ =
+            search_->GetBestChildNoTemperature(search_->root_node_, 0);
+      }
     }
 
     LCTRACE_FUNCTION_SCOPE;
@@ -2316,13 +2332,19 @@ void SearchWorker::DoBackupUpdate() {
 
   bool work_done = number_out_of_order_ > 0;
   for (const NodeToProcess& node_to_process : minibatch_) {
-    DoBackupUpdateSingleNode(node_to_process, defer_recalc);
+    DoBackupUpdateSingleNode(node_to_process, defer_recalc,
+                             /*defer_best_edge_refresh=*/true);
     if (!node_to_process.IsCollision()) {
       work_done = true;
     }
   }
   if (defer_recalc) FlushRecalculationCandidates();
   if (!work_done) return;
+  if (!search_->move_selector_->OrdersByVisitCount() &&
+      search_->root_node_->HasChildren()) {
+    search_->current_best_edge_ =
+        search_->GetBestChildNoTemperature(search_->root_node_, 0);
+  }
   search_->CancelSharedCollisions();
   search_->total_batches_ += 1;
 }
@@ -2390,8 +2412,8 @@ void SearchWorker::FlushRecalculationCandidates()
 }
 
 void SearchWorker::DoBackupUpdateSingleNode(
-    const NodeToProcess& node_to_process, bool defer_recalc)
-    REQUIRES(search_->nodes_mutex_) {
+    const NodeToProcess& node_to_process, bool defer_recalc,
+    bool defer_best_edge_refresh) REQUIRES(search_->nodes_mutex_) {
   Node* node = node_to_process.node;
   if (node_to_process.IsCollision()) {
     // Collisions are handled via shared_collisions instead.
@@ -2498,7 +2520,8 @@ void SearchWorker::DoBackupUpdateSingleNode(
     // does not order monotonically by visit count (e.g., lcb), or if the visit
     // is to a non-best edge whose new N >= old best N.
     if (p == search_->root_node_ &&
-        (!search_->move_selector_->OrdersByVisitCount() ||
+        ((!defer_best_edge_refresh &&
+          !search_->move_selector_->OrdersByVisitCount()) ||
          (old_update_parent_bounds && n->IsTerminal()) ||
          (n != search_->current_best_edge_.node() &&
           search_->current_best_edge_.GetN() <= n->GetN()))) {
