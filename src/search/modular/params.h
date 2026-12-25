@@ -64,7 +64,29 @@ inline const OptionId kRecalculationId{
      .uci_option = "ModularRecalculation",
      .help_text =
          "Strategy for recalculating node values from children during backup "
-         "in the modular search (none)."}};
+         "in the modular search (none, soft-minimax)."}};
+
+inline const OptionId kRecalcTempId{
+    {.long_flag = "modular-recalc-temp",
+     .uci_option = "ModularRecalcTemp",
+     .help_text =
+         "Softmax temperature for soft-minimax recalculation. Smaller positive "
+         "values approach hard minimax; 0.0 computes a pure visit-weighted "
+         "average of children."}};
+
+inline const OptionId kRecalcMinVisitsId{
+    {.long_flag = "modular-recalc-min-visits",
+     .uci_option = "ModularRecalcMinVisits",
+     .help_text =
+         "Minimum node visit count before soft-minimax recalculation activates "
+         "(nodes below this use standard incremental averaging)."}};
+
+inline const OptionId kRecalcIntervalId{
+    {.long_flag = "modular-recalc-interval",
+     .uci_option = "ModularRecalcInterval",
+     .help_text =
+         "Recalculate node values every N visits once above "
+         "ModularRecalcMinVisits."}};
 
 inline const OptionId kLcbZId{
     {.long_flag = "modular-lcb-z",
@@ -88,8 +110,12 @@ inline void PopulateModularParams(OptionsParser* parser) {
       "puct";
   parser->Add<ChoiceOption>(kPropagationId,
                             std::vector<std::string>{"average"}) = "average";
-  parser->Add<ChoiceOption>(kRecalculationId,
-                            std::vector<std::string>{"none"}) = "none";
+  parser->Add<ChoiceOption>(
+      kRecalculationId, std::vector<std::string>{"none", "soft-minimax"}) =
+      "none";
+  parser->Add<FloatOption>(kRecalcTempId, 0.0f, 10.0f) = 0.07f;
+  parser->Add<IntOption>(kRecalcMinVisitsId, 1, 1000000) = 100;
+  parser->Add<IntOption>(kRecalcIntervalId, 1, 100000) = 10;
   parser->Add<FloatOption>(kLcbZId, 0.0f, 100.0f) = 4.0f;
   parser->Add<FloatOption>(kPolicyMinProbId, 0.0f, 1.0f) = 0.0f;
 }

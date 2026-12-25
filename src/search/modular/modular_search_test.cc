@@ -194,10 +194,108 @@ TEST(ModularSearchTest, NoRecalculationLeavesNodeUntouched) {
   auto tree = MakeRootWithMoves({{"e2e4", 1.0f}});
   Node* root = tree->GetCurrentHead();
   NoRecalculation recalc;
-  EXPECT_FALSE(recalc.ShouldRecalculate(root));
-  recalc.Recalculate(root);
+  EXPECT_FALSE(recalc.ShouldRecalculate(root, 1));
+  recalc.Recalculate(root, 0.0f);
   EXPECT_EQ(root->GetN(), 1u);
   EXPECT_FLOAT_EQ(root->GetWL(), 0.0f);
+}
+
+TEST(ModularSearchTest, SoftMinimaxTriggerThresholdAndMultivisitCrossing) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  // Root currently has N=1.
+  SoftMinimaxRecalculation recalc(/*temperature=*/0.07f, /*min_visits=*/10,
+                                  /*interval=*/5);
+  EXPECT_FALSE(recalc.ShouldRecalculate(root, 1));
+
+  // Bring root to N=9 (still below min_visits=10).
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(root->TryStartScoreUpdate());
+    root->FinalizeScoreUpdate(0.0f, 0.0f, 1.0f, 1);
+  }
+  EXPECT_EQ(root->GetN(), 9u);
+  EXPECT_FALSE(recalc.ShouldRecalculate(root, 1));
+
+  // Jump across min_visits=10 via multivisit=3 (N=9 -> N=12): must trigger!
+  root->IncrementNInFlight(3);
+  root->FinalizeScoreUpdate(0.0f, 0.0f, 1.0f, 3);
+  EXPECT_EQ(root->GetN(), 12u);
+  EXPECT_TRUE(recalc.ShouldRecalculate(root, 3));
+
+  // N=12 -> N=14 stays in bucket 0 ([10, 14]): should not trigger.
+  root->IncrementNInFlight(2);
+  root->FinalizeScoreUpdate(0.0f, 0.0f, 1.0f, 2);
+  EXPECT_EQ(root->GetN(), 14u);
+  EXPECT_FALSE(recalc.ShouldRecalculate(root, 2));
+
+  // N=14 -> N=16 crosses bucket boundary at 15: must trigger!
+  root->IncrementNInFlight(2);
+  root->FinalizeScoreUpdate(0.0f, 0.0f, 1.0f, 2);
+  EXPECT_EQ(root->GetN(), 16u);
+  EXPECT_TRUE(recalc.ShouldRecalculate(root, 2));
+}
+
+TEST(ModularSearchTest, SoftMinimaxConvergesTowardBestChildAtLowTemp) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  // Edge 0 (good for root): WL = +0.6, D = 0.2, M = 10, N = 20
+  // Edge 1 (bad for root):  WL = -0.4, D = 0.3, M = 40, N = 80
+  // Plain visit average would be (-0.4*80 + 0.6*20)/100 = -0.20 (root WL +0.20).
+  // Soft-minimax at sharp temp=0.02 concentrates weight on Edge 0 (WL +0.6)
+  // so root (parent perspective) becomes ~ -0.6, D ~ 0.2, M ~ 11.
+  AddVisits(root, 0, 0.6f, 0.2f, 10.0f, 20);
+  AddVisits(root, 1, -0.4f, 0.3f, 40.0f, 80);
+  root->IncrementNInFlight(100);
+  root->FinalizeScoreUpdate(0.2f, 0.28f, 35.0f, 100);
+
+  SoftMinimaxRecalculation recalc(/*temperature=*/0.02f, /*min_visits=*/10,
+                                  /*interval=*/1);
+  recalc.Recalculate(root, 0.0f);
+  EXPECT_NEAR(root->GetWL(), -0.6f, 1e-4f);
+  EXPECT_NEAR(root->GetD(), 0.2f, 1e-4f);
+  EXPECT_NEAR(root->GetM(), 11.0f, 1e-3f);
+}
+
+TEST(ModularSearchTest, SoftMinimaxUniformChildAverageAtZeroTemp) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  // Edge 0: WL = +0.6, D = 0.2, M = 10, N = 20
+  // Edge 1: WL = -0.4, D = 0.4, M = 30, N = 80
+  // Visit-weighted child avg: WL = -0.20 -> root WL = +0.20, D = 0.36, M = 26 + 1 = 27.
+  AddVisits(root, 0, 0.6f, 0.2f, 10.0f, 20);
+  AddVisits(root, 1, -0.4f, 0.4f, 30.0f, 80);
+  root->IncrementNInFlight(100);
+  root->FinalizeScoreUpdate(-0.9f, 0.0f, 99.0f, 100);
+
+  SoftMinimaxRecalculation recalc(/*temperature=*/0.0f, /*min_visits=*/10,
+                                  /*interval=*/1);
+  recalc.Recalculate(root, 0.0f);
+  EXPECT_NEAR(root->GetWL(), 0.20f, 1e-5f);
+  EXPECT_NEAR(root->GetD(), 0.36f, 1e-5f);
+  EXPECT_NEAR(root->GetM(), 27.0f, 1e-4f);
+}
+
+TEST(ModularSearchTest, SoftMinimaxRespectsDrawScore) {
+  auto tree = MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.5f}});
+  Node* root = tree->GetCurrentHead();
+  // Edge 0: WL = 0.0, D = 1.0 (pure draw)
+  // Edge 1: WL = 0.1, D = 0.0 (slight advantage, no draw)
+  // With draw_score = +0.5, Edge 0 has Q = +0.5 > Edge 1 Q = +0.1 -> dominates.
+  // With draw_score = -0.5, Edge 1 has Q = +0.1 > Edge 0 Q = -0.5 -> dominates.
+  AddVisits(root, 0, 0.0f, 1.0f, 20.0f, 50);
+  AddVisits(root, 1, 0.1f, 0.0f, 20.0f, 50);
+  root->IncrementNInFlight(100);
+  root->FinalizeScoreUpdate(0.0f, 0.5f, 21.0f, 100);
+
+  SoftMinimaxRecalculation recalc(/*temperature=*/0.02f, /*min_visits=*/10,
+                                  /*interval=*/1);
+  recalc.Recalculate(root, /*draw_score=*/0.5f);
+  EXPECT_NEAR(root->GetD(), 1.0f, 1e-4f);
+  EXPECT_NEAR(root->GetWL(), 0.0f, 1e-4f);
+
+  recalc.Recalculate(root, /*draw_score=*/-0.5f);
+  EXPECT_NEAR(root->GetD(), 0.0f, 1e-4f);
+  EXPECT_NEAR(root->GetWL(), -0.1f, 1e-4f);
 }
 
 TEST(ModularSearchTest, FactoriesRejectUnknownNames) {
@@ -205,6 +303,7 @@ TEST(ModularSearchTest, FactoriesRejectUnknownNames) {
   EXPECT_THROW(MakeExplorationPolicy("bogus"), Exception);
   EXPECT_THROW(MakePropagationPolicy("bogus"), Exception);
   EXPECT_THROW(MakeRecalculationPolicy("bogus"), Exception);
+  EXPECT_EQ(MakeRecalculationPolicy("soft-minimax")->GetName(), "soft-minimax");
 }
 
 }  // namespace

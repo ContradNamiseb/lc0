@@ -180,7 +180,10 @@ Search::Search(const NodeTree& tree, Backend* backend,
       propagation_policy_(MakePropagationPolicy(
           options.Get<std::string>(kPropagationId))),
       recalculation_policy_(MakeRecalculationPolicy(
-          options.Get<std::string>(kRecalculationId))) {
+          options.Get<std::string>(kRecalculationId),
+          options.Get<float>(kRecalcTempId),
+          static_cast<uint32_t>(options.Get<int>(kRecalcMinVisitsId)),
+          static_cast<uint32_t>(options.Get<int>(kRecalcIntervalId)))) {
   if (params_.GetMaxConcurrentSearchers() != 0) {
     pending_searchers_.store(params_.GetMaxConcurrentSearchers(),
                              std::memory_order_release);
@@ -2075,6 +2078,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float m_delta = 0.0f;
   uint32_t solid_threshold =
       static_cast<uint32_t>(params_.GetSolidTreeThreshold());
+  int cur_depth = node_to_process.depth;
   for (Node *n = node, *p; n != search_->root_node_->GetParent(); n = p) {
     p = n->GetParent();
 
@@ -2092,8 +2096,11 @@ void SearchWorker::DoBackupUpdateSingleNode(
           n, v_delta, d_delta, m_delta, n_to_fix);
     }
     if (!n->IsTerminal() &&
-        search_->recalculation_policy_->ShouldRecalculate(n)) {
-      search_->recalculation_policy_->Recalculate(n);
+        search_->recalculation_policy_->ShouldRecalculate(
+            n, node_to_process.multivisit)) {
+      const bool is_odd_depth = (cur_depth % 2) != 0;
+      search_->recalculation_policy_->Recalculate(
+          n, search_->GetDrawScore(is_odd_depth));
     }
     if (n->GetN() >= solid_threshold) {
       if (n->MakeSolid() && n == search_->root_node_) {
@@ -2119,6 +2126,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
     v = -v;
     v_delta = -v_delta;
     m++;
+    cur_depth--;
 
     // Update the stats.
     // Best move.

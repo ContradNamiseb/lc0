@@ -27,6 +27,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -49,9 +53,13 @@ class RecalculationPolicy {
 
   virtual std::string_view GetName() const = 0;
 
-  virtual bool ShouldRecalculate(const Node* node) const = 0;
+  // Returns true if @node should be recalculated after receiving @multivisit
+  // newly finalized visits.
+  virtual bool ShouldRecalculate(const Node* node, int multivisit) const = 0;
 
-  virtual void Recalculate(Node* node) const = 0;
+  // Recomputes @node's (WL, D, M) from its children using @draw_score from
+  // @node's side-to-move perspective.
+  virtual void Recalculate(Node* node, float draw_score) const = 0;
 };
 
 // Default strategy: no recalculation (matches classic search exactly).
@@ -59,14 +67,115 @@ class NoRecalculation : public RecalculationPolicy {
  public:
   std::string_view GetName() const override { return "none"; }
 
-  bool ShouldRecalculate(const Node* /*node*/) const override { return false; }
+  bool ShouldRecalculate(const Node* /*node*/,
+                         int /*multivisit*/) const override {
+    return false;
+  }
 
-  void Recalculate(Node* /*node*/) const override {}
+  void Recalculate(Node* /*node*/, float /*draw_score*/) const override {}
+};
+
+// Soft-minimax recalculation inspired by PR #963 / #1543 and issue #1734:
+// - Below @min_visits, leaves standard incremental averaging untouched.
+// - Once @node reaches @min_visits, triggers every @interval visits (robust
+//   to multivisit > 1 jumps).
+// - Recomputes WL/D/M as a softmax-weighted average of visited children:
+//     weight_i = N_i * exp((Q_i - Q_max) / temperature)   (for temperature > 0)
+//     weight_i = N_i                                      (for temperature == 0)
+//   Shifting by Q_max guarantees weight_i / N_i in (0, 1] with zero overflow.
+//   As temperature -> 0+, weights concentrate on the maximum-Q child(ren)
+//   (minimax). Writes back into classic::Node via AdjustForTerminal without
+//   expanding Node beyond 64 bytes.
+class SoftMinimaxRecalculation : public RecalculationPolicy {
+ public:
+  SoftMinimaxRecalculation(float temperature, uint32_t min_visits,
+                           uint32_t interval)
+      : temperature_(std::max(0.0f, temperature)),
+        min_visits_(std::max<uint32_t>(1u, min_visits)),
+        interval_(std::max<uint32_t>(1u, interval)) {}
+
+  std::string_view GetName() const override { return "soft-minimax"; }
+
+  bool ShouldRecalculate(const Node* node, int multivisit) const override {
+    if (!node || node->IsTerminal() || !node->HasChildren()) return false;
+    const uint32_t n = node->GetN();
+    if (n < min_visits_) return false;
+    if (interval_ <= 1u) return true;
+    const uint32_t mv = multivisit > 0 ? static_cast<uint32_t>(multivisit) : 1u;
+    const uint32_t old_n = n > mv ? n - mv : 0u;
+    if (old_n < min_visits_) return true;
+    return (n - min_visits_) / interval_ != (old_n - min_visits_) / interval_;
+  }
+
+  void Recalculate(Node* node, float draw_score) const override {
+    if (!node || node->IsTerminal() || !node->HasChildren()) return;
+    const uint32_t node_n = node->GetN();
+    if (node_n == 0 ||
+        node_n > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+      return;
+    }
+
+    float max_q = std::numeric_limits<float>::lowest();
+    bool has_visited = false;
+    for (const Node* child : node->VisitedNodes()) {
+      if (child->GetN() == 0) continue;
+      has_visited = true;
+      max_q = std::max(max_q, child->GetQ(draw_score));
+    }
+    if (!has_visited) return;
+
+    double weight_sum = 0.0;
+    double wl_sum = 0.0;
+    double d_sum = 0.0;
+    double m_sum = 0.0;
+    const double inv_temp =
+        temperature_ > 0.0f ? 1.0 / static_cast<double>(temperature_) : 0.0;
+
+    for (const Node* child : node->VisitedNodes()) {
+      const uint32_t cn = child->GetN();
+      if (cn == 0) continue;
+      double r = 1.0;
+      if (temperature_ > 0.0f) {
+        const double diff =
+            static_cast<double>(child->GetQ(draw_score)) -
+            static_cast<double>(max_q);
+        r = std::exp(diff * inv_temp);
+      }
+      const double w = r * static_cast<double>(cn);
+      weight_sum += w;
+      wl_sum += w * static_cast<double>(child->GetWL());
+      d_sum += w * static_cast<double>(child->GetD());
+      m_sum += w * static_cast<double>(child->GetM());
+    }
+    if (weight_sum <= 0.0) return;
+
+    // Children store WL from @node's side-to-move perspective; @node stores WL
+    // from @node's parent's perspective, so negate WL and add 1 ply to M.
+    const float new_wl = static_cast<float>(-(wl_sum / weight_sum));
+    const float new_d = static_cast<float>(d_sum / weight_sum);
+    const float new_m = static_cast<float>(m_sum / weight_sum + 1.0);
+
+    // AdjustForTerminal adds (multivisit * delta / n_). Passing multivisit = n_
+    // sets (wl_, d_, m_) directly to (new_wl, new_d, new_m) without altering
+    // classic::Node's 64-byte layout.
+    node->AdjustForTerminal(new_wl - node->GetWL(), new_d - node->GetD(),
+                            new_m - node->GetM(), static_cast<int>(node_n));
+  }
+
+ private:
+  float temperature_;
+  uint32_t min_visits_;
+  uint32_t interval_;
 };
 
 inline std::unique_ptr<RecalculationPolicy> MakeRecalculationPolicy(
-    const std::string& name) {
+    const std::string& name, float temperature = 0.07f,
+    uint32_t min_visits = 100, uint32_t interval = 10) {
   if (name == "none") return std::make_unique<NoRecalculation>();
+  if (name == "soft-minimax") {
+    return std::make_unique<SoftMinimaxRecalculation>(temperature, min_visits,
+                                                      interval);
+  }
   throw Exception("Unknown modular recalculation policy: " + name);
 }
 
