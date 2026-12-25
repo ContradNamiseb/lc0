@@ -1,0 +1,371 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+
+  Additional permission under GNU GPL version 3 section 7
+
+  If you modify this Program, or any covered work, by linking or
+  combining it with NVIDIA Corporation's libraries from the NVIDIA CUDA
+  Toolkit and the NVIDIA CUDA Deep Neural Network library (or a
+  modified version of those libraries), containing parts covered by the
+  terms of the respective license agreement, the licensors of this
+  Program grant you additional permission to convey the resulting work.
+*/
+
+#pragma once
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "search/classic/node.h"
+#include "utils/exception.h"
+#include "utils/random.h"
+
+namespace lczero {
+namespace modular {
+
+using classic::EdgeAndNode;
+using classic::Node;
+
+// Abstraction #1 from issue #1734: ordering children and selecting the move
+// to play at the root.
+class MoveSelector {
+ public:
+  virtual ~MoveSelector() = default;
+
+  virtual std::string_view GetName() const = 0;
+
+  // Returns up to @count ordered child edges of @parent. Used for MultiPV,
+  // verbosemovestats, ponder move selection, and best-child queries.
+  virtual std::vector<EdgeAndNode> OrderChildren(
+      Node* parent, int count, bool is_root, float draw_score,
+      const MoveList& root_move_filter) const = 0;
+
+  // Selects a single root move to play, respecting @temperature and
+  // @root_move_filter.
+  virtual EdgeAndNode SelectRootMove(
+      Node* root, float temperature, float fpu, float draw_score,
+      float visit_offset, float winpct_cutoff,
+      const MoveList& root_move_filter) const = 0;
+
+ protected:
+  enum EdgeRank {
+    kTerminalLoss,
+    kTablebaseLoss,
+    kNonTerminal,  // Non-terminal or terminal draw.
+    kTablebaseWin,
+    kTerminalWin,
+  };
+
+  static bool PassesRootFilter(const EdgeAndNode& edge, bool is_root,
+                               const MoveList& root_move_filter) {
+    if (!is_root || root_move_filter.empty()) return true;
+    return std::find(root_move_filter.begin(), root_move_filter.end(),
+                     edge.GetMove()) != root_move_filter.end();
+  }
+
+  static EdgeRank GetEdgeRank(const EdgeAndNode& edge) {
+    const auto wl = edge.GetWL(0.0f);
+    // Not safe to access IsTerminal if GetN is 0.
+    if (edge.GetN() == 0 || !edge.IsTerminal() || !wl) {
+      return kNonTerminal;
+    }
+    if (edge.IsTbTerminal()) {
+      return wl < 0.0f ? kTablebaseLoss : kTablebaseWin;
+    }
+    return wl < 0.0f ? kTerminalLoss : kTerminalWin;
+  }
+
+  // Compares terminal rank and terminal draws. Returns > 0 if a is preferred,
+  // < 0 if b is preferred, or 0 if both are regular non-terminal edges.
+  static int CompareTerminalState(const EdgeAndNode& a, const EdgeAndNode& b) {
+    const auto a_rank = GetEdgeRank(a);
+    const auto b_rank = GetEdgeRank(b);
+    if (a_rank != b_rank) return a_rank > b_rank ? 1 : -1;
+
+    // Both are terminal draws.
+    if (a_rank == kNonTerminal && a.GetN() != 0 && b.GetN() != 0 &&
+        a.IsTerminal() && b.IsTerminal()) {
+      if (a.IsTbTerminal() != b.IsTbTerminal()) {
+        // Prefer non-tablebase draws.
+        return a.IsTbTerminal() < b.IsTbTerminal() ? 1 : -1;
+      }
+      const float a_m = a.GetM(0.0f);
+      const float b_m = b.GetM(0.0f);
+      if (a_m != b_m) return a_m < b_m ? 1 : -1;
+      return 0;
+    }
+
+    if (a_rank > kNonTerminal) {
+      // Winning: prefer shorter win.
+      const float a_m = a.GetM(0.0f);
+      const float b_m = b.GetM(0.0f);
+      if (a_m != b_m) return a_m < b_m ? 1 : -1;
+      return 0;
+    }
+    if (a_rank < kNonTerminal) {
+      // Losing: prefer longer loss.
+      const float a_m = a.GetM(0.0f);
+      const float b_m = b.GetM(0.0f);
+      if (a_m != b_m) return a_m > b_m ? 1 : -1;
+      return 0;
+    }
+    return 0;
+  }
+
+  static std::vector<EdgeAndNode> CollectFilteredEdges(
+      Node* parent, bool is_root, const MoveList& root_move_filter) {
+    std::vector<EdgeAndNode> edges;
+    for (auto& edge : parent->Edges()) {
+      if (!PassesRootFilter(edge, is_root, root_move_filter)) continue;
+      edges.push_back(edge);
+    }
+    return edges;
+  }
+
+  static EdgeAndNode SelectWithTemperature(Node* root, float temperature,
+                                           float fpu, float draw_score,
+                                           float visit_offset,
+                                           float winpct_cutoff,
+                                           const MoveList& root_move_filter) {
+    std::vector<float> cumulative_sums;
+    float sum = 0.0f;
+    float max_n = 0.0f;
+    float max_eval = -1.0f;
+
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (edge.GetN() + visit_offset > max_n) {
+        max_n = edge.GetN() + visit_offset;
+        max_eval = edge.GetQ(fpu, draw_score);
+      }
+    }
+
+    const float min_eval = max_eval - winpct_cutoff / 50.0f;
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (edge.GetQ(fpu, draw_score) < min_eval) continue;
+      sum += std::pow(
+          std::max(0.0f,
+                   (max_n <= 0.0f
+                        ? edge.GetP()
+                        : ((static_cast<float>(edge.GetN()) + visit_offset) /
+                           max_n))),
+          1.0f / temperature);
+      cumulative_sums.push_back(sum);
+    }
+    assert(sum > 0.0f);
+
+    const float toss = Random::Get().GetFloat(cumulative_sums.back());
+    int idx = static_cast<int>(
+        std::lower_bound(cumulative_sums.begin(), cumulative_sums.end(), toss) -
+        cumulative_sums.begin());
+
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      if (edge.GetQ(fpu, draw_score) < min_eval) continue;
+      if (idx-- == 0) return edge;
+    }
+    assert(false);
+    return {};
+  }
+};
+
+// Default strategy: matches classic search exactly (terminal rank, then most
+// visits, then highest Q, then highest prior).
+class VisitsMoveSelector : public MoveSelector {
+ public:
+  std::string_view GetName() const override { return "visits"; }
+
+  std::vector<EdgeAndNode> OrderChildren(
+      Node* parent, int count, bool is_root, float draw_score,
+      const MoveList& root_move_filter) const override {
+    if (parent->GetN() == 0) return {};
+    std::vector<EdgeAndNode> edges =
+        CollectFilteredEdges(parent, is_root, root_move_filter);
+    const auto middle = (static_cast<int>(edges.size()) > count)
+                            ? edges.begin() + count
+                            : edges.end();
+    std::partial_sort(
+        edges.begin(), middle, edges.end(),
+        [draw_score](const auto& a, const auto& b) {
+          const auto a_rank = GetEdgeRank(a);
+          const auto b_rank = GetEdgeRank(b);
+          const bool both_non_terminal =
+              (a_rank == kNonTerminal && b_rank == kNonTerminal &&
+               !(a.GetN() != 0 && b.GetN() != 0 && a.IsTerminal() &&
+                 b.IsTerminal()));
+          if (!both_non_terminal) {
+            return CompareTerminalState(a, b) > 0;
+          }
+          if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
+          const float a_q = a.GetQ(0.0f, draw_score);
+          const float b_q = b.GetQ(0.0f, draw_score);
+          if (a_q != b_q) return a_q > b_q;
+          return a.GetP() > b.GetP();
+        });
+    if (count < static_cast<int>(edges.size())) {
+      edges.resize(count);
+    }
+    return edges;
+  }
+
+  EdgeAndNode SelectRootMove(Node* root, float temperature, float fpu,
+                             float draw_score, float visit_offset,
+                             float winpct_cutoff,
+                             const MoveList& root_move_filter) const override {
+    if (temperature > 0.0f) {
+      return SelectWithTemperature(root, temperature, fpu, draw_score,
+                                   visit_offset, winpct_cutoff,
+                                   root_move_filter);
+    }
+    auto res =
+        OrderChildren(root, 1, /*is_root=*/true, draw_score, root_move_filter);
+    return res.empty() ? EdgeAndNode() : res.front();
+  }
+};
+
+// Lower-confidence-bound ordering for non-terminal edges:
+// score = Q - z / sqrt(N) for visited edges (unvisited edges fall back behind
+// visited ones ordered by prior). Uses 1 / sqrt(N) rather than sqrt((1-Q^2)/N)
+// so a single-visit +1.0 eval does not collapse to zero uncertainty.
+class LcbMoveSelector : public MoveSelector {
+ public:
+  explicit LcbMoveSelector(float z) : z_(z) {}
+
+  std::string_view GetName() const override { return "lcb"; }
+
+  std::vector<EdgeAndNode> OrderChildren(
+      Node* parent, int count, bool is_root, float draw_score,
+      const MoveList& root_move_filter) const override {
+    if (parent->GetN() == 0) return {};
+    std::vector<EdgeAndNode> edges =
+        CollectFilteredEdges(parent, is_root, root_move_filter);
+    const auto middle = (static_cast<int>(edges.size()) > count)
+                            ? edges.begin() + count
+                            : edges.end();
+    const float z = z_;
+    std::partial_sort(
+        edges.begin(), middle, edges.end(),
+        [draw_score, z](const auto& a, const auto& b) {
+          const auto a_rank = GetEdgeRank(a);
+          const auto b_rank = GetEdgeRank(b);
+          const bool both_non_terminal =
+              (a_rank == kNonTerminal && b_rank == kNonTerminal &&
+               !(a.GetN() != 0 && b.GetN() != 0 && a.IsTerminal() &&
+                 b.IsTerminal()));
+          if (!both_non_terminal) {
+            return CompareTerminalState(a, b) > 0;
+          }
+          const bool a_visited = a.GetN() > 0;
+          const bool b_visited = b.GetN() > 0;
+          if (a_visited != b_visited) return a_visited;
+          if (!a_visited) return a.GetP() > b.GetP();
+          const float a_lcb =
+              a.GetQ(0.0f, draw_score) - z / std::sqrt(static_cast<float>(a.GetN()));
+          const float b_lcb =
+              b.GetQ(0.0f, draw_score) - z / std::sqrt(static_cast<float>(b.GetN()));
+          if (a_lcb != b_lcb) return a_lcb > b_lcb;
+          if (a.GetN() != b.GetN()) return a.GetN() > b.GetN();
+          return a.GetP() > b.GetP();
+        });
+    if (count < static_cast<int>(edges.size())) {
+      edges.resize(count);
+    }
+    return edges;
+  }
+
+  EdgeAndNode SelectRootMove(Node* root, float temperature, float fpu,
+                             float draw_score, float visit_offset,
+                             float winpct_cutoff,
+                             const MoveList& root_move_filter) const override {
+    if (temperature > 0.0f) {
+      return SelectWithTemperature(root, temperature, fpu, draw_score,
+                                   visit_offset, winpct_cutoff,
+                                   root_move_filter);
+    }
+    auto res =
+        OrderChildren(root, 1, /*is_root=*/true, draw_score, root_move_filter);
+    return res.empty() ? EdgeAndNode() : res.front();
+  }
+
+ private:
+  float z_;
+};
+
+// Issue #1732 / #1734 policy-weighted root move sampling. Moves below
+// @min_prob are excluded; if all filtered moves fall below @min_prob, falls
+// back to the highest-prior legal move passing @root_move_filter.
+// Child ordering (PV, verbosemovestats, MakeSolid) uses VisitsMoveSelector.
+class PolicySamplingMoveSelector : public VisitsMoveSelector {
+ public:
+  explicit PolicySamplingMoveSelector(float min_prob) : min_prob_(min_prob) {}
+
+  std::string_view GetName() const override { return "policy"; }
+
+  EdgeAndNode SelectRootMove(Node* root, float /*temperature*/, float /*fpu*/,
+                             float /*draw_score*/, float /*visit_offset*/,
+                             float /*winpct_cutoff*/,
+                             const MoveList& root_move_filter) const override {
+    std::vector<EdgeAndNode> candidates;
+    float sum = 0.0f;
+    EdgeAndNode fallback;
+    float best_p = -1.0f;
+
+    for (auto& edge : root->Edges()) {
+      if (!PassesRootFilter(edge, /*is_root=*/true, root_move_filter)) continue;
+      const float p = edge.GetP();
+      if (p > best_p) {
+        best_p = p;
+        fallback = edge;
+      }
+      if (p >= min_prob_ && p > 0.0f) {
+        candidates.push_back(edge);
+        sum += p;
+      }
+    }
+
+    if (candidates.empty() || sum <= 0.0f) return fallback;
+
+    float toss = Random::Get().GetFloat(sum);
+    for (const auto& edge : candidates) {
+      toss -= edge.GetP();
+      if (toss <= 0.0f) return edge;
+    }
+    return candidates.back();
+  }
+
+ private:
+  float min_prob_;
+};
+
+inline std::unique_ptr<MoveSelector> MakeMoveSelector(
+    const std::string& name, float lcb_z, float policy_min_prob) {
+  if (name == "visits") return std::make_unique<VisitsMoveSelector>();
+  if (name == "lcb") return std::make_unique<LcbMoveSelector>(lcb_z);
+  if (name == "policy") {
+    return std::make_unique<PolicySamplingMoveSelector>(policy_min_prob);
+  }
+  throw Exception("Unknown modular move selector: " + name);
+}
+
+}  // namespace modular
+}  // namespace lczero

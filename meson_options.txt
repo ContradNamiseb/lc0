@@ -270,6 +270,11 @@ option('dag_classic',
        value: true,
        description: 'Enable dag-classic search algorithm')
 
+option('modular_search',
+       type: 'boolean',
+       value: true,
+       description: 'Enable modular search algorithm (issue #1734)')
+
 option('nvcc',
        type: 'boolean',
        value: true,

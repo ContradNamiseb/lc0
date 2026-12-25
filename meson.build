@@ -236,6 +236,16 @@ if get_option('dag_classic')
 endif
 
 #############################################################################
+## MODULAR SEARCH (#1734)
+#############################################################################
+if get_option('modular_search')
+  files += [
+    'src/search/modular/search.cc',
+    'src/search/modular/wrapper.cc',
+  ]
+endif
+
+#############################################################################
 ## BACKENDS
 #############################################################################
 
@@ -1194,6 +1204,18 @@ if get_option('gtest')
                'src/neural/memcache.cc', pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, gmock]),
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
+
+  if get_option('modular_search')
+    test('ModularSearchTest',
+      executable('modular_search_test',
+                 'src/search/modular/modular_search_test.cc',
+                 'src/search/classic/node.cc',
+                 'src/search/classic/params.cc',
+                 'src/search/register.cc',
+                 pb_files,
+      include_directories: includes, link_with: lc0_lib, dependencies: gtest),
+      args: '--gtest_output=xml:modular_search_test.xml', timeout: 90)
+  endif
 endif
 
 
