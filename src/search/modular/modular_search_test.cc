@@ -788,10 +788,12 @@ TEST(ModularSearchTest, BandedTbShapingPreservesOrderingForWinsAndLosses) {
 
   auto it = root->Edges();
   Node* win_node = it.GetOrSpawnNode(root);
+  win_node->CreateEdges({MakeWhiteMove("e7e5")});
   win_node->SetBounds(GameResult::WHITE_WON, GameResult::WHITE_WON,
                       /*tb_bound=*/true);
   ++it;
   Node* loss_node = it.GetOrSpawnNode(root);
+  loss_node->CreateEdges({MakeWhiteMove("e7e5")});
   loss_node->SetBounds(GameResult::BLACK_WON, GameResult::BLACK_WON,
                        /*tb_bound=*/true);
 
