@@ -61,8 +61,11 @@ class RecalculationPolicy {
   virtual bool ShouldRecalculate(const Node* node, int multivisit) const = 0;
 
   // Recomputes @node's (WL, D, M) from its children using @draw_score from
-  // @node's side-to-move perspective.
-  virtual void Recalculate(Node* node, float draw_score) const = 0;
+  // @node's side-to-move perspective. When @is_root is true, policies that
+  // apply softmax weighting should fall back to visit-weighted averaging so
+  // root FPU reduction is not inflated (root has no parent reading its WL).
+  virtual void Recalculate(Node* node, float draw_score,
+                           bool is_root = false) const = 0;
 };
 
 // Default strategy: no recalculation (matches baseline MCTS behavior).
@@ -75,7 +78,8 @@ class NoRecalculation : public RecalculationPolicy {
     return false;
   }
 
-  void Recalculate(Node* /*node*/, float /*draw_score*/) const override {}
+  void Recalculate(Node* /*node*/, float /*draw_score*/,
+                   bool /*is_root*/ = false) const override {}
 };
 
 // Soft-minimax recalculation inspired by PR #963 / #1543 and issue #1734:
@@ -114,7 +118,8 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
     return (n - min_visits_) / interval_ != (old_n - min_visits_) / interval_;
   }
 
-  void Recalculate(Node* node, float draw_score) const override {
+  void Recalculate(Node* node, float draw_score,
+                   bool is_root = false) const override {
     if (!node || node->IsTerminal() || !node->HasChildren()) return;
     const auto [lo, hi] = node->GetBounds();
     if (lo == hi && lo != GameResult::DRAW) return;
@@ -124,24 +129,14 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
       return;
     }
 
-    float max_q = std::numeric_limits<float>::lowest();
-    bool has_visited = false;
-    for (const Node* child : node->VisitedNodes()) {
-      if (child->GetN() == 0) continue;
-      has_visited = true;
-      max_q = std::max(max_q, child->GetQ(draw_score));
-    }
-    if (!has_visited) return;
-
-    double weight_sum = 0.0;
-    double wl_sum = 0.0;
-    double d_sum = 0.0;
-    double m_sum = 0.0;
     // Smoothly ramp inverse temperature from 0 at min_visits_ toward
     // 1 / temperature_ as node_n matures, avoiding a one-sided cliff at
     // N == min_visits_ before depth+1 children have matured.
+    // At the root node (is_root == true), keep inv_temp == 0 (pure
+    // visit-weighted averaging) so root's Q tracks its children without
+    // softmax-inflating root FPU for unvisited root moves.
     float inv_temp = 0.0f;
-    if (temperature_ > 0.0f) {
+    if (!is_root && temperature_ > 0.0f) {
       const float maturity =
           (min_visits_ <= 1u)
               ? 1.0f
@@ -151,6 +146,22 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
                      : 0.0f);
       inv_temp = maturity / temperature_;
     }
+
+    float max_q = std::numeric_limits<float>::lowest();
+    if (inv_temp > 0.0f) {
+      bool has_visited = false;
+      for (const Node* child : node->VisitedNodes()) {
+        if (child->GetN() == 0) continue;
+        has_visited = true;
+        max_q = std::max(max_q, child->GetQ(draw_score));
+      }
+      if (!has_visited) return;
+    }
+
+    double weight_sum = 0.0;
+    double wl_sum = 0.0;
+    double d_sum = 0.0;
+    double m_sum = 0.0;
 
     for (const Node* child : node->VisitedNodes()) {
       const uint32_t cn = child->GetN();

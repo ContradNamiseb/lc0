@@ -2366,7 +2366,8 @@ void SearchWorker::FlushRecalculationCandidates()
     // Depth is 1-based (root == 1), matching PickNodesToExtendTask.
     const float draw_score =
         ((depth % 2) == 0) ? odd_draw_score : even_draw_score;
-    search_->recalculation_policy_->Recalculate(node, draw_score);
+    const bool is_root = (node == search_->root_node_);
+    search_->recalculation_policy_->Recalculate(node, draw_score, is_root);
   }
   recalc_candidates_.clear();
 
@@ -2428,8 +2429,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
       } else {
         // Depth is 1-based (root == 1), so even cur_depth is 0-based odd depth.
         const bool is_odd_depth = (cur_depth % 2) == 0;
+        const bool is_root = (n == search_->root_node_);
         search_->recalculation_policy_->Recalculate(
-            n, search_->GetDrawScore(is_odd_depth));
+            n, search_->GetDrawScore(is_odd_depth), is_root);
       }
     }
     if (n->GetN() >= solid_threshold) {

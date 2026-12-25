@@ -1665,8 +1665,9 @@ TEST(ModularSearchTest, SelectWithTemperatureZeroSumFallsBackDeterministically) 
 }
 
 TEST(ModularSearchTest, SoftMinimaxBackupDrawScoreParityAndBottomUpBatchSync) {
-  // Verify P0-3 (1-based cur_depth parity for DrawScore != 0) and P1-1
-  // (batch-deferred bottom-up recalculation updates child then parent).
+  // Verify P0-3 (1-based cur_depth parity for DrawScore != 0), P1-1
+  // (batch-deferred bottom-up recalculation updates child then parent), and
+  // root FPU invariance (root uses pure visit-weighted averaging, not softmax).
   NodeTree tree;
   tree.ResetToPosition(ChessBoard::kStartposFen, {});  // White to move (even).
   Node* root = tree.GetCurrentHead();
@@ -1674,26 +1675,35 @@ TEST(ModularSearchTest, SoftMinimaxBackupDrawScoreParityAndBottomUpBatchSync) {
   ASSERT_TRUE(root->TryStartScoreUpdate());
   root->FinalizeScoreUpdate(0.0f, 0.0f, 20.0f, 1);
 
-  // Child 0 (e2e4): WL=0.0, D=1.0 (pure draw).
-  // Child 1 (d2d4): WL=0.1, D=0.0 (slight advantage).
-  // With DrawScore = +0.5 (White's perspective):
-  //   GetDrawScore(false) at root (White to move, even) == -0.5!
-  //   Wait: Search::GetDrawScore(is_odd_depth) returns
-  //   (is_odd_depth == IsBlackToMove() ? DrawScore : -DrawScore).
-  //   For White to move (IsBlackToMove == false):
-  //     even depth (root, is_odd_depth=false): +DrawScore = +0.5!
-  //     odd depth (child, is_odd_depth=true):  -DrawScore = -0.5!
-  // So at root with DrawScore = +0.5, Child 0 has Q = 0.0 + 0.5*1.0 = +0.5 >
-  // Child 1's Q = 0.1 -> root should prefer Child 0 (D -> 1.0)!
-  // Previously (inverted parity), root used -0.5 and preferred Child 1 (D -> 0)!
-  AddVisits(root, 0, 0.0f, 1.0f, 20.0f, 60);
-  AddVisits(root, 1, 0.1f, 0.0f, 20.0f, 59);
-  root->IncrementNInFlight(119);
-  root->FinalizeScoreUpdate(-0.05f, 0.5f, 21.0f, 119);
+  // Give root two children: e2e4 (expanded with 2 replies) and d2d4 (leaf).
+  // Depth 1 = root (White to move, even -> draw_score = +0.5).
+  // Depth 2 = e2e4 (Black to move, odd  -> draw_score = -0.5).
+  // Under e2e4 (Black to move, draw_score = -0.5):
+  //   Reply 0 (c7c5): WL=0.0, D=1.0 -> Q = 0.0 + (-0.5)*1.0 = -0.5
+  //   Reply 1 (e7e5): WL=0.1, D=0.0 -> Q = +0.1
+  // With correct odd-depth draw_score (-0.5), e2e4 (Black) strongly prefers
+  // Reply 1 (D -> 0.0, WL -> -0.1 from parent White's perspective).
+  // Previously (inverted parity), e2e4 used +0.5 and preferred Reply 0 (D->1).
+  auto root_it = root->Edges();
+  Node* child_e2e4 = root_it.GetOrSpawnNode(root);
+  child_e2e4->CreateEdges({MakeWhiteMove("c2c4"), MakeWhiteMove("e2e4")});
+  ASSERT_TRUE(child_e2e4->TryStartScoreUpdate());
+  child_e2e4->FinalizeScoreUpdate(0.0f, 0.0f, 20.0f, 1);
+  AddVisits(child_e2e4, 0, 0.0f, 1.0f, 20.0f, 60);
+  AddVisits(child_e2e4, 1, 0.1f, 0.0f, 20.0f, 59);
+  child_e2e4->IncrementNInFlight(119);
+  child_e2e4->FinalizeScoreUpdate(-0.05f, 0.5f, 21.0f, 119);
 
-  auto it = root->Edges();
-  ++it;
-  Node* child1 = it.node();
+  // Also add d2d4 with high Q (WL=+0.5, D=0.0, 20 visits) so softmax at root
+  // would pull root's WL sharply toward -0.5, while pure visit-weighted
+  // averaging at root keeps root proportional to visits (~121 vs 20).
+  AddVisits(root, 1, 0.5f, 0.0f, 20.0f, 20);
+  root->IncrementNInFlight(140);
+  root->FinalizeScoreUpdate(0.0f, 0.4f, 22.0f, 140);
+
+  auto c_it = child_e2e4->Edges();
+  ++c_it;
+  Node* reply_e7e5 = c_it.node();
 
   DummyBackend backend;
   ModularOptions opts;
@@ -1708,15 +1718,27 @@ TEST(ModularSearchTest, SoftMinimaxBackupDrawScoreParityAndBottomUpBatchSync) {
                 opts.Get(), nullptr);
   SearchWorker worker(&search, search.GetParams());
 
-  ASSERT_TRUE(child1->TryStartScoreUpdate());
+  ASSERT_TRUE(reply_e7e5->TryStartScoreUpdate());
+  ASSERT_TRUE(child_e2e4->TryStartScoreUpdate());
   ASSERT_TRUE(root->TryStartScoreUpdate());
-  ModularSearchTestPeer::Backup(worker, child1, 0.1f, 0.0f, 20.0f,
-                                /*depth=*/2, /*multivisit=*/1,
+  ModularSearchTestPeer::Backup(worker, reply_e7e5, 0.1f, 0.0f, 20.0f,
+                                /*depth=*/3, /*multivisit=*/1,
                                 /*defer_recalc=*/true);
   ModularSearchTestPeer::FlushRecalc(worker);
-  // Root must have selected draw child (D ~= 1.0, WL ~= 0.0) using +0.5!
-  EXPECT_NEAR(root->GetD(), 1.0f, 1e-3f);
-  EXPECT_NEAR(root->GetWL(), 0.0f, 1e-3f);
+
+  // Depth-2 child_e2e4 (Black to move) used draw_score=-0.5 and selected
+  // reply_e7e5 (D ~= 0.0, WL ~= -0.1 from White's perspective).
+  EXPECT_NEAR(child_e2e4->GetD(), 0.0f, 1e-3f);
+  EXPECT_NEAR(child_e2e4->GetWL(), -0.1f, 1e-3f);
+
+  // Root absorbed child_e2e4's updated WL/D in the same batch using pure
+  // visit-weighted averaging (NO softmax inflation toward d2d4's +0.5):
+  //   expected_child_avg_wl = (121 * (-0.1) + 20 * 0.5) / 141 = -2.1 / 141
+  //   root->GetWL() = -expected_child_avg_wl ~= +0.0149
+  // (Had root used softmax at temp=0.02, root->GetWL() would have jumped to
+  //  ~-0.50, inflating root FPU by > +0.50!)
+  EXPECT_NEAR(root->GetD(), 0.0f, 1e-3f);
+  EXPECT_NEAR(root->GetWL(), 2.1f / 141.0f, 2e-3f);
 }
 
 }  // namespace
