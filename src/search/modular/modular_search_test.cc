@@ -1741,6 +1741,40 @@ TEST(ModularSearchTest, SoftMinimaxBackupDrawScoreParityAndBottomUpBatchSync) {
   EXPECT_NEAR(root->GetWL(), 2.1f / 141.0f, 2e-3f);
 }
 
+TEST(ModularSearchTest, SoftMinimaxResistsOneVisitOutlierAndScalesInterval) {
+  auto tree =
+      MakeRootWithMoves({{"e2e4", 0.5f}, {"d2d4", 0.3f}, {"c2c4", 0.2f}});
+  Node* root = tree->GetCurrentHead();
+  // Deep verified PV (9,500 visits, WL=+0.10), secondary line (499 visits,
+  // WL=+0.05), and a 1-visit unverified horizon outlier (WL=+0.85).
+  AddVisits(root, 0, 0.10f, 0.0f, 20.0f, 9500);
+  AddVisits(root, 1, 0.05f, 0.0f, 20.0f, 499);
+  AddVisits(root, 2, 0.85f, 0.0f, 20.0f, 1);
+  root->IncrementNInFlight(10000);
+  root->FinalizeScoreUpdate(-0.098f, 0.0f, 21.0f, 10000);
+
+  SoftMinimaxRecalculation recalc(/*temperature=*/0.07f, /*min_visits=*/100,
+                                  /*interval=*/10);
+  // Proportional interval scaling: at N=10,001, eff_interval = max(10, 500)
+  // = 500, so a 10-visit increment does not trigger redundant scans every batch.
+  EXPECT_FALSE(recalc.ShouldRecalculate(root, 10));
+
+  // Non-root softmax must NOT let the 1-visit +0.85 outlier hijack the 9,500-
+  // visit +0.10 PV (previously WL jumped toward -0.85).
+  recalc.Recalculate(root, /*draw_score=*/0.0f, /*is_root=*/false);
+  EXPECT_NEAR(root->GetWL(), -0.10f, 0.01f);
+
+  // Conversely, a proven EndOfGame terminal winning child (even with N=1) has
+  // zero estimation variance and is not shrunk toward the mean.
+  auto it = root->Edges();
+  ++it;
+  ++it;
+  it.node()->MakeTerminal(GameResult::WHITE_WON, 1.0f,
+                          Node::Terminal::EndOfGame);
+  recalc.Recalculate(root, /*draw_score=*/0.0f, /*is_root=*/false);
+  EXPECT_LT(root->GetWL(), -0.50f);
+}
+
 }  // namespace
 }  // namespace modular
 }  // namespace lczero

@@ -490,6 +490,7 @@ class SearchWorker {
   // Batch-deduplicated (1-based depth, Node*) candidates for bottom-up
   // recalculation, flushed before MakeSolid() and at batch end.
   std::vector<std::pair<int, Node*>> recalc_candidates_;
+  std::vector<Node*> recalc_level_nodes_;
   bool exiting_ = false;
   friend struct ModularSearchTestPeer;
 };

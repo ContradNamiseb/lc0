@@ -2331,45 +2331,56 @@ void SearchWorker::FlushRecalculationCandidates()
     REQUIRES(search_->nodes_mutex_) {
   if (recalc_candidates_.empty()) return;
 
-  // Include non-terminal ancestors up to root_node_ so parent values absorb
-  // freshly recalculated children in the same batch without interval lag.
+  // Process triggered candidates strictly bottom-up (largest 1-based depth
+  // first), deduplicating per depth level and propagating upward to a parent
+  // only when the child's value shifted meaningfully (>= 1e-3 in WL or D).
+  // This absorbs real tactical shifts in the same batch without rescanning
+  // high-visit ancestor spines up to root on every minor refinement.
   Node* const root_parent = search_->root_node_->GetParent();
-  const size_t initial_count = recalc_candidates_.size();
-  for (size_t i = 0; i < initial_count; ++i) {
-    int anc_depth = recalc_candidates_[i].first - 1;
-    for (Node* anc = recalc_candidates_[i].second->GetParent();
-         anc != nullptr && anc != root_parent && anc_depth >= 1;
-         anc = anc->GetParent(), --anc_depth) {
-      if (!anc->IsTerminal()) {
-        recalc_candidates_.emplace_back(anc_depth, anc);
+  const float even_draw_score = search_->GetDrawScore(false);
+  const float odd_draw_score = search_->GetDrawScore(true);
+
+  while (!recalc_candidates_.empty()) {
+    int max_depth = 0;
+    for (const auto& [depth, node] : recalc_candidates_) {
+      if (depth > max_depth) max_depth = depth;
+    }
+    // Extract all entries at @max_depth into a retained workspace buffer.
+    recalc_level_nodes_.clear();
+    size_t write_idx = 0;
+    for (size_t i = 0; i < recalc_candidates_.size(); ++i) {
+      if (recalc_candidates_[i].first == max_depth) {
+        recalc_level_nodes_.push_back(recalc_candidates_[i].second);
+      } else {
+        recalc_candidates_[write_idx++] = recalc_candidates_[i];
+      }
+    }
+    recalc_candidates_.resize(write_idx);
+
+    std::sort(recalc_level_nodes_.begin(), recalc_level_nodes_.end());
+    recalc_level_nodes_.erase(
+        std::unique(recalc_level_nodes_.begin(), recalc_level_nodes_.end()),
+        recalc_level_nodes_.end());
+
+    // Depth is 1-based (root == 1), matching PickNodesToExtendTask.
+    const float draw_score =
+        ((max_depth % 2) == 0) ? odd_draw_score : even_draw_score;
+    for (Node* node : recalc_level_nodes_) {
+      if (!node || node->IsTerminal()) continue;
+      const float old_wl = node->GetWL();
+      const float old_d = node->GetD();
+      const bool is_root = (node == search_->root_node_);
+      search_->recalculation_policy_->Recalculate(node, draw_score, is_root);
+      if (!is_root && max_depth > 1 &&
+          (std::abs(node->GetWL() - old_wl) >= 1e-3f ||
+           std::abs(node->GetD() - old_d) >= 1e-3f)) {
+        Node* anc = node->GetParent();
+        if (anc != nullptr && anc != root_parent && !anc->IsTerminal()) {
+          recalc_candidates_.emplace_back(max_depth - 1, anc);
+        }
       }
     }
   }
-
-  // Process bottom-up (largest 1-based depth first) and deduplicate so each
-  // dirty node recalculates at most once per batch.
-  std::sort(recalc_candidates_.begin(), recalc_candidates_.end(),
-            [](const auto& a, const auto& b) {
-              if (a.first != b.first) return a.first > b.first;
-              return a.second < b.second;
-            });
-  recalc_candidates_.erase(
-      std::unique(recalc_candidates_.begin(), recalc_candidates_.end(),
-                  [](const auto& a, const auto& b) {
-                    return a.second == b.second;
-                  }),
-      recalc_candidates_.end());
-
-  const float even_draw_score = search_->GetDrawScore(false);
-  const float odd_draw_score = search_->GetDrawScore(true);
-  for (const auto& [depth, node] : recalc_candidates_) {
-    // Depth is 1-based (root == 1), matching PickNodesToExtendTask.
-    const float draw_score =
-        ((depth % 2) == 0) ? odd_draw_score : even_draw_score;
-    const bool is_root = (node == search_->root_node_);
-    search_->recalculation_policy_->Recalculate(node, draw_score, is_root);
-  }
-  recalc_candidates_.clear();
 
   if (!search_->move_selector_->OrdersByVisitCount() &&
       search_->root_node_->HasChildren()) {
@@ -2404,6 +2415,8 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float m_delta = 0.0f;
   uint32_t solid_threshold =
       static_cast<uint32_t>(params_.GetSolidTreeThreshold());
+  const bool recalc_enabled =
+      defer_recalc || search_->recalculation_policy_->IsEnabled();
   int cur_depth = node_to_process.depth;
   for (Node *n = node, *p; n != search_->root_node_->GetParent(); n = p) {
     p = n->GetParent();
@@ -2421,7 +2434,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       search_->propagation_policy_->AdjustForTerminal(
           n, v_delta, d_delta, m_delta, n_to_fix);
     }
-    if (!n->IsTerminal() &&
+    if (recalc_enabled && !n->IsTerminal() &&
         search_->recalculation_policy_->ShouldRecalculate(
             n, node_to_process.multivisit)) {
       if (defer_recalc) {

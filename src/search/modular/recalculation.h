@@ -115,7 +115,12 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
     const uint32_t mv = multivisit > 0 ? static_cast<uint32_t>(multivisit) : 1u;
     const uint32_t old_n = n > mv ? n - mv : 0u;
     if (old_n < min_visits_) return true;
-    return (n - min_visits_) / interval_ != (old_n - min_visits_) / interval_;
+    // Scale the cadence with node visit count (~5% visit growth once large) so
+    // deep 100k+ trees do not rescan high-visit spines on every minibatch while
+    // preserving exact @interval_ cadence near @min_visits_.
+    const uint32_t eff_interval = std::max(interval_, n / 20u);
+    return (n - min_visits_) / eff_interval !=
+           (old_n - min_visits_) / eff_interval;
   }
 
   void Recalculate(Node* node, float draw_score,
@@ -147,35 +152,82 @@ class SoftMinimaxRecalculation : public RecalculationPolicy {
       inv_temp = maturity / temperature_;
     }
 
-    float max_q = std::numeric_limits<float>::lowest();
-    if (inv_temp > 0.0f) {
-      bool has_visited = false;
-      for (const Node* child : node->VisitedNodes()) {
-        if (child->GetN() == 0) continue;
-        has_visited = true;
-        max_q = std::max(max_q, child->GetQ(draw_score));
-      }
-      if (!has_visited) return;
-    }
-
     double weight_sum = 0.0;
     double wl_sum = 0.0;
     double d_sum = 0.0;
     double m_sum = 0.0;
 
-    for (const Node* child : node->VisitedNodes()) {
-      const uint32_t cn = child->GetN();
-      if (cn == 0) continue;
-      float r = 1.0f;
-      if (inv_temp > 0.0f) {
-        const float diff = child->GetQ(draw_score) - max_q;
-        r = FastExp(diff * inv_temp);
+    if (inv_temp <= 0.0f) {
+      // Single pass for visit-weighted averaging (root, temp=0, or ramp start).
+      for (const Node* child : node->VisitedNodes()) {
+        const uint32_t cn = child->GetN();
+        if (cn == 0) continue;
+        const double w = static_cast<double>(cn);
+        weight_sum += w;
+        wl_sum += w * static_cast<double>(child->GetWL());
+        d_sum += w * static_cast<double>(child->GetD());
+        m_sum += w * static_cast<double>(child->GetM());
       }
-      const double w = static_cast<double>(r) * static_cast<double>(cn);
-      weight_sum += w;
-      wl_sum += w * static_cast<double>(child->GetWL());
-      d_sum += w * static_cast<double>(child->GetD());
-      m_sum += w * static_cast<double>(child->GetM());
+    } else {
+      // Gather visited child stats in one pointer traversal, then apply
+      // empirical-Bayes shrinkage toward the visit-weighted mean Q for
+      // non-terminal children so low-visit horizon outliers (e.g. N=1 leaves
+      // with optimistic static eval) cannot hijack max_q and crush deep PVs.
+      struct ChildStat {
+        float q;
+        float wl;
+        float d;
+        float m;
+        uint32_t cn;
+        bool is_terminal;
+      };
+      constexpr int kMaxLegalMoves = 256;
+      ChildStat stats[kMaxLegalMoves];
+      int count = 0;
+      double total_cn = 0.0;
+      double q_cn_sum = 0.0;
+
+      for (const Node* child : node->VisitedNodes()) {
+        const uint32_t cn = child->GetN();
+        if (cn == 0 || count >= kMaxLegalMoves) continue;
+        const float q = child->GetQ(draw_score);
+        stats[count++] = {q,
+                          child->GetWL(),
+                          child->GetD(),
+                          child->GetM(),
+                          cn,
+                          child->IsTerminal()};
+        const double dcn = static_cast<double>(cn);
+        total_cn += dcn;
+        q_cn_sum += dcn * static_cast<double>(q);
+      }
+      if (count == 0 || total_cn <= 0.0) return;
+
+      const float q_bar = static_cast<float>(q_cn_sum / total_cn);
+      const float prior_k =
+          std::max(32.0f, 0.02f * static_cast<float>(total_cn));
+      float q_eff[kMaxLegalMoves];
+      float max_q_eff = std::numeric_limits<float>::lowest();
+      for (int i = 0; i < count; ++i) {
+        if (stats[i].is_terminal) {
+          q_eff[i] = stats[i].q;
+        } else {
+          const float fcn = static_cast<float>(stats[i].cn);
+          q_eff[i] = (fcn * stats[i].q + prior_k * q_bar) / (fcn + prior_k);
+        }
+        max_q_eff = std::max(max_q_eff, q_eff[i]);
+      }
+
+      for (int i = 0; i < count; ++i) {
+        const float diff = q_eff[i] - max_q_eff;
+        const float r = FastExp(diff * inv_temp);
+        const double w =
+            static_cast<double>(r) * static_cast<double>(stats[i].cn);
+        weight_sum += w;
+        wl_sum += w * static_cast<double>(stats[i].wl);
+        d_sum += w * static_cast<double>(stats[i].d);
+        m_sum += w * static_cast<double>(stats[i].m);
+      }
     }
     if (weight_sum <= 0.0) return;
 
