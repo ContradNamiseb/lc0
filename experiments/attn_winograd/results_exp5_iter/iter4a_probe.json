@@ -1,0 +1,133 @@
+{
+  "test1_value_head_distill": {
+    "P1_Acc24": {
+      "before_test": {
+        "loss": 0.11922,
+        "q_mae": 0.062798,
+        "kl_mean": 0.056422,
+        "top1_pct": 82.62,
+        "q_max": 0.51727,
+        "kl_max": 1.58599
+      },
+      "after_val": {
+        "loss": 0.120959,
+        "q_mae": 0.064022,
+        "kl_mean": 0.056937,
+        "top1_pct": 82.81,
+        "q_max": 0.84209,
+        "kl_max": 0.85319
+      },
+      "after_test": {
+        "loss": 0.11922,
+        "q_mae": 0.062798,
+        "kl_mean": 0.056422,
+        "top1_pct": 82.62,
+        "q_max": 0.51727,
+        "kl_max": 1.58599
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter4a_valdist_P1_Acc24.onnx"
+    },
+    "P2_Bal34": {
+      "before_test": {
+        "loss": 0.200322,
+        "q_mae": 0.0762,
+        "kl_mean": 0.124121,
+        "top1_pct": 71.88,
+        "q_max": 0.56742,
+        "kl_max": 1.91372
+      },
+      "after_val": {
+        "loss": 0.21758,
+        "q_mae": 0.078481,
+        "kl_mean": 0.139099,
+        "top1_pct": 70.31,
+        "q_max": 0.98041,
+        "kl_max": 2.34669
+      },
+      "after_test": {
+        "loss": 0.200322,
+        "q_mae": 0.0762,
+        "kl_mean": 0.124121,
+        "top1_pct": 71.88,
+        "q_max": 0.56742,
+        "kl_max": 1.91372
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter4a_valdist_P2_Bal34.onnx"
+    },
+    "P3_Bal40": {
+      "before_test": {
+        "loss": 0.248839,
+        "q_mae": 0.091376,
+        "kl_mean": 0.157463,
+        "top1_pct": 67.58,
+        "q_max": 0.92459,
+        "kl_max": 1.73385
+      },
+      "after_val": {
+        "loss": 0.264053,
+        "q_mae": 0.089178,
+        "kl_mean": 0.174875,
+        "top1_pct": 67.58,
+        "q_max": 0.97274,
+        "kl_max": 2.34936
+      },
+      "after_test": {
+        "loss": 0.248839,
+        "q_mae": 0.091376,
+        "kl_mean": 0.157463,
+        "top1_pct": 67.58,
+        "q_max": 0.92459,
+        "kl_max": 1.73385
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter4a_valdist_P3_Bal40.onnx"
+    },
+    "P4_Fast52": {
+      "before_test": {
+        "loss": 0.34022,
+        "q_mae": 0.106709,
+        "kl_mean": 0.233511,
+        "top1_pct": 60.35,
+        "q_max": 1.23748,
+        "kl_max": 2.99425
+      },
+      "after_val": {
+        "loss": 0.367614,
+        "q_mae": 0.105045,
+        "kl_mean": 0.262569,
+        "top1_pct": 60.16,
+        "q_max": 0.99164,
+        "kl_max": 2.41527
+      },
+      "after_test": {
+        "loss": 0.34022,
+        "q_mae": 0.106709,
+        "kl_mean": 0.233511,
+        "top1_pct": 60.35,
+        "q_max": 1.23748,
+        "kl_max": 2.99425
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter4a_valdist_P4_Fast52.onnx"
+    }
+  },
+  "test2_enc4_linear_test": {
+    "loss": 0.032078,
+    "q_mae": 0.019961,
+    "kl_mean": 0.012117,
+    "top1_pct": 92.77,
+    "q_max": 0.22674,
+    "kl_max": 0.12813
+  },
+  "test2_enc4_nl_ln2_test": {
+    "loss": 0.027983,
+    "q_mae": 0.018294,
+    "kl_mean": 0.009689,
+    "top1_pct": 93.55,
+    "q_max": 0.21196,
+    "kl_max": 0.09775
+  },
+  "test2_ln2_r2": [
+    0.97936,
+    0.98173
+  ],
+  "elapsed_sec": 286.3
+}

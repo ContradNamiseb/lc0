@@ -1,0 +1,33 @@
+{
+  "k4_before_ha_val": {
+    "loss": 0.280885,
+    "q_mae": 0.092444,
+    "kl_mean": 0.18844,
+    "top1_pct": 66.6,
+    "q_max": 0.95671,
+    "kl_max": 2.26104
+  },
+  "k4_after_ha_val": {
+    "loss": 0.274653,
+    "q_mae": 0.091567,
+    "kl_mean": 0.183086,
+    "top1_pct": 66.8,
+    "q_max": 0.91276,
+    "kl_max": 2.12019
+  },
+  "k4_after_ha_test": {
+    "loss": 0.248549,
+    "q_mae": 0.090249,
+    "kl_mean": 0.158301,
+    "top1_pct": 69.53,
+    "q_max": 0.87095,
+    "kl_max": 1.36979
+  },
+  "k4_ort_speed": {
+    "base_nps": 95.1,
+    "cand_nps": 105.9,
+    "speedup": 1.114,
+    "drift_pct": 0.3
+  },
+  "elapsed_sec": 570.7
+}
