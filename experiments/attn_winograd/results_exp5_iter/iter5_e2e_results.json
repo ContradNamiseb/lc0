@@ -1,0 +1,161 @@
+{
+  "results": {
+    "C1_Acc24_E2E": {
+      "name": "C1_Acc24_E2E",
+      "add_winogate": false,
+      "gate_c": 0,
+      "size_mb": 75.73,
+      "params_m": 19.832,
+      "val_init": {
+        "loss": 0.095181,
+        "q_mae": 0.053193,
+        "kl_mean": 0.041988,
+        "top1_pct": 83.01,
+        "q_max": 0.84155,
+        "kl_max": 0.75929
+      },
+      "val": {
+        "loss": 0.093809,
+        "q_mae": 0.052368,
+        "kl_mean": 0.04144,
+        "top1_pct": 83.01,
+        "q_max": 0.85676,
+        "kl_max": 0.73278
+      },
+      "test": {
+        "loss": 0.09049,
+        "q_mae": 0.05174,
+        "kl_mean": 0.03875,
+        "top1_pct": 85.94,
+        "q_max": 0.64753,
+        "kl_max": 0.49821
+      },
+      "ort_speed": {
+        "base_nps": 107.7,
+        "cand_nps": 117.2,
+        "speedup": 1.088,
+        "drift_pct": 2.0
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter5_C1_Acc24_E2E.onnx",
+      "sec": 441.4
+    },
+    "C2_Bal36_E2E": {
+      "name": "C2_Bal36_E2E",
+      "add_winogate": false,
+      "gate_c": 0,
+      "size_mb": 71.02,
+      "params_m": 18.596,
+      "val_init": {
+        "loss": 0.1571,
+        "q_mae": 0.065844,
+        "kl_mean": 0.091256,
+        "top1_pct": 76.17,
+        "q_max": 0.93673,
+        "kl_max": 0.70631
+      },
+      "val": {
+        "loss": 0.153984,
+        "q_mae": 0.067953,
+        "kl_mean": 0.086031,
+        "top1_pct": 75.78,
+        "q_max": 0.85215,
+        "kl_max": 0.66294
+      },
+      "test": {
+        "loss": 0.156302,
+        "q_mae": 0.071821,
+        "kl_mean": 0.084481,
+        "top1_pct": 77.34,
+        "q_max": 0.70064,
+        "kl_max": 1.3483
+      },
+      "ort_speed": {
+        "base_nps": 109.7,
+        "cand_nps": 125.3,
+        "speedup": 1.142,
+        "drift_pct": 2.2
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter5_C2_Bal36_E2E.onnx",
+      "sec": 415.7
+    },
+    "C3_Fast48_E2E": {
+      "name": "C3_Fast48_E2E",
+      "add_winogate": false,
+      "gate_c": 0,
+      "size_mb": 69.73,
+      "params_m": 18.259,
+      "val_init": {
+        "loss": 0.279793,
+        "q_mae": 0.096923,
+        "kl_mean": 0.182871,
+        "top1_pct": 65.62,
+        "q_max": 0.98565,
+        "kl_max": 1.33901
+      },
+      "val": {
+        "loss": 0.256489,
+        "q_mae": 0.090817,
+        "kl_mean": 0.165672,
+        "top1_pct": 67.38,
+        "q_max": 0.98715,
+        "kl_max": 1.49363
+      },
+      "test": {
+        "loss": 0.269213,
+        "q_mae": 0.100399,
+        "kl_mean": 0.168814,
+        "top1_pct": 68.55,
+        "q_max": 0.8939,
+        "kl_max": 3.69982
+      },
+      "ort_speed": {
+        "base_nps": 108.2,
+        "cand_nps": 137.5,
+        "speedup": 1.271,
+        "drift_pct": 1.6
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter5_C3_Fast48_E2E.onnx",
+      "sec": 394.0
+    },
+    "C2_Bal36_WinoGate_E2E": {
+      "name": "C2_Bal36_WinoGate_E2E",
+      "add_winogate": true,
+      "gate_c": 32,
+      "size_mb": 72.24,
+      "params_m": 18.914,
+      "val_init": {
+        "loss": 0.1571,
+        "q_mae": 0.065844,
+        "kl_mean": 0.091256,
+        "top1_pct": 76.17,
+        "q_max": 0.93673,
+        "kl_max": 0.70631
+      },
+      "val": {
+        "loss": 0.154602,
+        "q_mae": 0.068312,
+        "kl_mean": 0.08629,
+        "top1_pct": 75.2,
+        "q_max": 0.89339,
+        "kl_max": 0.67259
+      },
+      "test": {
+        "loss": 0.157145,
+        "q_mae": 0.07306,
+        "kl_mean": 0.084084,
+        "top1_pct": 77.73,
+        "q_max": 0.73908,
+        "kl_max": 1.31413
+      },
+      "ort_speed": {
+        "base_nps": 108.6,
+        "cand_nps": 123.4,
+        "speedup": 1.137,
+        "drift_pct": 0.8
+      },
+      "onnx": "C:\\Users\\Contrad\\Documents\\Code\\repos\\lc0\\attn-winograd-exp\\experiments\\attn_winograd\\results_exp5_iter\\t1_iter5_C2_Bal36_WinoGate_E2E.onnx",
+      "sec": 510.8
+    }
+  },
+  "elapsed_sec": 1787.9
+}
