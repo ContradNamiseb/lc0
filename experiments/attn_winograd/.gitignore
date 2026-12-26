@@ -8,3 +8,5 @@ results_exp2/*.exe
 results_exp2/*.obj
 results_exp1/*.exe
 results_exp1/*.obj
+results_exp4_t1_surgery/*.onnx
+
