@@ -299,14 +299,15 @@ void CheckFoldedFloats(const std::string& name,
 
 void ValidateFoldedConvBlock(const MultiHeadWeights::ConvBlock& block,
                              const std::string& name, uint64_t out_channels,
-                             uint64_t in_channels, uint64_t taps) {
+                             uint64_t in_channels, uint64_t taps,
+                             bool fp16_range = true) {
   if (block.biases.size() != out_channels) {
     throw Exception(Invalid(name + ".biases", "folded bias count mismatch"));
   }
   if (block.weights.size() != out_channels * in_channels * taps) {
     throw Exception(Invalid(name + ".weights", "folded weight count mismatch"));
   }
-  CheckFoldedFloats(name + ".weights", block.weights, true);
+  CheckFoldedFloats(name + ".weights", block.weights, fp16_range);
   CheckFoldedFloats(name + ".biases", block.biases, false);
 }
 
@@ -755,22 +756,23 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
       CheckedMul(channels, CheckedMul(112, 9))) {
     throw Exception(Invalid("input", "unexpected folded element count"));
   }
-  CheckFoldedFloats("input.weights", weights.input.weights, true);
+  const bool check_fp16 = !flags.fp32;
+  CheckFoldedFloats("input.weights", weights.input.weights, check_fp16);
   CheckFoldedFloats("input.biases", weights.input.biases, false);
   for (size_t b = 0; b < weights.residual.size(); ++b) {
     const auto& block = weights.residual[b];
     const std::string prefix = "residual[" + std::to_string(b) + "]";
     ValidateFoldedConvBlock(block.conv1, prefix + ".conv1", channels, channels,
-                            9);
+                            9, check_fp16);
     ValidateFoldedConvBlock(block.conv2, prefix + ".conv2", channels, channels,
-                            9);
+                            9, check_fp16);
     if (block.has_se || flags.require_se) {
       ValidateSeUnitShapes(prefix + ".se", channels, block.se.w1.size(),
                            block.se.b1.size(), block.se.w2.size(),
                            block.se.b2.size());
-      CheckFoldedFloats(prefix + ".se.w1", block.se.w1, true);
+      CheckFoldedFloats(prefix + ".se.w1", block.se.w1, check_fp16);
       CheckFoldedFloats(prefix + ".se.b1", block.se.b1, false);
-      CheckFoldedFloats(prefix + ".se.w2", block.se.w2, true);
+      CheckFoldedFloats(prefix + ".se.w2", block.se.w2, check_fp16);
       CheckFoldedFloats(prefix + ".se.b2", block.se.b2, false);
     }
   }
@@ -788,13 +790,13 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
     throw Exception(
         Invalid("policy", "unexpected folded attention-policy dims"));
   }
-  CheckFoldedFloats("ip_pol_w", policy_head.ip_pol_w, true);
+  CheckFoldedFloats("ip_pol_w", policy_head.ip_pol_w, check_fp16);
   CheckFoldedFloats("ip_pol_b", policy_head.ip_pol_b, false);
-  CheckFoldedFloats("ip2_pol_w", policy_head.ip2_pol_w, true);
+  CheckFoldedFloats("ip2_pol_w", policy_head.ip2_pol_w, check_fp16);
   CheckFoldedFloats("ip2_pol_b", policy_head.ip2_pol_b, false);
-  CheckFoldedFloats("ip3_pol_w", policy_head.ip3_pol_w, true);
+  CheckFoldedFloats("ip3_pol_w", policy_head.ip3_pol_w, check_fp16);
   CheckFoldedFloats("ip3_pol_b", policy_head.ip3_pol_b, false);
-  CheckFoldedFloats("ip4_pol_w", policy_head.ip4_pol_w, true);
+  CheckFoldedFloats("ip4_pol_w", policy_head.ip4_pol_w, check_fp16);
 
   if (!policy_head.pol_encoder.empty()) {
     if (policy_head.pol_encoder_head_count <= 0) {
@@ -818,7 +820,7 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
                              const std::vector<float>& values,
                              uint64_t expected, bool fp16_range) {
         CheckExpectedInternal(name, values.size(), expected);
-        CheckFoldedFloats(name, values, fp16_range);
+        CheckFoldedFloats(name, values, fp16_range && check_fp16);
       };
       if (layer.mha.q_b.empty()) {
         throw Exception(Invalid(prefix + ".mha.q_b", "missing folded biases"));
@@ -883,7 +885,7 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
   const uint64_t value_channels = value_head.value.biases.size();
   RequirePositiveMultipleOf8("value", value_channels);
   ValidateFoldedConvBlock(value_head.value, "value", value_channels, channels,
-                          1);
+                          1, check_fp16);
   RequirePositiveMultipleOf8("ip1_val_b", value_head.ip1_val_b.size());
   const uint64_t hidden_value = value_head.ip1_val_b.size();
   const uint64_t val_outputs = flags.wdl ? 3 : 1;
@@ -893,16 +895,16 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
       value_head.ip2_val_b.size() != val_outputs) {
     throw Exception(Invalid("value", "unexpected folded head dimensions"));
   }
-  CheckFoldedFloats("ip1_val_w", value_head.ip1_val_w, true);
+  CheckFoldedFloats("ip1_val_w", value_head.ip1_val_w, check_fp16);
   CheckFoldedFloats("ip1_val_b", value_head.ip1_val_b, false);
-  CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, true);
+  CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, check_fp16);
   CheckFoldedFloats("ip2_val_b", value_head.ip2_val_b, false);
 
   if (flags.moves_left) {
     const uint64_t moves_channels = weights.moves_left.biases.size();
     RequirePositiveMultipleOf8("moves_left", moves_channels);
     ValidateFoldedConvBlock(weights.moves_left, "moves_left", moves_channels,
-                            channels, 1);
+                            channels, 1, check_fp16);
     RequirePositiveMultipleOf8("ip1_mov_b", weights.ip1_mov_b.size());
     const uint64_t hidden_moves = weights.ip1_mov_b.size();
     if (weights.ip1_mov_w.size() !=
@@ -912,9 +914,9 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
       throw Exception(
           Invalid("moves_left", "unexpected folded head dimensions"));
     }
-    CheckFoldedFloats("ip1_mov_w", weights.ip1_mov_w, true);
+    CheckFoldedFloats("ip1_mov_w", weights.ip1_mov_w, check_fp16);
     CheckFoldedFloats("ip1_mov_b", weights.ip1_mov_b, false);
-    CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, true);
+    CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, check_fp16);
     CheckFoldedFloats("ip2_mov_b", weights.ip2_mov_b, false);
   }
 }
@@ -1411,11 +1413,12 @@ void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
     throw Exception(Invalid("moves_left", "unexpected moves-left conv for T1"));
   }
 
-  const auto check = [](const std::string& name,
-                        const std::vector<float>& values, uint64_t expected,
-                        bool fp16_range) {
+  const bool check_fp16 = !flags.fp32;
+  const auto check = [check_fp16](const std::string& name,
+                                  const std::vector<float>& values,
+                                  uint64_t expected, bool fp16_range) {
     CheckExpectedInternal(name, values.size(), expected);
-    CheckFoldedFloats(name, values, fp16_range);
+    CheckFoldedFloats(name, values, fp16_range && check_fp16);
   };
 
   if (weights.ip_emb_b.empty()) {
@@ -1591,7 +1594,7 @@ void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
             " elements for headcount " + std::to_string(heads) + ", got " +
             std::to_string(weights.smolgen_w.size())));
   }
-  CheckFoldedFloats("smolgen_w", weights.smolgen_w, true);
+  CheckFoldedFloats("smolgen_w", weights.smolgen_w, check_fp16);
 
   if (policy_head.ip_pol_b.empty()) {
     throw Exception(Invalid("ip_pol_b", "missing folded biases"));
@@ -1685,28 +1688,29 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
       CheckedMul(channels, CheckedMul(112, 9))) {
     throw Exception(Invalid("input", "unexpected folded element count"));
   }
-  CheckFoldedFloats("input.weights", weights.input.weights, true);
+  const bool check_fp16 = !flags.fp32;
+  CheckFoldedFloats("input.weights", weights.input.weights, check_fp16);
   CheckFoldedFloats("input.biases", weights.input.biases, false);
   for (size_t b = 0; b < weights.residual.size(); ++b) {
     const auto& block = weights.residual[b];
     const std::string prefix = "residual[" + std::to_string(b) + "]";
     ValidateFoldedConvBlock(block.conv1, prefix + ".conv1", channels, channels,
-                            9);
+                            9, check_fp16);
     ValidateFoldedConvBlock(block.conv2, prefix + ".conv2", channels, channels,
-                            9);
+                            9, check_fp16);
     if (block.has_se || flags.require_se) {
       ValidateSeUnitShapes(prefix + ".se", channels, block.se.w1.size(),
                            block.se.b1.size(), block.se.w2.size(),
                            block.se.b2.size());
-      CheckFoldedFloats(prefix + ".se.w1", block.se.w1, true);
+      CheckFoldedFloats(prefix + ".se.w1", block.se.w1, check_fp16);
       CheckFoldedFloats(prefix + ".se.b1", block.se.b1, false);
-      CheckFoldedFloats(prefix + ".se.w2", block.se.w2, true);
+      CheckFoldedFloats(prefix + ".se.w2", block.se.w2, check_fp16);
       CheckFoldedFloats(prefix + ".se.b2", block.se.b2, false);
     }
   }
   if (flags.conv_policy) {
     ValidateFoldedConvBlock(policy_head.policy1, "policy1", channels, channels,
-                            9);
+                            9, check_fp16);
     const uint64_t policy_channels = policy_head.policy.biases.size();
     RequirePositiveMultipleOf8("policy", policy_channels);
     if (policy_channels < 73) {
@@ -1714,26 +1718,26 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
           Invalid("policy", "policy conv requires at least 73 output channels"));
     }
     ValidateFoldedConvBlock(policy_head.policy, "policy", policy_channels,
-                            channels, 9);
+                            channels, 9, check_fp16);
   } else {
     const uint64_t policy_channels = policy_head.policy.biases.size();
     RequirePositiveMultipleOf8("policy", policy_channels);
     ValidateFoldedConvBlock(policy_head.policy, "policy", policy_channels,
-                            channels, 1);
+                            channels, 1, check_fp16);
     CheckExpectedInternal("ip_pol_b", policy_head.ip_pol_b.size(),
                           kNumOutputPolicy);
     CheckExpectedInternal(
         "ip_pol_w", policy_head.ip_pol_w.size(),
         CheckedMul(static_cast<uint64_t>(kNumOutputPolicy),
                    CheckedMul(policy_channels, 64)));
-    CheckFoldedFloats("ip_pol_w", policy_head.ip_pol_w, true);
+    CheckFoldedFloats("ip_pol_w", policy_head.ip_pol_w, check_fp16);
     CheckFoldedFloats("ip_pol_b", policy_head.ip_pol_b, false);
   }
 
   const uint64_t value_channels = value_head.value.biases.size();
   RequirePositiveMultipleOf8("value", value_channels);
   ValidateFoldedConvBlock(value_head.value, "value", value_channels, channels,
-                          1);
+                          1, check_fp16);
   RequirePositiveMultipleOf8("ip1_val_b", value_head.ip1_val_b.size());
   const uint64_t hidden_value = value_head.ip1_val_b.size();
   const uint64_t val_outputs = flags.wdl ? 3 : 1;
@@ -1743,16 +1747,16 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
       value_head.ip2_val_b.size() != val_outputs) {
     throw Exception(Invalid("value", "unexpected folded head dimensions"));
   }
-  CheckFoldedFloats("ip1_val_w", value_head.ip1_val_w, true);
+  CheckFoldedFloats("ip1_val_w", value_head.ip1_val_w, check_fp16);
   CheckFoldedFloats("ip1_val_b", value_head.ip1_val_b, false);
-  CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, true);
+  CheckFoldedFloats("ip2_val_w", value_head.ip2_val_w, check_fp16);
   CheckFoldedFloats("ip2_val_b", value_head.ip2_val_b, false);
 
   if (flags.moves_left) {
     const uint64_t moves_channels = weights.moves_left.biases.size();
     RequirePositiveMultipleOf8("moves_left", moves_channels);
     ValidateFoldedConvBlock(weights.moves_left, "moves_left", moves_channels,
-                            channels, 1);
+                            channels, 1, check_fp16);
     RequirePositiveMultipleOf8("ip1_mov_b", weights.ip1_mov_b.size());
     const uint64_t hidden_moves = weights.ip1_mov_b.size();
     if (weights.ip1_mov_w.size() !=
@@ -1762,9 +1766,9 @@ void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
       throw Exception(
           Invalid("moves_left", "unexpected folded head dimensions"));
     }
-    CheckFoldedFloats("ip1_mov_w", weights.ip1_mov_w, true);
+    CheckFoldedFloats("ip1_mov_w", weights.ip1_mov_w, check_fp16);
     CheckFoldedFloats("ip1_mov_b", weights.ip1_mov_b, false);
-    CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, true);
+    CheckFoldedFloats("ip2_mov_w", weights.ip2_mov_w, check_fp16);
     CheckFoldedFloats("ip2_mov_b", weights.ip2_mov_b, false);
   }
 }
@@ -1864,6 +1868,23 @@ std::vector<uint32_t> PackGemmF16(const std::vector<float>& values,
                                   bool transpose) {
   return transpose ? PackF16Transposed(values, n_dim, k_dim)
                    : PackF16Pairs(values);
+}
+
+std::vector<float> RepackConv3x3F32(const std::vector<float>& source,
+                                    uint64_t out_channels, uint64_t in_channels,
+                                    const char* name) {
+  CheckExpectedInternal(name, source.size(),
+                        CheckedMul(CheckedMul(out_channels, in_channels), 9));
+  std::vector<float> out(source.size());
+  for (uint64_t o = 0; o < out_channels; ++o) {
+    for (uint64_t t = 0; t < 9; ++t) {
+      for (uint64_t c = 0; c < in_channels; ++c) {
+        out[static_cast<size_t>((o * 9 + t) * in_channels + c)] =
+            source[static_cast<size_t>((o * in_channels + c) * 9 + t)];
+      }
+    }
+  }
+  return out;
 }
 
 std::vector<uint32_t> RepackConv3x3(const std::vector<float>& source,
@@ -2021,14 +2042,38 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
   T74WeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
+  const bool fp32 = flags.fp32;
+  const bool wino = !fp32 && use_winograd;
+  const bool trans = !fp32 && transpose_gemm;
+  const auto append_conv3 = [&](const std::vector<float>& src, uint64_t oc,
+                                uint64_t ic, const char* name) {
+    if (fp32) {
+      return builder.AppendF32(RepackConv3x3F32(src, oc, ic, name),
+                               CheckedMul(CheckedMul(oc, ic), 9));
+    }
+    return builder.AppendU32(PackConv3x3F16(src, oc, ic, name, wino));
+  };
+  const auto append_gemm = [&](const std::vector<float>& src, uint64_t n_dim,
+                               uint64_t k_dim, bool do_trans) {
+    if (fp32) {
+      return builder.AppendF32(src, CheckedMul(n_dim, k_dim));
+    }
+    return builder.AppendU32(PackGemmF16(src, n_dim, k_dim, do_trans));
+  };
+  const auto append_pairs = [&](const std::vector<float>& src) {
+    if (fp32) {
+      return builder.AppendF32(src, src.size());
+    }
+    return builder.AppendU32(PackF16Pairs(src));
+  };
 
   const uint64_t channels = weights.input.biases.size();
   if (channels == 0) {
     throw Exception(Invalid("input.biases", "missing folded biases"));
   }
   blob.residual_channels = static_cast<uint32_t>(channels);
-  tensors.input_w = builder.AppendU32(PackConv3x3F16(
-      weights.input.weights, channels, 112, "input.weights", use_winograd));
+  tensors.input_w =
+      append_conv3(weights.input.weights, channels, 112, "input.weights");
   tensors.input_b = builder.AppendF32(weights.input.biases, channels);
 
   tensors.residual.resize(weights.residual.size());
@@ -2036,25 +2081,21 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
     const auto& block = weights.residual[b];
     ResidualWeightTensors& out = tensors.residual[b];
     const std::string prefix = "residual[" + std::to_string(b) + "]";
-    out.conv1_w = builder.AppendU32(
-        PackConv3x3F16(block.conv1.weights, channels, channels,
-                       (prefix + ".conv1.weights").c_str(), use_winograd));
+    out.conv1_w = append_conv3(block.conv1.weights, channels, channels,
+                               (prefix + ".conv1.weights").c_str());
     out.conv1_b = builder.AppendF32(block.conv1.biases, channels);
-    out.conv2_w = builder.AppendU32(
-        PackConv3x3F16(block.conv2.weights, channels, channels,
-                       (prefix + ".conv2.weights").c_str(), use_winograd));
+    out.conv2_w = append_conv3(block.conv2.weights, channels, channels,
+                               (prefix + ".conv2.weights").c_str());
     out.conv2_b = builder.AppendF32(block.conv2.biases, channels);
     out.has_se = block.has_se;
     if (block.has_se) {
       const uint64_t se_hidden = block.se.b1.size();
       blob.se_hidden = static_cast<uint32_t>(se_hidden);
-      out.se_w1 = builder.AppendU32(
-          PackGemmF16(block.se.w1, se_hidden, channels, use_winograd));
+      out.se_w1 = append_gemm(block.se.w1, se_hidden, channels, wino);
       out.se_b1 = builder.AppendF32(block.se.b1, se_hidden);
-      out.se_w2 = builder.AppendU32(
-          PackGemmF16(block.se.w2, 2 * channels, se_hidden, use_winograd));
+      out.se_w2 = append_gemm(block.se.w2, 2 * channels, se_hidden, wino);
       out.se_b2 = builder.AppendF32(block.se.b2, 2 * channels);
-      if (use_winograd) {
+      if (wino) {
         std::vector<float> b1b2;
         b1b2.reserve(static_cast<size_t>(se_hidden + 2 * channels));
         b1b2.insert(b1b2.end(), block.se.b1.begin(), block.se.b1.end());
@@ -2067,21 +2108,19 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
   blob.policy_channels =
       static_cast<uint32_t>(policy_head.policy.biases.size());
   if (flags.conv_policy) {
-    tensors.policy1_w = builder.AppendU32(
-        PackConv3x3F16(policy_head.policy1.weights, channels, channels,
-                       "policy1.weights", use_winograd));
+    tensors.policy1_w = append_conv3(policy_head.policy1.weights, channels,
+                                     channels, "policy1.weights");
     tensors.policy1_b = builder.AppendF32(policy_head.policy1.biases, channels);
-    tensors.policy_w = builder.AppendU32(
-        PackConv3x3F16(policy_head.policy.weights, blob.policy_channels,
-                       channels, "policy.weights", use_winograd));
+    tensors.policy_w = append_conv3(policy_head.policy.weights,
+                                    blob.policy_channels, channels,
+                                    "policy.weights");
     tensors.policy_b =
         builder.AppendF32(policy_head.policy.biases, blob.policy_channels);
     tensors.policy_idx =
         builder.AppendI32(BuildConvPolicyIndex(blob.policy_channels));
   } else {
-    tensors.policy_w = builder.AppendU32(PackGemmF16(
-        policy_head.policy.weights, blob.policy_channels, channels,
-        transpose_gemm));
+    tensors.policy_w = append_gemm(policy_head.policy.weights,
+                                   blob.policy_channels, channels, trans);
     tensors.policy_b =
         builder.AppendF32(policy_head.policy.biases, blob.policy_channels);
     constexpr uint64_t dense_pad =
@@ -2095,9 +2134,9 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                        CheckedMul(static_cast<uint64_t>(blob.policy_channels),
                                   64))),
                    0.0f);
-    tensors.policy_dense_w = builder.AppendU32(PackGemmF16(
+    tensors.policy_dense_w = append_gemm(
         dense_w, dense_pad, static_cast<uint64_t>(blob.policy_channels) * 64,
-        transpose_gemm));
+        trans);
     std::vector<float> dense_b = policy_head.ip_pol_b;
     dense_b.resize(static_cast<size_t>(dense_pad), 0.0f);
     tensors.policy_dense_b = builder.AppendF32(dense_b, dense_pad);
@@ -2109,8 +2148,8 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
       static_cast<size_t>(blob.value_channels * channels)) {
     throw Exception(Invalid("value.weights", "unexpected element count"));
   }
-  tensors.value_w = builder.AppendU32(PackGemmF16(
-      value_head.value.weights, blob.value_channels, channels, transpose_gemm));
+  tensors.value_w = append_gemm(value_head.value.weights, blob.value_channels,
+                                channels, trans);
   tensors.value_b =
       builder.AppendF32(value_head.value.biases, blob.value_channels);
 
@@ -2121,15 +2160,15 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
       hidden_value * static_cast<uint64_t>(blob.value_channels) * 64) {
     throw Exception(Invalid("ip1_val_w", "unexpected element count"));
   }
-  tensors.ip1_val_w = builder.AppendU32(
-      PackGemmF16(ReorderHeadColumns(value_head.ip1_val_w, hidden_value,
-                                     blob.value_channels, "ip1_val_w"),
-                  hidden_value, blob.value_channels * 64, transpose_gemm));
+  tensors.ip1_val_w = append_gemm(
+      ReorderHeadColumns(value_head.ip1_val_w, hidden_value,
+                         blob.value_channels, "ip1_val_w"),
+      hidden_value, blob.value_channels * 64, trans);
   tensors.ip1_val_b = builder.AppendF32(value_head.ip1_val_b, hidden_value);
   if (value_head.ip2_val_w.size() != val_outputs * hidden_value) {
     throw Exception(Invalid("ip2_val_w", "unexpected element count"));
   }
-  tensors.ip2_val_w = builder.AppendU32(PackF16Pairs(value_head.ip2_val_w));
+  tensors.ip2_val_w = append_pairs(value_head.ip2_val_w);
   tensors.ip2_val_b = builder.AppendF32(value_head.ip2_val_b, val_outputs);
 
   if (flags.moves_left) {
@@ -2139,9 +2178,8 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
         static_cast<size_t>(blob.moves_channels * channels)) {
       throw Exception(Invalid("moves_left.weights", "unexpected element count"));
     }
-    tensors.moves_w = builder.AppendU32(PackGemmF16(
-        weights.moves_left.weights, blob.moves_channels, channels,
-        transpose_gemm));
+    tensors.moves_w = append_gemm(weights.moves_left.weights,
+                                  blob.moves_channels, channels, trans);
     tensors.moves_b =
         builder.AppendF32(weights.moves_left.biases, blob.moves_channels);
     const uint64_t hidden_moves = weights.ip1_mov_b.size();
@@ -2150,15 +2188,15 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
         hidden_moves * static_cast<uint64_t>(blob.moves_channels) * 64) {
       throw Exception(Invalid("ip1_mov_w", "unexpected element count"));
     }
-    tensors.ip1_mov_w = builder.AppendU32(
-        PackGemmF16(ReorderHeadColumns(weights.ip1_mov_w, hidden_moves,
-                                       blob.moves_channels, "ip1_mov_w"),
-                    hidden_moves, blob.moves_channels * 64, transpose_gemm));
+    tensors.ip1_mov_w = append_gemm(
+        ReorderHeadColumns(weights.ip1_mov_w, hidden_moves,
+                           blob.moves_channels, "ip1_mov_w"),
+        hidden_moves, blob.moves_channels * 64, trans);
     tensors.ip1_mov_b = builder.AppendF32(weights.ip1_mov_b, hidden_moves);
     if (weights.ip2_mov_w.size() != hidden_moves) {
       throw Exception(Invalid("ip2_mov_w", "unexpected element count"));
     }
-    tensors.ip2_mov_w = builder.AppendU32(PackF16Pairs(weights.ip2_mov_w));
+    tensors.ip2_mov_w = append_pairs(weights.ip2_mov_w);
     tensors.ip2_mov_b = builder.AppendF32(weights.ip2_mov_b, 1);
   }
 
@@ -2180,14 +2218,38 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
   T79WeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
+  const bool fp32 = flags.fp32;
+  const bool wino = !fp32 && use_winograd;
+  const bool trans = !fp32 && transpose_gemm;
+  const auto append_conv3 = [&](const std::vector<float>& src, uint64_t oc,
+                                uint64_t ic, const char* name) {
+    if (fp32) {
+      return builder.AppendF32(RepackConv3x3F32(src, oc, ic, name),
+                               CheckedMul(CheckedMul(oc, ic), 9));
+    }
+    return builder.AppendU32(PackConv3x3F16(src, oc, ic, name, wino));
+  };
+  const auto append_gemm = [&](const std::vector<float>& src, uint64_t n_dim,
+                               uint64_t k_dim, bool do_trans) {
+    if (fp32) {
+      return builder.AppendF32(src, CheckedMul(n_dim, k_dim));
+    }
+    return builder.AppendU32(PackGemmF16(src, n_dim, k_dim, do_trans));
+  };
+  const auto append_pairs = [&](const std::vector<float>& src) {
+    if (fp32) {
+      return builder.AppendF32(src, src.size());
+    }
+    return builder.AppendU32(PackF16Pairs(src));
+  };
 
   const uint64_t channels = weights.input.biases.size();
   if (channels == 0) {
     throw Exception(Invalid("input.biases", "missing folded biases"));
   }
   blob.residual_channels = static_cast<uint32_t>(channels);
-  tensors.input_w = builder.AppendU32(PackConv3x3F16(
-      weights.input.weights, channels, 112, "input.weights", use_winograd));
+  tensors.input_w =
+      append_conv3(weights.input.weights, channels, 112, "input.weights");
   tensors.input_b = builder.AppendF32(weights.input.biases, channels);
 
   tensors.residual.resize(weights.residual.size());
@@ -2195,25 +2257,21 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
     const auto& block = weights.residual[b];
     ResidualWeightTensors& out = tensors.residual[b];
     const std::string prefix = "residual[" + std::to_string(b) + "]";
-    out.conv1_w = builder.AppendU32(
-        PackConv3x3F16(block.conv1.weights, channels, channels,
-                       (prefix + ".conv1.weights").c_str(), use_winograd));
+    out.conv1_w = append_conv3(block.conv1.weights, channels, channels,
+                               (prefix + ".conv1.weights").c_str());
     out.conv1_b = builder.AppendF32(block.conv1.biases, channels);
-    out.conv2_w = builder.AppendU32(
-        PackConv3x3F16(block.conv2.weights, channels, channels,
-                       (prefix + ".conv2.weights").c_str(), use_winograd));
+    out.conv2_w = append_conv3(block.conv2.weights, channels, channels,
+                               (prefix + ".conv2.weights").c_str());
     out.conv2_b = builder.AppendF32(block.conv2.biases, channels);
     out.has_se = block.has_se;
     if (block.has_se) {
       const uint64_t se_hidden = block.se.b1.size();
       blob.se_hidden = static_cast<uint32_t>(se_hidden);
-      out.se_w1 = builder.AppendU32(
-          PackGemmF16(block.se.w1, se_hidden, channels, use_winograd));
+      out.se_w1 = append_gemm(block.se.w1, se_hidden, channels, wino);
       out.se_b1 = builder.AppendF32(block.se.b1, se_hidden);
-      out.se_w2 = builder.AppendU32(
-          PackGemmF16(block.se.w2, 2 * channels, se_hidden, use_winograd));
+      out.se_w2 = append_gemm(block.se.w2, 2 * channels, se_hidden, wino);
       out.se_b2 = builder.AppendF32(block.se.b2, 2 * channels);
-      if (use_winograd) {
+      if (wino) {
         std::vector<float> b1b2;
         b1b2.reserve(static_cast<size_t>(se_hidden + 2 * channels));
         b1b2.insert(b1b2.end(), block.se.b1.begin(), block.se.b1.end());
@@ -2227,17 +2285,17 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
   const uint64_t dm = policy_head.ip2_pol_b.size();
   blob.policy_embedding_channels = static_cast<uint32_t>(policy_embedding);
   blob.policy_d_model = static_cast<uint32_t>(dm);
-  tensors.policy_embed_w = builder.AppendU32(PackGemmF16(
-      policy_head.ip_pol_w, policy_embedding, channels, transpose_gemm));
+  tensors.policy_embed_w =
+      append_gemm(policy_head.ip_pol_w, policy_embedding, channels, trans);
   tensors.policy_embed_b =
       builder.AppendF32(policy_head.ip_pol_b, policy_embedding);
-  tensors.policy_q_w = builder.AppendU32(
-      PackGemmF16(policy_head.ip2_pol_w, dm, policy_embedding, transpose_gemm));
+  tensors.policy_q_w =
+      append_gemm(policy_head.ip2_pol_w, dm, policy_embedding, trans);
   tensors.policy_q_b = builder.AppendF32(policy_head.ip2_pol_b, dm);
-  tensors.policy_k_w = builder.AppendU32(
-      PackGemmF16(policy_head.ip3_pol_w, dm, policy_embedding, transpose_gemm));
+  tensors.policy_k_w =
+      append_gemm(policy_head.ip3_pol_w, dm, policy_embedding, trans);
   tensors.policy_k_b = builder.AppendF32(policy_head.ip3_pol_b, dm);
-  if (transpose_gemm) {
+  if (trans) {
     std::vector<float> qk_w;
     qk_w.reserve(policy_head.ip2_pol_w.size() + policy_head.ip3_pol_w.size());
     qk_w.insert(qk_w.end(), policy_head.ip2_pol_w.begin(),
@@ -2254,7 +2312,7 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                 policy_head.ip3_pol_b.end());
     tensors.policy_qk_b = builder.AppendF32(qk_b, 2 * dm);
   }
-  tensors.policy_ppo_w = builder.AppendU32(PackF16Pairs(policy_head.ip4_pol_w));
+  tensors.policy_ppo_w = append_pairs(policy_head.ip4_pol_w);
   tensors.policy_idx = builder.AppendI32(BuildAttnPolicyIndex());
 
   if (!policy_head.pol_encoder.empty()) {
@@ -2275,24 +2333,23 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
       qkv_w.insert(qkv_w.end(), layer.mha.q_w.begin(), layer.mha.q_w.end());
       qkv_w.insert(qkv_w.end(), layer.mha.k_w.begin(), layer.mha.k_w.end());
       qkv_w.insert(qkv_w.end(), layer.mha.v_w.begin(), layer.mha.v_w.end());
-      out.qkv_w = builder.AppendU32(
-          PackGemmF16(qkv_w, 3 * pe_d_model, policy_embedding, transpose_gemm));
+      out.qkv_w = append_gemm(qkv_w, 3 * pe_d_model, policy_embedding, trans);
       std::vector<float> qkv_b;
       qkv_b.reserve(3 * layer.mha.q_b.size());
       qkv_b.insert(qkv_b.end(), layer.mha.q_b.begin(), layer.mha.q_b.end());
       qkv_b.insert(qkv_b.end(), layer.mha.k_b.begin(), layer.mha.k_b.end());
       qkv_b.insert(qkv_b.end(), layer.mha.v_b.begin(), layer.mha.v_b.end());
       out.qkv_b = builder.AppendF32(qkv_b, 3 * pe_d_model);
-      out.dense_w = builder.AppendU32(PackGemmF16(
-          layer.mha.dense_w, policy_embedding, pe_d_model, transpose_gemm));
+      out.dense_w =
+          append_gemm(layer.mha.dense_w, policy_embedding, pe_d_model, trans);
       out.dense_b = builder.AppendF32(layer.mha.dense_b, policy_embedding);
       out.ln1_gamma = builder.AppendF32(layer.ln1_gammas, policy_embedding);
       out.ln1_beta = builder.AppendF32(layer.ln1_betas, policy_embedding);
-      out.ffn1_w = builder.AppendU32(PackGemmF16(
-          layer.ffn.dense1_w, pe_dff, policy_embedding, transpose_gemm));
+      out.ffn1_w =
+          append_gemm(layer.ffn.dense1_w, pe_dff, policy_embedding, trans);
       out.ffn1_b = builder.AppendF32(layer.ffn.dense1_b, pe_dff);
-      out.ffn2_w = builder.AppendU32(PackGemmF16(
-          layer.ffn.dense2_w, policy_embedding, pe_dff, transpose_gemm));
+      out.ffn2_w =
+          append_gemm(layer.ffn.dense2_w, policy_embedding, pe_dff, trans);
       out.ffn2_b = builder.AppendF32(layer.ffn.dense2_b, policy_embedding);
       out.ln2_gamma = builder.AppendF32(layer.ln2_gammas, policy_embedding);
       out.ln2_beta = builder.AppendF32(layer.ln2_betas, policy_embedding);
@@ -2304,8 +2361,8 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
       static_cast<size_t>(blob.value_channels * channels)) {
     throw Exception(Invalid("value.weights", "unexpected element count"));
   }
-  tensors.value_w = builder.AppendU32(PackGemmF16(
-      value_head.value.weights, blob.value_channels, channels, transpose_gemm));
+  tensors.value_w = append_gemm(value_head.value.weights, blob.value_channels,
+                                channels, trans);
   tensors.value_b =
       builder.AppendF32(value_head.value.biases, blob.value_channels);
   const uint64_t hidden_value = value_head.ip1_val_b.size();
@@ -2315,15 +2372,15 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
       hidden_value * static_cast<uint64_t>(blob.value_channels) * 64) {
     throw Exception(Invalid("ip1_val_w", "unexpected element count"));
   }
-  tensors.ip1_val_w = builder.AppendU32(
-      PackGemmF16(ReorderHeadColumns(value_head.ip1_val_w, hidden_value,
-                                     blob.value_channels, "ip1_val_w"),
-                  hidden_value, blob.value_channels * 64, transpose_gemm));
+  tensors.ip1_val_w = append_gemm(
+      ReorderHeadColumns(value_head.ip1_val_w, hidden_value,
+                         blob.value_channels, "ip1_val_w"),
+      hidden_value, blob.value_channels * 64, trans);
   tensors.ip1_val_b = builder.AppendF32(value_head.ip1_val_b, hidden_value);
   if (value_head.ip2_val_w.size() != val_outputs * hidden_value) {
     throw Exception(Invalid("ip2_val_w", "unexpected element count"));
   }
-  tensors.ip2_val_w = builder.AppendU32(PackF16Pairs(value_head.ip2_val_w));
+  tensors.ip2_val_w = append_pairs(value_head.ip2_val_w);
   tensors.ip2_val_b = builder.AppendF32(value_head.ip2_val_b, val_outputs);
 
   if (flags.moves_left) {
@@ -2333,9 +2390,8 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
         static_cast<size_t>(blob.moves_channels * channels)) {
       throw Exception(Invalid("moves_left.weights", "unexpected element count"));
     }
-    tensors.moves_w = builder.AppendU32(PackGemmF16(
-        weights.moves_left.weights, blob.moves_channels, channels,
-        transpose_gemm));
+    tensors.moves_w = append_gemm(weights.moves_left.weights,
+                                  blob.moves_channels, channels, trans);
     tensors.moves_b =
         builder.AppendF32(weights.moves_left.biases, blob.moves_channels);
     const uint64_t hidden_moves = weights.ip1_mov_b.size();
@@ -2344,15 +2400,15 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
         hidden_moves * static_cast<uint64_t>(blob.moves_channels) * 64) {
       throw Exception(Invalid("ip1_mov_w", "unexpected element count"));
     }
-    tensors.ip1_mov_w = builder.AppendU32(
-        PackGemmF16(ReorderHeadColumns(weights.ip1_mov_w, hidden_moves,
-                                       blob.moves_channels, "ip1_mov_w"),
-                    hidden_moves, blob.moves_channels * 64, transpose_gemm));
+    tensors.ip1_mov_w = append_gemm(
+        ReorderHeadColumns(weights.ip1_mov_w, hidden_moves,
+                           blob.moves_channels, "ip1_mov_w"),
+        hidden_moves, blob.moves_channels * 64, trans);
     tensors.ip1_mov_b = builder.AppendF32(weights.ip1_mov_b, hidden_moves);
     if (weights.ip2_mov_w.size() != hidden_moves) {
       throw Exception(Invalid("ip2_mov_w", "unexpected element count"));
     }
-    tensors.ip2_mov_w = builder.AppendU32(PackF16Pairs(weights.ip2_mov_w));
+    tensors.ip2_mov_w = append_pairs(weights.ip2_mov_w);
     tensors.ip2_mov_b = builder.AppendF32(weights.ip2_mov_b, 1);
   }
 
@@ -2374,17 +2430,22 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
   T1WeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at(flags.policy_head);
   const auto& value_head = weights.value_heads.at(flags.value_head);
+  const bool fp32 = flags.fp32;
+  const bool trans = !fp32 && transpose_gemm;
 
-  const auto append_f16 = [&builder](const std::vector<float>& values,
-                                     uint64_t expected, const char* name) {
+  const auto append_f16 = [&builder, fp32](const std::vector<float>& values,
+                                           uint64_t expected,
+                                           const char* name) {
     CheckExpectedInternal(name, values.size(), expected);
+    if (fp32) return builder.AppendF32(values, expected);
     return builder.AppendU32(PackF16Pairs(values));
   };
-  const auto append_gemm = [&builder, transpose_gemm](
+  const auto append_gemm = [&builder, fp32, trans](
                                const std::vector<float>& values, uint64_t n_dim,
                                uint64_t k_dim, const char* name) {
     CheckExpectedInternal(name, values.size(), CheckedMul(n_dim, k_dim));
-    return builder.AppendU32(PackGemmF16(values, n_dim, k_dim, transpose_gemm));
+    if (fp32) return builder.AppendF32(values, CheckedMul(n_dim, k_dim));
+    return builder.AppendU32(PackGemmF16(values, n_dim, k_dim, trans));
   };
   const auto append_f32 = [&builder](const std::vector<float>& values,
                                      uint64_t expected, const char* name) {
@@ -2412,8 +2473,9 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
   blob.smolgen_hidden = static_cast<uint32_t>(smol_hidden);
   blob.smolgen_outputs = static_cast<uint32_t>(smol_outputs);
 
-  const auto pack_gates = [&builder](const std::vector<float>& source,
-                                     uint64_t channels, const char* name) {
+  const auto pack_gates = [&builder, fp32](const std::vector<float>& source,
+                                           uint64_t channels,
+                                           const char* name) {
     CheckExpectedInternal(name, source.size(), CheckedMul(64, channels));
     std::vector<float> reordered(64 * channels);
     for (uint64_t hw = 0; hw < 64; ++hw) {
@@ -2422,6 +2484,7 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
             source[static_cast<size_t>(c * 64 + hw)];
       }
     }
+    if (fp32) return builder.AppendF32(reordered, 64 * channels);
     return builder.AppendU32(PackF16Pairs(reordered));
   };
 
@@ -2560,7 +2623,7 @@ T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
                                    policy_embedding, "ip3_pol_w");
   tensors.policy_k_b =
       append_f32(policy_head.ip3_pol_b, policy_d_model, "ip3_pol_b");
-  if (transpose_gemm) {
+  if (trans) {
     std::vector<float> qk_w;
     qk_w.reserve(policy_head.ip2_pol_w.size() + policy_head.ip3_pol_w.size());
     qk_w.insert(qk_w.end(), policy_head.ip2_pol_w.begin(),

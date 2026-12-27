@@ -46,9 +46,15 @@ struct VulkanMemoryBudget {
   }
 };
 
+enum class VulkanPrecision {
+  kFp16,
+  kFp32,
+};
+
 class VulkanNetwork final : public Network {
  public:
-  VulkanNetwork(const WeightsFile& file, const OptionsDict& options);
+  VulkanNetwork(const WeightsFile& file, const OptionsDict& options,
+                VulkanPrecision precision = VulkanPrecision::kFp16);
   ~VulkanNetwork() override;
   VulkanNetwork(const VulkanNetwork&) = delete;
   VulkanNetwork& operator=(const VulkanNetwork&) = delete;
@@ -119,6 +125,7 @@ class VulkanNetwork final : public Network {
   bool dense_policy_ = false;
   bool attention_body_ = false;
   bool pe_dense_ = false;
+  bool fp32_ = false;
   bool use_winograd_ = false;
   std::unique_ptr<ExpandPlanesLayer> expand_;
   std::unique_ptr<Conv3x3Layer> input_conv_;
@@ -196,6 +203,8 @@ class VulkanNetworkComputation final : public NetworkComputation {
 };
 
 std::unique_ptr<Network> MakeVulkanNetworkFp16(
+    const std::optional<WeightsFile>& weights, const OptionsDict& options);
+std::unique_ptr<Network> MakeVulkanNetworkFp32(
     const std::optional<WeightsFile>& weights, const OptionsDict& options);
 std::unique_ptr<Network> MakeVulkanNetworkAuto(
     const std::optional<WeightsFile>& weights, const OptionsDict& options);

@@ -63,21 +63,36 @@ layout(push_constant) uniform PC {
   float ALPHA;    // (2 * num_encoders)^-0.25 or 1.0
 } pc;
 
+#ifdef USE_FP32
+layout(std430, set = 0, binding = 0) readonly buffer X     { float x_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Skip  { float skip_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Bias  { float bias_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Gamma { float g_el[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Beta  { float b_el[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Y    { float y_el[]; };
+#else
 layout(std430, set = 0, binding = 0) readonly buffer X     { uint x_el[]; };      // [ROWS][C] fp16
 layout(std430, set = 0, binding = 1) readonly buffer Skip  { uint skip_el[]; };   // [ROWS][C] fp16
 layout(std430, set = 0, binding = 2) readonly buffer Bias  { float bias_el[]; };  // [C] fp32
 layout(std430, set = 0, binding = 3) readonly buffer Gamma { float g_el[]; };     // [C] fp32
 layout(std430, set = 0, binding = 4) readonly buffer Beta  { float b_el[]; };     // [C] fp32
 layout(std430, set = 0, binding = 5) writeonly buffer Y    { uint y_el[]; };      // [ROWS][C] fp16
+#endif
 
 struct V8 { vec4 a; vec4 b; };
 
 V8 load_v(const uint rowBase, const uint cv) {
-  const uint b = rowBase + cv * 4u;
   const uint c = cv * 8u;
   V8 r;
+#ifdef USE_FP32
+  const uint b = rowBase + c;
+  r.a = vec4(x_el[b + 0u], x_el[b + 1u], x_el[b + 2u], x_el[b + 3u]);
+  r.b = vec4(x_el[b + 4u], x_el[b + 5u], x_el[b + 6u], x_el[b + 7u]);
+#else
+  const uint b = rowBase + cv * 4u;
   r.a = vec4(unpackHalf2x16(x_el[b]), unpackHalf2x16(x_el[b + 1u]));
   r.b = vec4(unpackHalf2x16(x_el[b + 2u]), unpackHalf2x16(x_el[b + 3u]));
+#endif
   if (pc.HAS_BIAS != 0u) {
     r.a += vec4(bias_el[c], bias_el[c + 1u], bias_el[c + 2u], bias_el[c + 3u]);
     r.b += vec4(bias_el[c + 4u], bias_el[c + 5u], bias_el[c + 6u], bias_el[c + 7u]);
@@ -87,8 +102,13 @@ V8 load_v(const uint rowBase, const uint cv) {
   r.b = vec4(activate(r.b.x, pc.ACT), activate(r.b.y, pc.ACT),
              activate(r.b.z, pc.ACT), activate(r.b.w, pc.ACT)) * pc.ALPHA;
   if (pc.HAS_SKIP != 0u) {
+#ifdef USE_FP32
+    r.a += vec4(skip_el[b + 0u], skip_el[b + 1u], skip_el[b + 2u], skip_el[b + 3u]);
+    r.b += vec4(skip_el[b + 4u], skip_el[b + 5u], skip_el[b + 6u], skip_el[b + 7u]);
+#else
     r.a += vec4(unpackHalf2x16(skip_el[b]), unpackHalf2x16(skip_el[b + 1u]));
     r.b += vec4(unpackHalf2x16(skip_el[b + 2u]), unpackHalf2x16(skip_el[b + 3u]));
+#endif
   }
   return r;
 }
@@ -102,7 +122,11 @@ void main() {
   const uint nsub = gl_WorkGroupSize.x / SG;
   const uint row = gl_WorkGroupID.x * nsub + gl_SubgroupID;
   if (row >= pc.ROWS) return;  // subgroup-uniform; no barrier/shared follows
+#ifdef USE_FP32
+  const uint kw = pc.C;
+#else
   const uint kw = pc.C >> 1;   // fp16 words per row
+#endif
   const uint cvn = pc.C >> 3;  // vec8 chunks per row
   const uint rowBase = row * kw;
 
@@ -137,10 +161,22 @@ void main() {
     const vec4 b1 = vec4(b_el[c + 4u], b_el[c + 5u], b_el[c + 6u], b_el[c + 7u]);
     const vec4 o0 = stats_ok ? b0 + g0 * ((v.a - mean) * den) : b0;
     const vec4 o1 = stats_ok ? b1 + g1 * ((v.b - mean) * den) : b1;
+#ifdef USE_FP32
+    const uint outBase = rowBase + c;
+    y_el[outBase + 0u] = o0.x;
+    y_el[outBase + 1u] = o0.y;
+    y_el[outBase + 2u] = o0.z;
+    y_el[outBase + 3u] = o0.w;
+    y_el[outBase + 4u] = o1.x;
+    y_el[outBase + 5u] = o1.y;
+    y_el[outBase + 6u] = o1.z;
+    y_el[outBase + 7u] = o1.w;
+#else
     const uint outBase = rowBase + cv * 4u;
     y_el[outBase + 0u] = packHalf2x16Clamped(o0.xy);
     y_el[outBase + 1u] = packHalf2x16Clamped(o0.zw);
     y_el[outBase + 2u] = packHalf2x16Clamped(o1.xy);
     y_el[outBase + 3u] = packHalf2x16Clamped(o1.zw);
+#endif
   }
 }

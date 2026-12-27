@@ -61,6 +61,18 @@ vulkan_shaders = [
   ['attn_av', 'attn_av', [], 'kAttnAvSpv'],
   ['attn_fused', 'attn_fused', ['-DD=32'], 'kAttnFusedSpv'],
   ['softmax64', 'softmax64', [], 'kSoftmax64Spv'],
+  ['conv3x3_direct_f32', 'conv3x3_direct', ['-DTM=4', '-DTN=8', '-DREDUCE_MODE=0', '-DUSE_FP32=1'], 'kConv3x3DirectF32Spv'],
+  ['se_unit_f32', 'se_unit', ['-DMAXC=1024', '-DMAXK=128', '-DUSE_FP32=1'], 'kSeUnitF32Spv'],
+  ['gemm_f32_tiled', 'gemm_f16_tiled', ['-DTM=2', '-DTN=8', '-DREDUCE_MODE=0', '-DUSE_FP32=1'], 'kGemmF32TiledSpv'],
+  ['residual_act_f32', 'residual_act', ['-DUSE_FP32=1'], 'kResidualActF32Spv'],
+  ['policy_attn_qk_f32', 'policy_attn_qk', ['-DUSE_FP32=1'], 'kPolicyAttnQkF32Spv'],
+  ['promotion_logits_f32', 'promotion_logits', ['-DUSE_FP32=1'], 'kPromotionLogitsF32Spv'],
+  ['heads_wdl_mlh_f32', 'heads_wdl_mlh', ['-DUSE_FP32=1'], 'kHeadsWdlMlhF32Spv'],
+  ['input_preprocess_attn_f32', 'input_preprocess_attn', ['-DUSE_FP32=1'], 'kInputPreprocessAttnF32Spv'],
+  ['input_gating_f32', 'input_gating', ['-DUSE_FP32=1'], 'kInputGatingF32Spv'],
+  ['layernorm_f32', 'layernorm', ['-DUSE_FP32=1'], 'kLayernormF32Spv'],
+  ['attn_qk_softmax_f32', 'attn_qk_softmax', ['-DUSE_FP32=1'], 'kAttnQkSoftmaxF32Spv'],
+  ['attn_av_f32', 'attn_av', ['-DUSE_FP32=1'], 'kAttnAvF32Spv'],
 ]
 
 foreach shader : vulkan_shaders

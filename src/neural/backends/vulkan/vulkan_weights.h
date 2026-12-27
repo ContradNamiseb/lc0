@@ -38,6 +38,7 @@ struct WeightFormatFlags {
   bool moves_left = true;
   bool conv_policy = true;  // false selects POLICY_CLASSICAL (dense FC)
   bool require_se = true;   // false permits residual blocks without SE units
+  bool fp32 = false;
 };
 
 struct T1FormatFlags {
@@ -47,6 +48,7 @@ struct T1FormatFlags {
   bool moves_left = true;
   std::string policy_head = "vanilla";
   std::string value_head = "winner";
+  bool fp32 = false;
 };
 
 // Strict A3/A4 weight validation on the raw protobuf message, before any

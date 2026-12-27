@@ -49,8 +49,13 @@ layout(push_constant) uniform PC {
 } pc;
 
 layout(std430, set = 0, binding = 0) buffer Logits { float logits_el[]; };    // [N][4288] in/out
+#ifdef USE_FP32
+layout(std430, set = 0, binding = 1) readonly buffer K   { float k_el[]; };   // [N][64][2*DM] fp32
+layout(std430, set = 0, binding = 2) readonly buffer PPO { float ppo_el[]; }; // [4][DM] fp32
+#else
 layout(std430, set = 0, binding = 1) readonly buffer K   { uint k_el[]; };    // [N][64][2*DM] fp16
 layout(std430, set = 0, binding = 2) readonly buffer PPO { uint ppo_el[]; };  // [4][DM] fp16
+#endif
 
 shared float off[32];
 const uint kPolicyVecSize = 64u * 64u + 8u * 24u;     // 4288
@@ -59,6 +64,26 @@ void main() {
   const uint n = gl_WorkGroupID.x;
   if (n >= pc.N) return;                              // workgroup-uniform
   const uint tid = gl_LocalInvocationIndex;           // 0..63
+#ifdef USE_FP32
+  const uint tokPitch = 2u * pc.DM;
+  const uint kBase = n * 64u * tokPitch + pc.DM;
+  if (tid < 32u) {
+    const uint keys_row = tid >> 2;
+    const uint ppo_row = tid & 3u;
+    const uint kb = kBase + (56u + keys_row) * tokPitch;
+    const uint pb = ppo_row * pc.DM;
+    float acc = 0.0f;
+    for (uint d8 = 0; d8 < (pc.DM >> 3); ++d8) {
+      const uint o = d8 * 8u;
+      const vec4 k0 = vec4(k_el[kb + o + 0u], k_el[kb + o + 1u], k_el[kb + o + 2u], k_el[kb + o + 3u]);
+      const vec4 k1 = vec4(k_el[kb + o + 4u], k_el[kb + o + 5u], k_el[kb + o + 6u], k_el[kb + o + 7u]);
+      const vec4 p0 = vec4(ppo_el[pb + o + 0u], ppo_el[pb + o + 1u], ppo_el[pb + o + 2u], ppo_el[pb + o + 3u]);
+      const vec4 p1 = vec4(ppo_el[pb + o + 4u], ppo_el[pb + o + 5u], ppo_el[pb + o + 6u], ppo_el[pb + o + 7u]);
+      acc += dot(k0, p0) + dot(k1, p1);
+    }
+    off[tid] = acc;
+  }
+#else
   const uint tokPitch = pc.DM;
   const uint kBase = n * 64u * tokPitch + (pc.DM >> 1);   // K channel offset
 
@@ -77,6 +102,7 @@ void main() {
     }
     off[tid] = acc;
   }
+#endif
   barrier();                                          // (1) all 32 promotion offsets visible
 
   for (uint idx = tid; idx < 192u; idx += 64u) {

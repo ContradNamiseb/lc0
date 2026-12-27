@@ -1364,6 +1364,7 @@ TEST(FactoryRejectTest, RegistrationNamesAndPriorities) {
   const std::vector<std::string> names =
       NetworkFactory::Get()->GetBackendsList();
   EXPECT_NE(std::find(names.begin(), names.end(), "vulkan-fp16"), names.end());
+  EXPECT_NE(std::find(names.begin(), names.end(), "vulkan-fp32"), names.end());
   EXPECT_NE(std::find(names.begin(), names.end(), "vulkan-auto"), names.end());
   EXPECT_EQ(std::find(names.begin(), names.end(), "vulkan-int8"), names.end());
   EXPECT_EQ(std::find(names.begin(), names.end(), "vulkan"), names.end());
@@ -1797,32 +1798,34 @@ TEST(VulkanContextTest, SubgroupAndLimits) {
 
 TEST(VulkanNetworkTest, ClassicalHeadsAndNonSeResNet) {
   const auto check_net = [](const WeightsFile& net) {
-    OptionsDict opts;
-    opts.Set<int>("max_batch", 8);
-    auto vk = NetworkFactory::Get()->Create(
-        "vulkan-fp16", std::optional<WeightsFile>(net), opts);
-    ASSERT_NE(vk.get(), nullptr);
-    auto comp = vk->NewComputation();
-    for (int sample = 0; sample < 2; ++sample) {
-      InputPlanes planes(kInputPlanes);
-      uint64_t state = 0x5101ULL + sample * 131ULL;
-      for (auto& plane : planes) {
-        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-        plane.mask = (state >> 7) & 0x00000000000000ffULL;
-        plane.value = (sample == 0) ? 1.0f : 0.5f;
+    for (const char* backend : {"vulkan-fp16", "vulkan-fp32"}) {
+      OptionsDict opts;
+      opts.Set<int>("max_batch", 8);
+      auto vk = NetworkFactory::Get()->Create(
+          backend, std::optional<WeightsFile>(net), opts);
+      ASSERT_NE(vk.get(), nullptr) << backend;
+      auto comp = vk->NewComputation();
+      for (int sample = 0; sample < 2; ++sample) {
+        InputPlanes planes(kInputPlanes);
+        uint64_t state = 0x5101ULL + sample * 131ULL;
+        for (auto& plane : planes) {
+          state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+          plane.mask = (state >> 7) & 0x00000000000000ffULL;
+          plane.value = (sample == 0) ? 1.0f : 0.5f;
+        }
+        comp->AddInput(std::move(planes));
       }
-      comp->AddInput(std::move(planes));
-    }
-    comp->ComputeBlocking();
-    for (int i = 0; i < 2; ++i) {
-      const float q = comp->GetQVal(i);
-      ASSERT_TRUE(std::isfinite(q));
-      EXPECT_GE(q, -1.0f);
-      EXPECT_LE(q, 1.0f);
-      EXPECT_EQ(comp->GetDVal(i), 0.0f);
-      EXPECT_EQ(comp->GetMVal(i), 0.0f);
-      for (int m = 0; m < kNumOutputPolicy; ++m) {
-        ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
+      comp->ComputeBlocking();
+      for (int i = 0; i < 2; ++i) {
+        const float q = comp->GetQVal(i);
+        ASSERT_TRUE(std::isfinite(q)) << backend;
+        EXPECT_GE(q, -1.0f) << backend;
+        EXPECT_LE(q, 1.0f) << backend;
+        EXPECT_EQ(comp->GetDVal(i), 0.0f) << backend;
+        EXPECT_EQ(comp->GetMVal(i), 0.0f) << backend;
+        for (int m = 0; m < kNumOutputPolicy; ++m) {
+          ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m))) << backend;
+        }
       }
     }
   };

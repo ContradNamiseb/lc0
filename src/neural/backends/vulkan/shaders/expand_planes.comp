@@ -41,7 +41,7 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
   uint N;       // positions
-  uint LAYOUT;  // 0 = fp32 NCHW, 1 = fp16 NHWC
+  uint LAYOUT;  // 0 = fp32 NCHW, 1 = fp16 NHWC, 2 = fp32 NHWC
   uint CPAD;    // NHWC channel pitch (multiple of 2)
 } pc;
 
@@ -66,7 +66,7 @@ void main() {
     out_el[i0] = floatBitsToUint(bitVal(m, v, sq));
     out_el[i0 + 1u] = floatBitsToUint(bitVal(m, v, sq + 1u));
   } else {
-    const uint pairs = pc.CPAD >> 1;  // fp16 pairs per (n, hw)
+    const uint pairs = pc.CPAD >> 1;  // channel pairs per (n, hw)
     const uint i = gl_GlobalInvocationID.x;
     if (i >= pc.N * 64u * pairs) return;
     const uint cp = i % pairs;
@@ -84,6 +84,11 @@ void main() {
       const uint p1 = n * 112u + c0 + 1u;
       v1 = bitVal(masks_el[p1], vals_el[p1], hw);
     }
-    out_el[i] = packHalf2x16Clamped(vec2(v0, v1));
+    if (pc.LAYOUT == 2u) {
+      out_el[i * 2u] = floatBitsToUint(v0);
+      out_el[i * 2u + 1u] = floatBitsToUint(v1);
+    } else {
+      out_el[i] = packHalf2x16Clamped(vec2(v0, v1));
+    }
   }
 }

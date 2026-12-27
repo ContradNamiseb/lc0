@@ -1,8 +1,8 @@
-vulkan backend for lc0 (fp16 storage, FP32 accumulation/math). File map:
+vulkan backend for lc0 (`vulkan-auto`, `vulkan-fp16`, `vulkan-fp32`). File map:
 
 1. network_vulkan.h/.cc -> VulkanNetwork, VulkanNetworkComputation, options,
-   factory validation, registration (`vulkan-fp16`, `vulkan-auto`,
-   `vulkan-int8` rejection), T74/T79/T1 layer dispatch and network teardown
+   factory validation, registration (`vulkan-auto`, `vulkan-fp16`,
+   `vulkan-fp32`), ResNet/T74/T79/T1/T3 layer dispatch and network teardown
    (pipeline-cache save).
 2. layers.h/.cc -> layer wrappers: expand/preprocess planes, input gating,
    conv3x3 direct, SE unit, tiled GEMM, SLM FP16 GEMMs, Winograd F(4x4,3x3)
@@ -33,9 +33,10 @@ vulkan backend for lc0 (fp16 storage, FP32 accumulation/math). File map:
 10. vulkan_common.h / vulkan_loader.h/.cc -> RAII Vulkan handles, dynamic
     loader (`VK_NO_PROTOTYPES`, no SDK link dependency), Device/Instance and
     pipeline/pipeline-cache wrappers.
-11. shaders/ -> 29 GLSL compute shaders (16 baseline + 13 native-FP16 fast
-    paths), lc0_common.glsl / winograd_common.glsl shared helpers and meson
-    glslc rules (depfiles, no specialization constants).
+11. shaders/ -> 41 compiled SPIR-V compute shaders (16 baseline FP16 +
+    13 native-FP16 fast paths + 12 native-FP32 `-DUSE_FP32=1` variants),
+    lc0_common.glsl / winograd_common.glsl shared helpers and meson glslc
+    rules (depfiles, no specialization constants).
 12. readme.txt -> this file.
 
 Supported networks (LINEAR16 / fp16 weights only):
@@ -44,47 +45,46 @@ Supported networks (LINEAR16 / fp16 weights only):
   net per family. All standard lc0 shapes are supported as long as widths are
   positive multiples of 8 (fp16 pair/vector kernel contract) within the shader
   limits below.
-- T74 family (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_CONVOLUTION`, e.g. 744021:
-  C=128, SE K=32, conv policy 80, value 32, moves 8, hidden 128): arbitrary
-  residual width C (multiple of 8, <= 1024), arbitrary residual block count,
-  SE hidden K (multiple of 8, <= 128), conv-policy output channels (multiple
-  of 8, >= 73; e.g. 80), value/moves channels (multiples of 8) and independent
-  value/moves FC hidden sizes (multiples of 8).
-- T79 family (`NETWORK_SE_WITH_HEADFORMAT` + `POLICY_ATTENTION`, e.g.
-  791556/T79: C=192, attention policy embedding/DM=192; T78 x5570: C=512,
-  20 blocks, policy encoder stack, 2 heads x depth 256): the same generalized
-  SE residual tower, attention policy head with independent policy embedding
-  size and attention d_model (each positive multiple of 8), optional policy
-  encoder stack (uniform d_model/DFF, heads dividing d_model into depth
-  multiples of 8 up to 1024, SELU FFN, LN eps 1e-6, alpha 1, no smolgen),
-  promotion logits (ip4_pol_w [4][d_model]) and policy map; generalized
-  value/moves heads.
-- T1 family (`NETWORK_ATTENTIONBODY_WITH_HEADFORMAT` + `INPUT_EMBEDDING_PE_MAP`
-  + `POLICY_ATTENTION`, e.g. t1-256x10-distilled-swa-2432500): arbitrary
-  embedding width (multiple of 8), arbitrary non-empty encoder stack with
-  headcount dividing d_model into head depths that are multiples of 8 in
-  [8, 1024] (reference: 8 heads, d_model=256, head depth 32), arbitrary DFF
-  (multiple of 8), smolgen compress/hidden/outputs (multiples of 8, with
-  outputs divisible by heads and outputs/heads a multiple of 8), Mish
-  embedding/attention policy, RELU_2 FFN, SWISH smolgen chain, input gating,
-  attention policy head with independent embedding/d_model multiples of 8,
-  and independent value/moves channels and FC hidden sizes (multiples of 8).
-- Fast paths adapt automatically: native-FP16 SLM GEMMs and fused attention
-  (head depth 32 + SG16) are used where their shape contracts hold; Winograd
-  F(4x4,3x3) uses the fused output+SE transform for C=128/192 with K<=64 and
-  falls back to the generic Winograd transform + dynamic SE unit for other
-  C/K (e.g. C=64/96/160, K up to 128); head depth != 32 automatically uses the
-  runtime-depth unfused attention kernels; non-native-FP16 devices use the
-  direct convolution path and tiled GEMM fallback.
-- Requirements enforced at factory construction: input CLASSICAL_112_PLANE,
-  output WDL (raw 3-logit value head, softmax computed on host), moves-left V1,
-  default activation RELU (T74) or MISH (T79/T1); attention-policy requires
-  MISH; attention-body requires PE_MAP input embedding, RELU_2 FFN and SWISH
-  smolgen. Value classical, non-`"winner"` value heads, policy non-vanilla
-  heads, T1 policy encoder stacks/smolgen policy encoders, missing moves-left,
-  multi_stream, INT8/unknown weight encodings, malformed/partial batch-norm
-  tensors, non-finite or post-fold out-of-FP16-range weights, and unsupported
-  formats are rejected. Factory checks happen before GPU work.
+- Classical / SE ResNet family (`NETWORK_CLASSICAL_WITH_HEADFORMAT`,
+  `NETWORK_SE_WITH_HEADFORMAT`, `NETWORK_SE`, `NETWORK_CLASSICAL` with
+  `POLICY_CLASSICAL`, `POLICY_CONVOLUTION`, or `POLICY_ATTENTION`; e.g.
+  11248, 35930, tinygyal-8, meangirl-8, badgyal-8, 744021, 744204, 753723,
+  791556/T79, T78 x5570): arbitrary residual width C (multiple of 8, <= 1024),
+  arbitrary residual block count, optional SE block (SE hidden K multiple of 8,
+  <= 128), classical dense (1858-output) or conv-policy (multiple of 8, >= 73)
+  or attention policy head (with optional policy encoder stack, uniform
+  d_model/DFF, heads dividing d_model into depth multiples of 8 up to 1024,
+  SELU FFN, LN eps 1e-6, alpha 1, no smolgen, promotion logits ip4_pol_w
+  [4][d_model]), WDL or classical value head, and optional moves-left head.
+- Attention-body family (`NETWORK_ATTENTIONBODY_WITH_HEADFORMAT` and
+  `NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT`, `INPUT_EMBEDDING_PE_MAP` or
+  `INPUT_EMBEDDING_PE_DENSE`, `POLICY_ATTENTION`; e.g.
+  t1-256x10-distilled-swa-2432500, t3-512x15x16h-distill2-swa-03477500):
+  arbitrary embedding width (multiple of 8), optional `PE_DENSE` embedding
+  preprocessing + FFN + LayerNorm (`eps=1e-3`), arbitrary non-empty encoder
+  stack with headcount dividing d_model into head depths that are multiples of
+  8 in [8, 1024], arbitrary DFF (multiple of 8), smolgen compress/hidden/outputs
+  (multiples of 8, with outputs divisible by heads and outputs/heads a multiple
+  of 8), configurable FFN/smolgen activations (Mish, RELU_2, Swish, ReLU, SELU,
+  etc.), optional input gating, attention policy head with independent
+  embedding/d_model multiples of 8, WDL or classical value head, and optional
+  moves-left head.
+- Fast paths adapt automatically: `vulkan-fp16` enables native-FP16 SLM GEMMs
+  and fused attention (head depth 32 + SG16) where shape contracts hold, and
+  Winograd F(4x4,3x3) for ResNet towers (fused output+SE for C=128/192 with
+  K<=64, generic Winograd output + dynamic SE unit for other SE shapes, fused
+  output+residual+input transform for non-SE ResNets); head depth != 32 uses
+  runtime-depth unfused attention kernels. `vulkan-fp32` runs all tensors and
+  weights in native IEEE FP32 without FP16 extension requirements (direct 3x3
+  conv + FP32 tiled GEMM + FP32 attention/LN/heads).
+- Requirements enforced at factory construction: all 7 standard 112-plane
+  input formats (`INPUT_CLASSICAL_112_PLANE` through
+  `INPUT_112_WITH_CANONICALIZATION_V2_ARMAGEDDON`), WDL or classical value
+  output, optional moves-left V1, standard activations (ReLU, Mish, Swish,
+  RELU_2, SELU, etc.). Non-`"winner"` value heads, non-`"vanilla"` policy
+  heads, multi_stream, INT8/unknown weight encodings, malformed/partial
+  batch-norm tensors, non-finite or (in FP16 mode) post-fold out-of-FP16-range
+  weights, and unsupported formats are rejected before GPU work.
 - Shader limits (surfaced as clean validation errors): SE C <= 1024, SE K <=
   128; attention head depth in [8, 1024] and multiple of 8; all GEMM/conv
   widths and hidden sizes positive multiples of 8; conv-policy channels >= 73;
@@ -122,14 +122,12 @@ Options (all options are read unconditionally and type-checked; defaults):
   timestamp queries around every kernel; when profiling, batches serialize
   under the eval lock and `~VulkanNetwork` prints per-kernel us/batch shares
   to stderr. Off by default (no query-pool overhead, replay cache active).
-- `vulkan-auto` selects `vulkan-fp16` (priority 100/99: `vulkan-auto` ties
-  `opencl` 100 and is below `sycl-auto` 132 / `sycl` 131 / `sycl-fp16` 130 /
-  `onednn` 110 / `metal` 105; `vulkan-fp16` 99 below those).
-- `vulkan-int8` always rejects with a clear message; INT8/fork INT8 networks
-  are rejected (LINEAR16 weights only), including the T1/T74/T79 fork INT8
-  files. The weight validators also reject encoding=5 and non-finite/overflowing
-  fp16 weights (post-fold fp16 weights must be finite and <= 65504; other
-  validated tensors such as biases/LN values must be finite).
+- `vulkan-auto` (priority 100) selects `vulkan-fp16` (priority 99) when the
+  selected Vulkan device supports native FP16 (`shaderFloat16` +
+  `storageBuffer16BitAccess`), and falls back to `vulkan-fp32` (priority 98)
+  on FP32-only Vulkan devices. INT8/fork INT8 networks (`encoding=5`) are
+  rejected (LINEAR16/float weights only). The weight validators also reject
+  non-finite values and (in FP16 mode) post-fold weights > 65504.
 
 Subgroup auto-select and device limits:
 - Subgroup auto-select and performance defaults:
@@ -239,16 +237,13 @@ Build and tests:
   `VK_TEST_FORK_INT8_WEIGHTS` (T74), `VK_TEST_T79_FORK_INT8_WEIGHTS`,
   `VK_TEST_T1_FORK_INT8_WEIGHTS`; `meson test -C build --suite vulkan
   --no-rebuild --print-errorlogs` runs the four gtest suites.
-- Validation/CI status: local Windows development ran on Intel Iris Xe with 0
+- Validation status: local Windows development ran on Intel Iris Xe with 0
   instance validation layers available; local gates are `spirv-val
-  --target-env vulkan1.3` on all 29 shaders, 0 `OpSpecConstant`, unit/parity
-  tests, and bounded waits. `.github/workflows/vulkan.yml` builds Linux and
-  runs the Vulkan suite on lavapipe with `VK_INSTANCE_LAYERS=
-  VK_LAYER_KHRONOS_validation` and fails on `Validation Error`/`VUID-` log
-  lines (CI/lavapipe/validation layers were not executed in this local
-  session), plus a Windows build/`spirv-val` job. `vk_extended_check` runs
-  eigen vs Vulkan parity on 14 FENs at B=1 and batches B=2,7,32,256 plus
-  default-options B=1/2 (33 lines). The gtest suites also build synthetic
+  --target-env vulkan1.3` on all 41 compiled shaders, 0 `OpSpecConstant`,
+  unit/parity tests (`VkCommon`, `VkT74`, `VkT79`, `VkT1`), 13-net parity
+  against `blas` FP32 across both `vulkan-fp16` and `vulkan-fp32`, and
+  bounded waits. `vk_extended_check` runs eigen vs Vulkan parity on 14 FENs
+  at B=1 and batches B=2,7,32,256 plus default-options B=1/2 (33 lines). The gtest suites also build synthetic
   non-default-dimension nets for all three families (e.g. T74 C=64/96/128 with
   SE K=16/64/72, T79 C=64/160/192 with SE K=16/24/40 and policy d_model 48,
   T1 head depths 16/32/64/128 with embedding 96 != d_model, policy embedding 48 /

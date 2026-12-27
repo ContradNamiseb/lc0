@@ -50,7 +50,8 @@ class ExpandPlanesLayer {
 class Conv3x3Layer {
  public:
   Conv3x3Layer(Tensor weights, Tensor bias, int input_channels,
-               int output_channels, ActivationFunction activation);
+               int output_channels, ActivationFunction activation,
+               bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor output, uint32_t subgroup_size) const;
@@ -61,13 +62,14 @@ class Conv3x3Layer {
   int input_channels_ = 0;
   int output_channels_ = 0;
   uint32_t activation_ = 0;
+  bool fp32_ = false;
 };
 
 class SeUnitLayer {
  public:
   SeUnitLayer(Tensor w1, Tensor b1, Tensor w2, Tensor b2, int channels,
               int se_hidden, ActivationFunction activation,
-              bool transposed_weights = false);
+              bool transposed_weights = false, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor skip, Tensor output) const;
@@ -81,6 +83,7 @@ class SeUnitLayer {
   int se_hidden_ = 0;
   uint32_t activation_ = 0;
   bool transposed_weights_ = false;
+  bool fp32_ = false;
 };
 
 class GemmLayer {
@@ -88,7 +91,7 @@ class GemmLayer {
   GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
             ActivationFunction activation, int output_pitch = 0,
             int dst_col_offset = 0, bool has_bias = true, bool use_slm = false,
-            bool output_f32 = false);
+            bool output_f32 = false, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int m,
             Tensor input, Tensor output, uint32_t subgroup_size,
@@ -105,11 +108,13 @@ class GemmLayer {
   bool has_bias_ = true;
   bool use_slm_ = false;
   bool output_f32_ = false;
+  bool fp32_ = false;
 };
 
 class InputPreprocessAttnLayer {
  public:
-  explicit InputPreprocessAttnLayer(int channels = 176, uint32_t mode = 0);
+  explicit InputPreprocessAttnLayer(int channels = 176, uint32_t mode = 0,
+                                    bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor planes, Tensor pos_encoding, Tensor output) const;
@@ -117,24 +122,27 @@ class InputPreprocessAttnLayer {
  private:
   int channels_ = 0;
   uint32_t mode_ = 0;
+  bool fp32_ = false;
 };
 
 class InputGatingLayer {
  public:
-  explicit InputGatingLayer(int channels);
+  explicit InputGatingLayer(int channels, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor mult, Tensor add, Tensor output) const;
 
  private:
   int channels_ = 0;
+  bool fp32_ = false;
 };
 
 class LayernormLayer {
  public:
   LayernormLayer(Tensor bias, Tensor gamma, Tensor beta, int channels,
                  ActivationFunction activation, bool has_skip, bool has_bias,
-                 float eps, float alpha, bool use_fast_f16 = false);
+                 float eps, float alpha, bool use_fast_f16 = false,
+                 bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int rows,
             Tensor input, Tensor skip, Tensor output,
@@ -151,11 +159,13 @@ class LayernormLayer {
   float eps_ = 0.0f;
   float alpha_ = 1.0f;
   bool use_fast_f16_ = false;
+  bool fp32_ = false;
 };
 
 class AttnQkSoftmaxLayer {
  public:
-  AttnQkSoftmaxLayer(int heads, int depth, int channels, bool has_bias = true);
+  AttnQkSoftmaxLayer(int heads, int depth, int channels, bool has_bias = true,
+                     bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qkv, Tensor bias, Tensor output,
@@ -166,11 +176,12 @@ class AttnQkSoftmaxLayer {
   int depth_ = 0;
   int channels_ = 0;
   bool has_bias_ = true;
+  bool fp32_ = false;
 };
 
 class AttnAvLayer {
  public:
-  AttnAvLayer(int heads, int depth, int channels);
+  AttnAvLayer(int heads, int depth, int channels, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor prob, Tensor qkv, Tensor output) const;
@@ -179,6 +190,7 @@ class AttnAvLayer {
   int heads_ = 0;
   int depth_ = 0;
   int channels_ = 0;
+  bool fp32_ = false;
 };
 
 class Softmax64Layer {
@@ -197,7 +209,7 @@ class EncoderBlockLayer {
                     ActivationFunction smolgen_activation,
                     ActivationFunction ffn_activation, float ln_eps,
                     float alpha, bool use_slm = false,
-                    bool use_fused_attn = false);
+                    bool use_fused_attn = false, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 14;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor x, Tensor x1, Tensor work, Tensor work2, Tensor qkv,
@@ -245,7 +257,8 @@ class PolicyMapLayer {
 
 class PolicyAttnQkLayer {
  public:
-  explicit PolicyAttnQkLayer(int dm, bool use_fast_f16 = false);
+  explicit PolicyAttnQkLayer(int dm, bool use_fast_f16 = false,
+                             bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qk, Tensor logits, float scale) const;
@@ -253,17 +266,19 @@ class PolicyAttnQkLayer {
  private:
   int dm_ = 0;
   bool use_fast_f16_ = false;
+  bool fp32_ = false;
 };
 
 class PromotionLogitsLayer {
  public:
-  explicit PromotionLogitsLayer(int dm);
+  explicit PromotionLogitsLayer(int dm, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qk, Tensor ppo, Tensor logits) const;
 
  private:
   int dm_ = 0;
+  bool fp32_ = false;
 };
 
 class PolicyEncoderBlockLayer {
@@ -271,7 +286,8 @@ class PolicyEncoderBlockLayer {
   PolicyEncoderBlockLayer(const PolicyEncoderWeightTensors& weights,
                           int embedding, int heads, int depth, int d_model,
                           int dff, ActivationFunction ffn_activation,
-                          float ln_eps, float alpha, bool use_slm = false);
+                          float ln_eps, float alpha, bool use_slm = false,
+                          bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 8;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor x, Tensor x1, Tensor work, Tensor work2, Tensor qkv,
@@ -297,7 +313,8 @@ class PolicyAttentionHeadLayer {
  public:
   PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q, GemmLayer k,
                            Tensor ppo, PolicyMapLayer map, int dm,
-                           bool use_fast_qk = false, bool fused_qk = false);
+                           bool use_fast_qk = false, bool fused_qk = false,
+                           bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 6;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor embed, Tensor qk, Tensor logits, Tensor output,
@@ -324,7 +341,7 @@ class PolicyAttentionHeadLayer {
 class HeadsLayer {
  public:
   HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm, int hidden_value,
-             int hidden_moves, bool wdl = true);
+             int hidden_moves, bool wdl = true, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor hv, Tensor hm, Tensor wdl, Tensor mlh,
@@ -338,13 +355,14 @@ class HeadsLayer {
   int hidden_value_ = 0;
   int hidden_moves_ = 0;
   bool wdl_ = true;
+  bool fp32_ = false;
 };
 
 class ResidualBlockLayer {
  public:
   ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, SeUnitLayer se);
   ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, int channels,
-                     ActivationFunction activation);
+                     ActivationFunction activation, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 3;
   // conv1(residual) -> conv_hidden, conv2(conv_hidden) -> conv_out,
   // se(conv_out, skip=residual) or residual_act(conv_out + residual)
@@ -359,6 +377,7 @@ class ResidualBlockLayer {
   std::optional<SeUnitLayer> se_;
   int channels_ = 0;
   uint32_t activation_ = 0;
+  bool fp32_ = false;
 };
 
 class PolicyHeadLayer {

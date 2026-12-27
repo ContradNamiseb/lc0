@@ -91,8 +91,13 @@ layout(push_constant) uniform PC {
 
 // uvec4 loads require 16-byte alignment: row pitch KPAD/2 words is always a
 // multiple of 4 because KPAD is a multiple of 8.
+#ifdef USE_FP32
+layout(std430, set = 0, binding = 0) readonly buffer A { vec4 a_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { vec4 w_el[]; };
+#else
 layout(std430, set = 0, binding = 0) readonly buffer A { uvec4 a_el[]; };
 layout(std430, set = 0, binding = 1) readonly buffer W { uvec4 w_el[]; };
+#endif
 layout(std430, set = 0, binding = 2) readonly buffer Bias { float bias_el[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Skip { uint skip_el[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer C { uint c_el[]; };
@@ -102,6 +107,20 @@ shared float part[128][32];
 shared float redv[128][4];
 #endif
 
+#ifdef USE_FP32
+#define UPDATE_TN(IDX, AC0, AC1) \
+  { \
+    const uint n_ = n0 + uint(IDX); \
+    vec4 b0_ = vec4(0.0f); \
+    vec4 b1_ = vec4(0.0f); \
+    if (n_ < nlog && kvalid) { \
+      b0_ = w_el[wbase_vec + n_ * kw + ks]; \
+      b1_ = w_el[wbase_vec + n_ * kw + ks + 1u]; \
+    } \
+    AC0 += dot(a00, b0_) + dot(a01, b1_); \
+    AC1 += dot(a10, b0_) + dot(a11, b1_); \
+  }
+#else
 #define UPDATE_TN(IDX, AC0, AC1) \
   { \
     const uint n_ = n0 + uint(IDX); \
@@ -115,6 +134,7 @@ shared float redv[128][4];
     AC0 += dot(a00, b0_) + dot(a01, b1_); \
     AC1 += dot(a10, b0_) + dot(a11, b1_); \
   }
+#endif
 
 void main() {
   const uint M = pc.M;
@@ -134,7 +154,11 @@ void main() {
   const uint NC = nsub * 8u;
   const uint m0 = gl_WorkGroupID.x * 2u;
   const uint n0 = gl_WorkGroupID.y * NC + sg * 8u;
+#ifdef USE_FP32
+  const uint kw = pc.KPAD >> 2;  // vec4 slices (4 floats) per row
+#else
   const uint kw = pc.KPAD >> 3;  // uvec4 slices (8 half values) per row
+#endif
   const uint rows_per_w = pc.ROWS_PER_W;
   const uint safe_rows = max(rows_per_w, 1u);
   const uint wbase_vec =
@@ -148,6 +172,22 @@ void main() {
   const uint row1 = m0 + 1u;
 
   for (uint kb = 0; kb < pc.KPAD; kb += SG * 8u) {
+#ifdef USE_FP32
+    const uint ks = (kb >> 2) + lane * 2u;
+    const bool kvalid = ks < kw;
+    vec4 a00 = vec4(0.0f);
+    vec4 a01 = vec4(0.0f);
+    vec4 a10 = vec4(0.0f);
+    vec4 a11 = vec4(0.0f);
+    if (row0 < M && kvalid) {
+      a00 = a_el[row0 * kw + ks];
+      a01 = a_el[row0 * kw + ks + 1u];
+    }
+    if (row1 < M && kvalid) {
+      a10 = a_el[row1 * kw + ks];
+      a11 = a_el[row1 * kw + ks + 1u];
+    }
+#else
     const uint ks = kb / 8u + lane;
     const bool kvalid = ks < kw;
     uvec4 ar0 = uvec4(0u, 0u, 0u, 0u);
@@ -158,6 +198,7 @@ void main() {
     const vec4 a01 = vec4(unpackHalf2x16(ar0.z), unpackHalf2x16(ar0.w));
     const vec4 a10 = vec4(unpackHalf2x16(ar1.x), unpackHalf2x16(ar1.y));
     const vec4 a11 = vec4(unpackHalf2x16(ar1.z), unpackHalf2x16(ar1.w));
+#endif
     UPDATE_TN(0u, acc00, acc10)
     UPDATE_TN(1u, acc01, acc11)
     UPDATE_TN(2u, acc02, acc12)
@@ -259,6 +300,18 @@ void main() {
   if (store && row < M && nc0 < nlog) {
     const uint flags = pc.FLAGS;
     const uint act = pc.ACT;
+#ifdef USE_FP32
+#define EPI(COL, VAL) \
+  { \
+    float x_ = VAL * pc.OUT_SCALE; \
+    if ((flags & 1u) != 0u) x_ += bias_el[nc0 + uint(COL)]; \
+    if ((flags & 2u) != 0u) { \
+      const uint skip_col = pc.DST_COL_OFFSET + nc0 + uint(COL); \
+      x_ += uintBitsToFloat(skip_el[row * pc.NPAD + skip_col]); \
+    } \
+    VAL = activate(x_, act); \
+  }
+#else
 #define EPI(COL, VAL) \
   { \
     float x_ = VAL * pc.OUT_SCALE; \
@@ -271,6 +324,7 @@ void main() {
     } \
     VAL = activate(x_, act); \
   }
+#endif
     EPI(0u, v0)
     EPI(1u, v1)
     EPI(2u, v2)
@@ -279,6 +333,17 @@ void main() {
     EPI(5u, v5)
     EPI(6u, v6)
     EPI(7u, v7)
+#ifdef USE_FP32
+    const uint dst_col = pc.DST_COL_OFFSET + nc0;
+    c_el[row * pc.NPAD + dst_col + 0u] = floatBitsToUint(v0);
+    c_el[row * pc.NPAD + dst_col + 1u] = floatBitsToUint(v1);
+    c_el[row * pc.NPAD + dst_col + 2u] = floatBitsToUint(v2);
+    c_el[row * pc.NPAD + dst_col + 3u] = floatBitsToUint(v3);
+    c_el[row * pc.NPAD + dst_col + 4u] = floatBitsToUint(v4);
+    c_el[row * pc.NPAD + dst_col + 5u] = floatBitsToUint(v5);
+    c_el[row * pc.NPAD + dst_col + 6u] = floatBitsToUint(v6);
+    c_el[row * pc.NPAD + dst_col + 7u] = floatBitsToUint(v7);
+#else
     if ((flags & 4u) != 0u) {
       const uint dst_col = pc.DST_COL_OFFSET + nc0;
       c_el[row * pc.NPAD + dst_col + 0u] = floatBitsToUint(v0);
@@ -297,5 +362,6 @@ void main() {
       c_el[dst + 2u] = packHalf2x16Clamped(vec2(v4, v5));
       c_el[dst + 3u] = packHalf2x16Clamped(vec2(v6, v7));
     }
+#endif
   }
 }

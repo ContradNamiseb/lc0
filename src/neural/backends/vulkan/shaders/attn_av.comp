@@ -48,11 +48,19 @@ layout(push_constant) uniform PC {
   uint D;         // head depth, multiple of 8
 } pc;
 
+#ifdef USE_FP32
+layout(std430, set = 0, binding = 0) readonly buffer P { float p_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer V { float v_el[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer O { float o_el[]; };
+
+shared float vt[64][32];  // 8192 B
+#else
 layout(std430, set = 0, binding = 0) readonly buffer P { uint p_el[]; }; // [NB*H][64][64] fp16
 layout(std430, set = 0, binding = 1) readonly buffer V { uint v_el[]; }; // [NB][64][3*HD] fp16 (V at +2*HD)
 layout(std430, set = 0, binding = 2) writeonly buffer O { uint o_el[]; }; // [NB*64][HD] fp16, heads merged
 
 shared uint vt[64][16];  // [64][TILE_D/2] fp16 words, 4096 B
+#endif
 
 void main() {
   const uint bhn = gl_WorkGroupID.x;              // (batch, head) pair
@@ -64,6 +72,38 @@ void main() {
   const uint local = gl_LocalInvocationIndex;      // 0..63
   const uint n = live ? bhn / pc.H : 0u;
   const uint h = live ? bhn - n * pc.H : 0u;
+#ifdef USE_FP32
+  const uint tokPitch = 3u * pc.HD;
+  const uint vBase = 2u * pc.HD;
+  const uint vHead = h * D + d0;
+  const uint wpr = tile_d;
+  const uint total_words = 64u * wpr;
+  for (uint i = local; i < total_words; i += 64u) {
+    const uint row = i / wpr;
+    const uint w = i - row * wpr;
+    vt[row][w] = live
+                     ? v_el[(n * 64u + row) * tokPitch + vBase + vHead + w]
+                     : 0.0f;
+  }
+  barrier();
+  if (!live) return;
+
+  const uint s = local;
+  const uint pbase = (bhn * 64u + s) * 64u;
+  const uint outBase = (n * 64u + s) * pc.HD + h * D + d0;
+
+  float acc[32];
+  for (uint d = 0u; d < tile_d; ++d) acc[d] = 0.0f;
+  for (uint j = 0u; j < 64u; ++j) {
+    const float pv = p_el[pbase + j];
+    for (uint d = 0u; d < tile_d; ++d) {
+      acc[d] += pv * vt[j][d];
+    }
+  }
+  for (uint d = 0u; d < tile_d; ++d) {
+    o_el[outBase + d] = acc[d];
+  }
+#else
   const uint tokPitch = (3u * pc.HD) >> 1;
   const uint vBase = (2u * pc.HD) >> 1;            // channel offset of V inside a token
   const uint vHead = (h * D + d0) >> 1u;
@@ -149,4 +189,5 @@ void main() {
     o_el[outBase + d4] =
         packHalf2x16Clamped(vec2(acc[d4 * 2u], acc[d4 * 2u + 1u]));
   }
+#endif
 }
