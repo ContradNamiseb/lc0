@@ -571,7 +571,7 @@ void RunLayernormTest(const LayernormParams& p, uint64_t rng_base,
     ADD_FAILURE() << "unsupported test activation " << p.act;
     return;
   }
-  LayernormLayer layer(t_bias, t_gamma, t_beta, static_cast<int>(c), act,
+  LayernormLayer<fp16> layer(t_bias, t_gamma, t_beta, static_cast<int>(c), act,
                        p.has_skip, p.has_bias, p.eps, p.alpha);
   runner.RunRecorded([&](CommandRecorder& rec) {
     layer.Eval(rec, arenas, static_cast<int>(rows), t_x, t_skip, t_y,
@@ -668,7 +668,7 @@ TEST(AttentionBodyLayernormTest, VarianceInfGuardKeepsOutputFinite) {
   WriteVector(arena, t_gamma, gamma);
   WriteVector(arena, t_beta, beta);
   LayerArenas arenas{arena, arena, arena};
-  LayernormLayer layer(t_bias, t_gamma, t_beta, c, ACTIVATION_NONE, false, true,
+  LayernormLayer<fp16> layer(t_bias, t_gamma, t_beta, c, ACTIVATION_NONE, false, true,
                        1e-6f, 1.0f);
   runner.RunRecorded([&](CommandRecorder& rec) {
     layer.Eval(rec, arenas, rows, t_x, t_skip, t_y, runner.SubgroupSize());
@@ -708,7 +708,7 @@ void RunAttnQkSoftmaxBatch(int batch, bool with_bias, uint32_t requested_sg = 0,
   WriteVector(arena, t_qkv, PackHalves(qkv_h));
   if (with_bias) WriteVector(arena, t_bias, PackHalves(bias_h));
   LayerArenas arenas{arena, arena, arena};
-  AttnQkSoftmaxLayer layer(static_cast<int>(heads), static_cast<int>(depth),
+  AttnQkSoftmaxLayer<fp16> layer(static_cast<int>(heads), static_cast<int>(depth),
                            static_cast<int>(hd), with_bias);
   runner.RunRecorded([&](CommandRecorder& rec) {
     layer.Eval(rec, arenas, batch, t_qkv, t_bias, t_p, runner.SubgroupSize());
@@ -811,7 +811,7 @@ TEST(AttentionBodyAttnQkSoftmaxTest, NanLogitBecomesMaskedEntry) {
   WriteVector(arena, t_qkv, PackHalves(qkv_h));
   WriteVector(arena, t_bias, PackHalves(bias_h));
   LayerArenas arenas{arena, arena, arena};
-  AttnQkSoftmaxLayer layer(heads, depth, hd, true);
+  AttnQkSoftmaxLayer<fp16> layer(heads, depth, hd, true);
   runner.RunRecorded([&](CommandRecorder& rec) {
     layer.Eval(rec, arenas, batch, t_qkv, t_bias, t_p, runner.SubgroupSize());
   });
@@ -1052,18 +1052,18 @@ TEST(AttentionBodySmolgenChainTest, MatchesCpuAtBatches) {
     WriteVector(arena, t_ln2g, ln2_g);
     WriteVector(arena, t_ln2b, ln2_b);
     LayerArenas arenas{arena, arena, arena};
-    GemmLayer compress_layer(t_compress, Tensor{}, embedding_channels,
+    GemmLayer<fp16> compress_layer(t_compress, Tensor{}, embedding_channels,
                              compress_channels, ACTIVATION_NONE, 0, 0, false);
-    GemmLayer dense1_layer(t_dense1, Tensor{},
+    GemmLayer<fp16> dense1_layer(t_dense1, Tensor{},
                            tokens_per_board * compress_channels,
                            hidden_channels, ACTIVATION_NONE, 0, 0, false);
-    LayernormLayer ln1_layer(t_d1b, t_ln1g, t_ln1b, hidden_channels,
+    LayernormLayer<fp16> ln1_layer(t_d1b, t_ln1g, t_ln1b, hidden_channels,
                              ACTIVATION_SWISH, false, true, 1e-3f, 1.0f);
-    GemmLayer dense2_layer(t_dense2, Tensor{}, hidden_channels, output_channels,
+    GemmLayer<fp16> dense2_layer(t_dense2, Tensor{}, hidden_channels, output_channels,
                            ACTIVATION_NONE, 0, 0, false);
-    LayernormLayer ln2_layer(t_d2b, t_ln2g, t_ln2b, output_channels,
+    LayernormLayer<fp16> ln2_layer(t_d2b, t_ln2g, t_ln2b, output_channels,
                              ACTIVATION_SWISH, false, true, 1e-3f, 1.0f);
-    GemmLayer global_layer(t_global, Tensor{}, output_channels / head_count,
+    GemmLayer<fp16> global_layer(t_global, Tensor{}, output_channels / head_count,
                            global_outputs, ACTIVATION_NONE, 0, 0, false);
     runner.RunRecorded([&](CommandRecorder& rec) {
       compress_layer.Eval(rec, arenas, static_cast<int>(tokens), t_x, t_smol_a,
@@ -1322,7 +1322,7 @@ TEST(AttentionBodyEncoderBlockTest, MatchesCpuAtBatch1) {
   WriteVector(arena, t_x, pack(x));
   LayerArenas arenas{arena, arena, arena};
   const float alpha = static_cast<float>(std::pow(20.0, -0.25));
-  EncoderBlockLayer layer(tw, smol_global, channels, heads, depth, channels,
+  EncoderBlockLayer<fp16> layer(tw, smol_global, channels, heads, depth, channels,
                           dff, smol_compress, smol_hidden, smol_outputs,
                           ACTIVATION_SWISH, ACTIVATION_RELU_2, 1e-6f, alpha);
   runner.RunRecorded([&](CommandRecorder& rec) {
@@ -1728,24 +1728,24 @@ TEST(GenericAttentionBodyNetworkTest, NonDefaultDimensionsComputeFinite) {
 
 TEST(AttentionBodyLayerValidationTest, RejectsInvalidLayerArguments) {
   const Tensor dummy{0, 4096};
-  EXPECT_THROW(InputPreprocessAttnLayer(160), Exception);
-  EXPECT_THROW(InputGatingLayer(250), Exception);
-  EXPECT_THROW(LayernormLayer(dummy, dummy, dummy, 250, ACTIVATION_NONE, false,
+  EXPECT_THROW(InputPreprocessAttnLayer<fp16>(160), Exception);
+  EXPECT_THROW(InputGatingLayer<fp16>(250), Exception);
+  EXPECT_THROW(LayernormLayer<fp16>(dummy, dummy, dummy, 250, ACTIVATION_NONE, false,
                               true, 1e-6f, 1.0f),
                Exception);
-  EXPECT_THROW(LayernormLayer(dummy, dummy, dummy, 256, ACTIVATION_NONE, false,
+  EXPECT_THROW(LayernormLayer<fp16>(dummy, dummy, dummy, 256, ACTIVATION_NONE, false,
                               true, 0.0f, 1.0f),
                Exception);
-  EXPECT_NO_THROW(AttnQkSoftmaxLayer(8, 16, 128, true));
-  EXPECT_NO_THROW(AttnAvLayer(8, 16, 128));
-  EXPECT_NO_THROW(AttnQkSoftmaxLayer(2, 256, 512, false));
-  EXPECT_NO_THROW(AttnAvLayer(2, 256, 512));
-  EXPECT_NO_THROW(AttnQkSoftmaxLayer(2, 72, 144, true));
-  EXPECT_NO_THROW(AttnAvLayer(2, 72, 144));
-  EXPECT_THROW(AttnQkSoftmaxLayer(8, 12, 96, true), Exception);
-  EXPECT_THROW(AttnQkSoftmaxLayer(2, 1032, 2064, false), Exception);
-  EXPECT_THROW(AttnAvLayer(2, 1032, 2064), Exception);
-  EXPECT_THROW(GemmLayer(dummy, dummy, 250, 256, ACTIVATION_NONE), Exception);
+  EXPECT_NO_THROW(AttnQkSoftmaxLayer<fp16>(8, 16, 128, true));
+  EXPECT_NO_THROW(AttnAvLayer<fp16>(8, 16, 128));
+  EXPECT_NO_THROW(AttnQkSoftmaxLayer<fp16>(2, 256, 512, false));
+  EXPECT_NO_THROW(AttnAvLayer<fp16>(2, 256, 512));
+  EXPECT_NO_THROW(AttnQkSoftmaxLayer<fp16>(2, 72, 144, true));
+  EXPECT_NO_THROW(AttnAvLayer<fp16>(2, 72, 144));
+  EXPECT_THROW(AttnQkSoftmaxLayer<fp16>(8, 12, 96, true), Exception);
+  EXPECT_THROW(AttnQkSoftmaxLayer<fp16>(2, 1032, 2064, false), Exception);
+  EXPECT_THROW(AttnAvLayer<fp16>(2, 1032, 2064), Exception);
+  EXPECT_THROW(GemmLayer<fp16>(dummy, dummy, 250, 256, ACTIVATION_NONE), Exception);
 }
 
 TEST(AttentionBodyValidatorTest, AcceptsMinimalWeights) {
@@ -2082,7 +2082,7 @@ TEST(AttentionBodyValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
     OptionsDict options;
     options.Set<int>("gpu", 999);
     try {
-      MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+      MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
       FAIL() << "Overflow should be rejected before GPU init";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("exceeds FP16 range"),
@@ -2134,7 +2134,7 @@ TEST(AttentionBodyFormatTest, RejectsUnsupportedFormats) {
     OptionsDict options;
     options.Set<int>("gpu", 999);
     try {
-      MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+      MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
       FAIL() << "Expected format rejection: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -2202,7 +2202,7 @@ TEST(AttentionBodyNetworkTest, SyntheticMinimalComputeFinite) {
   options.Set<int>("opt_batch", 1);
   options.Set<bool>("debug_checks", true);
   auto network =
-      MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+      MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
   auto computation = network->NewComputation();
   InputPlanes planes(kInputPlanes);
   for (auto& plane : planes) {
@@ -2322,7 +2322,7 @@ TEST(AttentionBodyNetworkTest, ForkInt8Rejected) {
   OptionsDict options;
   options.Set<int>("gpu", 999);
   try {
-    MakeVulkanNetworkFp16(std::optional<WeightsFile>(weights), options);
+    MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(weights), options);
     FAIL() << "Fork INT8 AttentionBody net should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find(
@@ -2343,8 +2343,8 @@ TEST(AttentionBodyNetworkTest, MemoryBudgetAtBatch256) {
   options.Set<int>("min_batch", 1);
   options.Set<int>("opt_batch", 1);
   options.Set<bool>("debug_checks", true);
-  auto network = MakeVulkanNetworkFp16(weights, options);
-  auto* vk_network = dynamic_cast<VulkanNetwork*>(network.get());
+  auto network = MakeVulkanNetwork<fp16>(weights, options);
+  auto* vk_network = dynamic_cast<VulkanNetwork<fp16>*>(network.get());
   ASSERT_NE(vk_network, nullptr);
   const VulkanMemoryBudget budget = vk_network->GetMemoryBudget();
   constexpr uint64_t limit = (uint64_t{1} << 30) - 64;
@@ -2378,7 +2378,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     OptionsDict options;
     options.Set<int>(key, value);
     try {
-      MakeVulkanNetworkFp16(weights, options);
+      MakeVulkanNetwork<fp16>(weights, options);
       FAIL() << key << "=" << value << " should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -2400,7 +2400,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<bool>("multi_stream", true);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
@@ -2408,13 +2408,13 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<int>("res_block_fusing", 1);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
     options.Set<int>("min_batch", 8);
     options.Set<int>("max_batch", 4);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
@@ -2422,7 +2422,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<std::string>("policy_head", "missing");
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
@@ -2430,7 +2430,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<std::string>("value_head", "missing");
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
 
   auto options = std::make_unique<OptionsDict>();
@@ -2452,7 +2452,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
   options->Set<int>("gpu_timeout_ms", 2000);
   options->Set<bool>("debug_checks", true);
   {
-    auto network = MakeVulkanNetworkFp16(weights, *options);
+    auto network = MakeVulkanNetwork<fp16>(weights, *options);
     EXPECT_NE(network.get(), nullptr);
   }
   EXPECT_NO_THROW(options->CheckAllOptionsRead("vulkan"));
@@ -2462,7 +2462,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     bool_fusing.Set<int>("min_batch", 1);
     bool_fusing.Set<int>("opt_batch", 1);
     bool_fusing.Set<bool>("res_block_fusing", true);
-    auto network = MakeVulkanNetworkFp16(weights, bool_fusing);
+    auto network = MakeVulkanNetwork<fp16>(weights, bool_fusing);
     EXPECT_NE(network.get(), nullptr);
     EXPECT_NO_THROW(bool_fusing.CheckAllOptionsRead("vulkan"));
   }
@@ -2472,7 +2472,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     zero_sg.Set<int>("min_batch", 1);
     zero_sg.Set<int>("opt_batch", 1);
     zero_sg.Set<int>("subgroup_size", 0);
-    auto network = MakeVulkanNetworkFp16(weights, zero_sg);
+    auto network = MakeVulkanNetwork<fp16>(weights, zero_sg);
     EXPECT_NE(network.get(), nullptr);
     EXPECT_NO_THROW(zero_sg.CheckAllOptionsRead("vulkan"));
   }
@@ -2481,9 +2481,9 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     auto_sg.Set<int>("max_batch", 4);
     auto_sg.Set<int>("min_batch", 1);
     auto_sg.Set<int>("opt_batch", 1);
-    auto network = MakeVulkanNetworkFp16(weights, auto_sg);
+    auto network = MakeVulkanNetwork<fp16>(weights, auto_sg);
     ASSERT_NE(network.get(), nullptr);
-    VulkanNetwork* vk_network = static_cast<VulkanNetwork*>(network.get());
+    VulkanNetwork<fp16>* vk_network = static_cast<VulkanNetwork<fp16>*>(network.get());
     EXPECT_TRUE(IsSupportedSubgroupSize(vk_network->SubgroupSize()));
     VulkanContext& context = VulkanContext::Get(0);
     const Device& device = context.DeviceInfo();
@@ -2507,7 +2507,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     small_opt.Set<int>("max_batch", 16);
     small_opt.Set<int>("min_batch", 1);
     small_opt.Set<int>("opt_batch", opt);
-    auto network = MakeVulkanNetworkFp16(weights, small_opt);
+    auto network = MakeVulkanNetwork<fp16>(weights, small_opt);
     EXPECT_EQ(network->GetPreferredBatchStep(), opt < 7 ? 1 : 7) << opt;
   }
   {
@@ -2516,7 +2516,7 @@ TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
     no_mlh.Set<int>("min_batch", 1);
     no_mlh.Set<int>("opt_batch", 1);
     no_mlh.Set<bool>("mlh", false);
-    auto network = MakeVulkanNetworkFp16(weights, no_mlh);
+    auto network = MakeVulkanNetwork<fp16>(weights, no_mlh);
     EXPECT_EQ(network->GetCapabilities().moves_left,
               pblczero::NetworkFormat::MOVES_LEFT_NONE);
   }
@@ -2531,7 +2531,7 @@ TEST(AttentionBodyNetworkTest, AddInputBoundsAndComputeFinite) {
   options.Set<int>("opt_batch", 1);
   options.Set<bool>("debug_checks", true);
   {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     InputPlanes good(kInputPlanes);
     for (auto& plane : good) {
@@ -2578,7 +2578,7 @@ TEST(AttentionBodyNetworkTest, AddInputBoundsAndComputeFinite) {
   start[0].mask = 0x000000000000ffffULL;
   start[0].value = 1.0f;
   for (int i = 0; i < 5; ++i) {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     computation->AddInput(InputPlanes(start));
     computation->ComputeBlocking();

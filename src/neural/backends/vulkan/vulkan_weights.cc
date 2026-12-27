@@ -734,8 +734,9 @@ void ValidateConvAttentionWeights(const pblczero::Weights& weights,
   }
 }
 
+template <typename DataType>
 void ValidateFoldedConvAttentionWeights(const MultiHeadWeights& weights,
-                              const WeightFormatFlags& flags) {
+                                        const WeightFormatFlags& flags) {
   if (weights.residual.empty()) {
     throw Exception(Invalid("residual", "missing residual tower"));
   }
@@ -756,7 +757,7 @@ void ValidateFoldedConvAttentionWeights(const MultiHeadWeights& weights,
       CheckedMul(channels, CheckedMul(112, 9))) {
     throw Exception(Invalid("input", "unexpected folded element count"));
   }
-  const bool check_fp16 = !flags.fp32;
+  constexpr bool check_fp16 = kIsFp16<DataType>;
   CheckFoldedFloats("input.weights", weights.input.weights, check_fp16);
   CheckFoldedFloats("input.biases", weights.input.biases, false);
   for (size_t b = 0; b < weights.residual.size(); ++b) {
@@ -1368,8 +1369,9 @@ void ValidateAttentionBodyWeights(const pblczero::Weights& weights,
   (void)depth;
 }
 
+template <typename DataType>
 void ValidateFoldedAttentionBodyWeights(const MultiHeadWeights& weights,
-                             const AttentionBodyFormatFlags& flags) {
+                                        const AttentionBodyFormatFlags& flags) {
   if (!weights.residual.empty()) {
     throw Exception(
         Invalid("residual", "Attention body network has no residual tower"));
@@ -1413,10 +1415,10 @@ void ValidateFoldedAttentionBodyWeights(const MultiHeadWeights& weights,
     throw Exception(Invalid("moves_left", "unexpected moves-left conv for attention body"));
   }
 
-  const bool check_fp16 = !flags.fp32;
-  const auto check = [check_fp16](const std::string& name,
-                                  const std::vector<float>& values,
-                                  uint64_t expected, bool fp16_range) {
+  constexpr bool check_fp16 = kIsFp16<DataType>;
+  const auto check = [](const std::string& name,
+                        const std::vector<float>& values, uint64_t expected,
+                        bool fp16_range) {
     CheckExpectedInternal(name, values.size(), expected);
     CheckFoldedFloats(name, values, fp16_range && check_fp16);
   };
@@ -1666,8 +1668,9 @@ void ValidateFoldedAttentionBodyWeights(const MultiHeadWeights& weights,
   (void)smol_hidden;
 }
 
+template <typename DataType>
 void ValidateFoldedConvWeights(const MultiHeadWeights& weights,
-                              const WeightFormatFlags& flags) {
+                               const WeightFormatFlags& flags) {
   if (weights.residual.empty()) {
     throw Exception(Invalid("residual", "missing residual tower"));
   }
@@ -1688,7 +1691,7 @@ void ValidateFoldedConvWeights(const MultiHeadWeights& weights,
       CheckedMul(channels, CheckedMul(112, 9))) {
     throw Exception(Invalid("input", "unexpected folded element count"));
   }
-  const bool check_fp16 = !flags.fp32;
+  constexpr bool check_fp16 = kIsFp16<DataType>;
   CheckFoldedFloats("input.weights", weights.input.weights, check_fp16);
   CheckFoldedFloats("input.biases", weights.input.biases, false);
   for (size_t b = 0; b < weights.residual.size(); ++b) {
@@ -1778,11 +1781,28 @@ namespace {
 class WeightBuilder {
  public:
   WeightBuilder(uint64_t max_range, uint64_t alignment)
-      : max_range_(max_range), allocator_(max_range, alignment, max_range) {}
+      : max_range_(max_range),
+        alignment_(alignment),
+        allocator_(max_range, alignment, max_range) {
+    chunks_.emplace_back();
+  }
 
   Tensor AppendBytes(const void* data, uint64_t bytes) {
     if (bytes == 0 || data == nullptr) {
       throw Exception("Cannot append an empty Vulkan weight tensor.");
+    }
+    if (bytes > max_range_ || bytes > std::numeric_limits<uint32_t>::max()) {
+      throw Exception("Vulkan weight tensor exceeds arena max range.");
+    }
+    // Roll over to a new <max_range chunk when the current chunk cannot fit
+    // this tensor while keeping every individual VkBuffer strictly <= max_range.
+    if (allocator_.Used() > 0) {
+      const uint64_t aligned =
+          AlignUp(allocator_.Used(), alignment_);
+      if (aligned > max_range_ || bytes > max_range_ - aligned) {
+        chunks_.emplace_back();
+        allocator_ = BumpAllocator(max_range_, alignment_, max_range_);
+      }
     }
     const BumpAllocator::Slice slice = allocator_.Allocate(bytes);
     if (slice.offset > std::numeric_limits<uint32_t>::max() ||
@@ -1790,12 +1810,17 @@ class WeightBuilder {
         slice.offset + slice.size > max_range_) {
       throw Exception("Vulkan weight tensor exceeds 32-bit range.");
     }
+    auto& chunk = chunks_.back();
+    const size_t prev = chunk.size();
     const size_t end = static_cast<size_t>(slice.offset + slice.size);
-    if (bytes_.size() < end) bytes_.resize(end, std::byte{0});
-    std::memcpy(bytes_.data() + slice.offset, data, static_cast<size_t>(bytes));
-    bytes_used_ = std::max<uint64_t>(bytes_used_, end);
+    if (chunk.size() < end) chunk.resize(end, std::byte{0});
+    std::memcpy(chunk.data() + slice.offset, data, static_cast<size_t>(bytes));
+    if (chunk.size() > prev) {
+      bytes_used_ = CheckedAdd(bytes_used_, chunk.size() - prev);
+    }
     return Tensor{static_cast<uint32_t>(slice.offset),
-                  static_cast<uint32_t>(slice.size)};
+                  static_cast<uint32_t>(slice.size),
+                  static_cast<uint32_t>(chunks_.size() - 1)};
   }
 
   Tensor AppendU32(const std::vector<uint32_t>& words) {
@@ -1818,13 +1843,31 @@ class WeightBuilder {
                        CheckedMul(values.size(), sizeof(int32_t)));
   }
 
-  std::vector<std::byte> TakeBytes() { return std::move(bytes_); }
+  std::vector<std::byte> TakeBytes() { return std::move(chunks_[0]); }
+  std::vector<std::vector<std::byte>> TakeExtraChunks() {
+    std::vector<std::vector<std::byte>> extra;
+    if (chunks_.size() > 1) {
+      extra.reserve(chunks_.size() - 1);
+      for (size_t i = 1; i < chunks_.size(); ++i) {
+        extra.push_back(std::move(chunks_[i]));
+      }
+    }
+    return extra;
+  }
   uint64_t BytesUsed() const { return bytes_used_; }
 
  private:
+  static uint64_t AlignUp(uint64_t value, uint64_t alignment) {
+    if (alignment <= 1) return value;
+    const uint64_t rem = value % alignment;
+    if (rem == 0) return value;
+    return CheckedAdd(value, alignment - rem);
+  }
+
   uint64_t max_range_ = 0;
+  uint64_t alignment_ = 64;
   BumpAllocator allocator_;
-  std::vector<std::byte> bytes_;
+  std::vector<std::vector<std::byte>> chunks_;
   uint64_t bytes_used_ = 0;
 };
 
@@ -1863,11 +1906,92 @@ std::vector<uint32_t> PackF16Transposed(const std::vector<float>& values,
   return words;
 }
 
+// Packs row-major W[N][K] into transposed [K][N] fp32 for gemm_f32_slm.
+std::vector<float> PackF32Transposed(const std::vector<float>& values,
+                                     uint64_t n_dim, uint64_t k_dim) {
+  if (values.size() != CheckedMul(n_dim, k_dim)) {
+    throw Exception("Invalid dimensions for transposed fp32 weight packing.");
+  }
+  std::vector<float> out(values.size());
+  for (uint64_t k = 0; k < k_dim; ++k) {
+    for (uint64_t n = 0; n < n_dim; ++n) {
+      out[static_cast<size_t>(k * n_dim + n)] =
+          values[static_cast<size_t>(n * k_dim + k)];
+    }
+  }
+  return out;
+}
+
 std::vector<uint32_t> PackGemmF16(const std::vector<float>& values,
                                   uint64_t n_dim, uint64_t k_dim,
                                   bool transpose) {
   return transpose ? PackF16Transposed(values, n_dim, k_dim)
                    : PackF16Pairs(values);
+}
+
+std::vector<float> TransformConv3x3Winograd4x4F32(
+    const std::vector<float>& source, uint64_t out_channels,
+    uint64_t in_channels, const char* name) {
+  CheckExpectedInternal(name, source.size(),
+                        CheckedMul(CheckedMul(out_channels, in_channels), 9));
+  static constexpr float g[6][3] = {
+      {1.0f, 0.0f, 0.0f},
+      {-2.0f / 3.0f, -2.0f / 3.0f, -2.0f / 3.0f},
+      {-2.0f / 3.0f, 2.0f / 3.0f, -2.0f / 3.0f},
+      {1.0f / 3.0f, 2.0f / 3.0f, 4.0f / 3.0f},
+      {1.0f / 3.0f, -2.0f / 3.0f, 4.0f / 3.0f},
+      {0.0f, 0.0f, 2.0f},
+  };
+  // Output layout: [36][Cin][Cout] native float (pre-transposed for batched
+  // gemm_f32_slm).
+  const uint64_t slice_elems = CheckedMul(in_channels, out_channels);
+  std::vector<float> out(static_cast<size_t>(CheckedMul(36, slice_elems)),
+                         0.0f);
+  for (uint64_t c = 0; c < in_channels; ++c) {
+    for (uint64_t o = 0; o < out_channels; ++o) {
+      const float* w = &source[static_cast<size_t>((o * in_channels + c) * 9)];
+      float tmp[6][3];
+      for (int i = 0; i < 6; ++i) {
+        for (int dx = 0; dx < 3; ++dx) {
+          tmp[i][dx] = g[i][0] * w[0 * 3 + dx] + g[i][1] * w[1 * 3 + dx] +
+                       g[i][2] * w[2 * 3 + dx];
+        }
+      }
+      for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 6; ++j) {
+          const uint64_t p = static_cast<uint64_t>(i * 6 + j);
+          out[static_cast<size_t>(p * slice_elems + c * out_channels + o)] =
+              tmp[i][0] * g[j][0] + tmp[i][1] * g[j][1] + tmp[i][2] * g[j][2];
+        }
+      }
+    }
+  }
+  return out;
+}
+
+template <typename DataType>
+Tensor AppendGemm(WeightBuilder& builder, const std::vector<float>& values,
+                  uint64_t n_dim, uint64_t k_dim, bool transpose) {
+  const uint64_t expected = CheckedMul(n_dim, k_dim);
+  if constexpr (kIsFp32<DataType>) {
+    if (transpose) {
+      return builder.AppendF32(PackF32Transposed(values, n_dim, k_dim),
+                               expected);
+    }
+    return builder.AppendF32(values, expected);
+  } else {
+    return builder.AppendU32(PackGemmF16(values, n_dim, k_dim, transpose));
+  }
+}
+
+template <typename DataType>
+Tensor AppendStorageVector(WeightBuilder& builder,
+                           const std::vector<float>& values) {
+  if constexpr (kIsFp32<DataType>) {
+    return builder.AppendF32(values, values.size());
+  } else {
+    return builder.AppendU32(PackF16Pairs(values));
+  }
 }
 
 std::vector<float> RepackConv3x3F32(const std::vector<float>& source,
@@ -1982,6 +2106,25 @@ std::vector<uint32_t> PackConv3x3F16(const std::vector<float>& source,
                       : RepackConv3x3(source, out_channels, in_channels, name);
 }
 
+template <typename DataType>
+Tensor AppendConv3x3(WeightBuilder& builder, const std::vector<float>& source,
+                     uint64_t out_channels, uint64_t in_channels,
+                     const char* name, bool use_winograd) {
+  if constexpr (kIsFp32<DataType>) {
+    if (use_winograd) {
+      const std::vector<float> wino = TransformConv3x3Winograd4x4F32(
+          source, out_channels, in_channels, name);
+      return builder.AppendF32(wino, wino.size());
+    }
+    return builder.AppendF32(
+        RepackConv3x3F32(source, out_channels, in_channels, name),
+        CheckedMul(CheckedMul(out_channels, in_channels), 9));
+  } else {
+    return builder.AppendU32(
+        PackConv3x3F16(source, out_channels, in_channels, name, use_winograd));
+  }
+}
+
 // W[out][in] where in is (channel * 64 + hw) is rearranged to lc0 NHWC token
 // order (hw * channel + channel) for the SE-net FC hidden layers.
 std::vector<float> ReorderHeadColumns(const std::vector<float>& source,
@@ -2032,39 +2175,29 @@ std::vector<int32_t> BuildAttnPolicyIndex() {
 
 }  // namespace
 
+template <typename DataType>
 ConvWeightBlob PrepareConvWeights(const MultiHeadWeights& weights,
-                                uint64_t max_range, uint64_t alignment,
-                                bool transpose_gemm, bool use_winograd,
-                                const WeightFormatFlags& flags) {
-  ValidateFoldedConvWeights(weights, flags);
+                                  uint64_t max_range, uint64_t alignment,
+                                  bool transpose_gemm, bool use_winograd,
+                                  const WeightFormatFlags& flags) {
+  ValidateFoldedConvWeights<DataType>(weights, flags);
   WeightBuilder builder(max_range, alignment);
   ConvWeightBlob blob;
   ConvWeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
-  const bool fp32 = flags.fp32;
-  const bool wino = !fp32 && use_winograd;
-  const bool trans = !fp32 && transpose_gemm;
+  const bool wino = use_winograd;
+  const bool trans = transpose_gemm;
   const auto append_conv3 = [&](const std::vector<float>& src, uint64_t oc,
                                 uint64_t ic, const char* name) {
-    if (fp32) {
-      return builder.AppendF32(RepackConv3x3F32(src, oc, ic, name),
-                               CheckedMul(CheckedMul(oc, ic), 9));
-    }
-    return builder.AppendU32(PackConv3x3F16(src, oc, ic, name, wino));
+    return AppendConv3x3<DataType>(builder, src, oc, ic, name, wino);
   };
   const auto append_gemm = [&](const std::vector<float>& src, uint64_t n_dim,
                                uint64_t k_dim, bool do_trans) {
-    if (fp32) {
-      return builder.AppendF32(src, CheckedMul(n_dim, k_dim));
-    }
-    return builder.AppendU32(PackGemmF16(src, n_dim, k_dim, do_trans));
+    return AppendGemm<DataType>(builder, src, n_dim, k_dim, do_trans);
   };
   const auto append_pairs = [&](const std::vector<float>& src) {
-    if (fp32) {
-      return builder.AppendF32(src, src.size());
-    }
-    return builder.AppendU32(PackF16Pairs(src));
+    return AppendStorageVector<DataType>(builder, src);
   };
 
   const uint64_t channels = weights.input.biases.size();
@@ -2201,46 +2334,46 @@ ConvWeightBlob PrepareConvWeights(const MultiHeadWeights& weights,
   }
 
   blob.bytes = builder.TakeBytes();
+  blob.extra_chunks = builder.TakeExtraChunks();
   blob.bytes_used = builder.BytesUsed();
-  if (blob.bytes.size() != blob.bytes_used || blob.bytes_used > max_range) {
-    throw Exception("Vulkan weights exceed the arena max range.");
+  uint64_t total_chunk_bytes = blob.bytes.size();
+  if (blob.bytes.size() > max_range) {
+    throw Exception("Vulkan weights chunk exceeds the arena max range.");
+  }
+  for (const auto& chunk : blob.extra_chunks) {
+    if (chunk.size() > max_range) {
+      throw Exception("Vulkan weights chunk exceeds the arena max range.");
+    }
+    total_chunk_bytes = CheckedAdd(total_chunk_bytes, chunk.size());
+  }
+  if (total_chunk_bytes != blob.bytes_used) {
+    throw Exception("Vulkan weights chunk byte total mismatch.");
   }
   return blob;
 }
 
-ConvAttentionWeightBlob PrepareConvAttentionWeights(const MultiHeadWeights& weights,
-                                uint64_t max_range, uint64_t alignment,
-                                bool transpose_gemm, bool use_winograd,
-                                const WeightFormatFlags& flags) {
-  ValidateFoldedConvAttentionWeights(weights, flags);
+template <typename DataType>
+ConvAttentionWeightBlob PrepareConvAttentionWeights(
+    const MultiHeadWeights& weights, uint64_t max_range, uint64_t alignment,
+    bool transpose_gemm, bool use_winograd, const WeightFormatFlags& flags) {
+  ValidateFoldedConvAttentionWeights<DataType>(weights, flags);
   WeightBuilder builder(max_range, alignment);
   ConvAttentionWeightBlob blob;
   ConvAttentionWeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
-  const bool fp32 = flags.fp32;
-  const bool wino = !fp32 && use_winograd;
-  const bool trans = !fp32 && transpose_gemm;
+  const bool wino = use_winograd;
+  const bool trans = transpose_gemm;
   const auto append_conv3 = [&](const std::vector<float>& src, uint64_t oc,
                                 uint64_t ic, const char* name) {
-    if (fp32) {
-      return builder.AppendF32(RepackConv3x3F32(src, oc, ic, name),
-                               CheckedMul(CheckedMul(oc, ic), 9));
-    }
-    return builder.AppendU32(PackConv3x3F16(src, oc, ic, name, wino));
+    return AppendConv3x3<DataType>(builder, src, oc, ic, name, wino);
   };
   const auto append_gemm = [&](const std::vector<float>& src, uint64_t n_dim,
                                uint64_t k_dim, bool do_trans) {
-    if (fp32) {
-      return builder.AppendF32(src, CheckedMul(n_dim, k_dim));
-    }
-    return builder.AppendU32(PackGemmF16(src, n_dim, k_dim, do_trans));
+    return AppendGemm<DataType>(builder, src, n_dim, k_dim, do_trans);
   };
   const auto append_pairs = [&](const std::vector<float>& src) {
-    if (fp32) {
-      return builder.AppendF32(src, src.size());
-    }
-    return builder.AppendU32(PackF16Pairs(src));
+    return AppendStorageVector<DataType>(builder, src);
   };
 
   const uint64_t channels = weights.input.biases.size();
@@ -2303,7 +2436,7 @@ ConvAttentionWeightBlob PrepareConvAttentionWeights(const MultiHeadWeights& weig
     qk_w.insert(qk_w.end(), policy_head.ip3_pol_w.begin(),
                 policy_head.ip3_pol_w.end());
     tensors.policy_qk_w =
-        builder.AppendU32(PackGemmF16(qk_w, 2 * dm, policy_embedding, true));
+        append_gemm(qk_w, 2 * dm, policy_embedding, true);
     std::vector<float> qk_b;
     qk_b.reserve(static_cast<size_t>(2 * dm));
     qk_b.insert(qk_b.end(), policy_head.ip2_pol_b.begin(),
@@ -2413,39 +2546,46 @@ ConvAttentionWeightBlob PrepareConvAttentionWeights(const MultiHeadWeights& weig
   }
 
   blob.bytes = builder.TakeBytes();
+  blob.extra_chunks = builder.TakeExtraChunks();
   blob.bytes_used = builder.BytesUsed();
-  if (blob.bytes.size() != blob.bytes_used || blob.bytes_used > max_range) {
-    throw Exception("Vulkan weights exceed the arena max range.");
+  uint64_t total_chunk_bytes = blob.bytes.size();
+  if (blob.bytes.size() > max_range) {
+    throw Exception("Vulkan weights chunk exceeds the arena max range.");
+  }
+  for (const auto& chunk : blob.extra_chunks) {
+    if (chunk.size() > max_range) {
+      throw Exception("Vulkan weights chunk exceeds the arena max range.");
+    }
+    total_chunk_bytes = CheckedAdd(total_chunk_bytes, chunk.size());
+  }
+  if (total_chunk_bytes != blob.bytes_used) {
+    throw Exception("Vulkan weights chunk byte total mismatch.");
   }
   return blob;
 }
 
-AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weights,
-                              uint64_t max_range, uint64_t alignment,
-                              bool transpose_gemm,
-                              const AttentionBodyFormatFlags& flags) {
-  ValidateFoldedAttentionBodyWeights(weights, flags);
+template <typename DataType>
+AttentionBodyWeightBlob PrepareAttentionBodyWeights(
+    const MultiHeadWeights& weights, uint64_t max_range, uint64_t alignment,
+    bool transpose_gemm, const AttentionBodyFormatFlags& flags) {
+  ValidateFoldedAttentionBodyWeights<DataType>(weights, flags);
   WeightBuilder builder(max_range, alignment);
   AttentionBodyWeightBlob blob;
   AttentionBodyWeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at(flags.policy_head);
   const auto& value_head = weights.value_heads.at(flags.value_head);
-  const bool fp32 = flags.fp32;
-  const bool trans = !fp32 && transpose_gemm;
+  const bool trans = transpose_gemm;
 
-  const auto append_f16 = [&builder, fp32](const std::vector<float>& values,
-                                           uint64_t expected,
-                                           const char* name) {
+  const auto append_storage = [&builder](const std::vector<float>& values,
+                                         uint64_t expected, const char* name) {
     CheckExpectedInternal(name, values.size(), expected);
-    if (fp32) return builder.AppendF32(values, expected);
-    return builder.AppendU32(PackF16Pairs(values));
+    return AppendStorageVector<DataType>(builder, values);
   };
-  const auto append_gemm = [&builder, fp32, trans](
-                               const std::vector<float>& values, uint64_t n_dim,
-                               uint64_t k_dim, const char* name) {
+  const auto append_gemm = [&builder, trans](const std::vector<float>& values,
+                                             uint64_t n_dim, uint64_t k_dim,
+                                             const char* name) {
     CheckExpectedInternal(name, values.size(), CheckedMul(n_dim, k_dim));
-    if (fp32) return builder.AppendF32(values, CheckedMul(n_dim, k_dim));
-    return builder.AppendU32(PackGemmF16(values, n_dim, k_dim, trans));
+    return AppendGemm<DataType>(builder, values, n_dim, k_dim, trans);
   };
   const auto append_f32 = [&builder](const std::vector<float>& values,
                                      uint64_t expected, const char* name) {
@@ -2473,9 +2613,8 @@ AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weig
   blob.smolgen_hidden = static_cast<uint32_t>(smol_hidden);
   blob.smolgen_outputs = static_cast<uint32_t>(smol_outputs);
 
-  const auto pack_gates = [&builder, fp32](const std::vector<float>& source,
-                                           uint64_t channels,
-                                           const char* name) {
+  const auto pack_gates = [&builder](const std::vector<float>& source,
+                                     uint64_t channels, const char* name) {
     CheckExpectedInternal(name, source.size(), CheckedMul(64, channels));
     std::vector<float> reordered(64 * channels);
     for (uint64_t hw = 0; hw < 64; ++hw) {
@@ -2484,8 +2623,7 @@ AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weig
             source[static_cast<size_t>(c * 64 + hw)];
       }
     }
-    if (fp32) return builder.AppendF32(reordered, 64 * channels);
-    return builder.AppendU32(PackF16Pairs(reordered));
+    return AppendStorageVector<DataType>(builder, reordered);
   };
 
   if (flags.pe_dense) {
@@ -2641,7 +2779,7 @@ AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weig
     tensors.policy_qk_b = append_f32(qk_b, 2 * policy_d_model, "ip_pol_qk_b");
   }
   tensors.policy_ppo_w =
-      append_f16(policy_head.ip4_pol_w, 4 * policy_d_model, "ip4_pol_w");
+      append_storage(policy_head.ip4_pol_w, 4 * policy_d_model, "ip4_pol_w");
   tensors.policy_idx = builder.AppendI32(BuildAttnPolicyIndex());
 
   const uint64_t value_channels = value_head.ip_val_b.size();
@@ -2656,8 +2794,8 @@ AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weig
                                   value_channels * 64, "ip1_val_w");
   tensors.ip1_val_b =
       append_f32(value_head.ip1_val_b, hidden_value, "ip1_val_b");
-  tensors.ip2_val_w = append_f16(value_head.ip2_val_w,
-                                 val_outputs * hidden_value, "ip2_val_w");
+  tensors.ip2_val_w = append_storage(value_head.ip2_val_w,
+                                     val_outputs * hidden_value, "ip2_val_w");
   tensors.ip2_val_b =
       append_f32(value_head.ip2_val_b, val_outputs, "ip2_val_b");
 
@@ -2674,16 +2812,61 @@ AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weig
     tensors.ip1_mov_b =
         append_f32(weights.ip1_mov_b, hidden_moves, "ip1_mov_b");
     tensors.ip2_mov_w =
-        append_f16(weights.ip2_mov_w, hidden_moves, "ip2_mov_w");
+        append_storage(weights.ip2_mov_w, hidden_moves, "ip2_mov_w");
     tensors.ip2_mov_b = append_f32(weights.ip2_mov_b, 1, "ip2_mov_b");
   }
 
   blob.bytes = builder.TakeBytes();
+  blob.extra_chunks = builder.TakeExtraChunks();
   blob.bytes_used = builder.BytesUsed();
-  if (blob.bytes.size() != blob.bytes_used || blob.bytes_used > max_range) {
-    throw Exception("Vulkan weights exceed the arena max range.");
+  uint64_t total_chunk_bytes = blob.bytes.size();
+  if (blob.bytes.size() > max_range) {
+    throw Exception("Vulkan weights chunk exceeds the arena max range.");
+  }
+  for (const auto& chunk : blob.extra_chunks) {
+    if (chunk.size() > max_range) {
+      throw Exception("Vulkan weights chunk exceeds the arena max range.");
+    }
+    total_chunk_bytes = CheckedAdd(total_chunk_bytes, chunk.size());
+  }
+  if (total_chunk_bytes != blob.bytes_used) {
+    throw Exception("Vulkan weights chunk byte total mismatch.");
   }
   return blob;
 }
+
+template void ValidateFoldedConvWeights<fp16>(const MultiHeadWeights&,
+                                              const WeightFormatFlags&);
+template void ValidateFoldedConvWeights<float>(const MultiHeadWeights&,
+                                               const WeightFormatFlags&);
+template void ValidateFoldedConvAttentionWeights<fp16>(
+    const MultiHeadWeights&, const WeightFormatFlags&);
+template void ValidateFoldedConvAttentionWeights<float>(
+    const MultiHeadWeights&, const WeightFormatFlags&);
+template void ValidateFoldedAttentionBodyWeights<fp16>(
+    const MultiHeadWeights&, const AttentionBodyFormatFlags&);
+template void ValidateFoldedAttentionBodyWeights<float>(
+    const MultiHeadWeights&, const AttentionBodyFormatFlags&);
+
+template ConvWeightBlob PrepareConvWeights<fp16>(const MultiHeadWeights&,
+                                                 uint64_t, uint64_t, bool, bool,
+                                                 const WeightFormatFlags&);
+template ConvWeightBlob PrepareConvWeights<float>(const MultiHeadWeights&,
+                                                  uint64_t, uint64_t, bool,
+                                                  bool,
+                                                  const WeightFormatFlags&);
+template ConvAttentionWeightBlob PrepareConvAttentionWeights<fp16>(
+    const MultiHeadWeights&, uint64_t, uint64_t, bool, bool,
+    const WeightFormatFlags&);
+template ConvAttentionWeightBlob PrepareConvAttentionWeights<float>(
+    const MultiHeadWeights&, uint64_t, uint64_t, bool, bool,
+    const WeightFormatFlags&);
+template AttentionBodyWeightBlob PrepareAttentionBodyWeights<fp16>(
+    const MultiHeadWeights&, uint64_t, uint64_t, bool,
+    const AttentionBodyFormatFlags&);
+template AttentionBodyWeightBlob PrepareAttentionBodyWeights<float>(
+    const MultiHeadWeights&, uint64_t, uint64_t, bool,
+    const AttentionBodyFormatFlags&);
+
 }  // namespace vulkan_backend
 }  // namespace lczero

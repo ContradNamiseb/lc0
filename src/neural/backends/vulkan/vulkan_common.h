@@ -33,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,16 @@
 
 namespace lczero {
 namespace vulkan_backend {
+
+// Exact storage types used to parameterize templated Vulkan layers, weight
+// packers, and VulkanNetwork<DataType> (matching Lc0's CUDA/SYCL DataType).
+using fp16 = uint16_t;
+
+template <typename DataType>
+inline constexpr bool kIsFp32 = std::is_same_v<DataType, float>;
+
+template <typename DataType>
+inline constexpr bool kIsFp16 = std::is_same_v<DataType, fp16>;
 
 constexpr int kNumOutputPolicy = 1858;
 // The spec guarantees 128 bytes; the reference Intel GPU reports 256.

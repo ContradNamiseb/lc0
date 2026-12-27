@@ -1152,7 +1152,7 @@ TEST(ConvAttentionValidatorTest, RejectsPostBnFoldOverflow) {
     OptionsDict options;
     options.Set<int>("gpu", 999);
     try {
-      MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+      MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
       FAIL() << "Post-BN-fold overflow should be rejected before GPU init";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -1185,7 +1185,7 @@ TEST(ConvAttentionFormatTest, RejectsAttentionWithReluActivation) {
       pblczero::NetworkFormat::DEFAULT_ACTIVATION_RELU);
   const OptionsDict options;
   try {
-    MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+    MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
     FAIL() << "Attention-policy network with RELU should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find("DEFAULT_ACTIVATION_MISH"),
@@ -1542,7 +1542,7 @@ TEST(ConvAttentionNetworkTest, ForkInt8Rejected) {
   OptionsDict options;
   options.Set<int>("gpu", 999);
   try {
-    MakeVulkanNetworkFp16(std::optional<WeightsFile>(weights), options);
+    MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(weights), options);
     FAIL() << "Fork INT8 ConvAttention net should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find(
@@ -1564,7 +1564,7 @@ TEST(ConvAttentionNetworkTest, SyntheticMinimalComputeFinite) {
   options.Set<int>("opt_batch", 1);
   options.Set<bool>("debug_checks", true);
   auto network =
-      MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+      MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
   auto computation = network->NewComputation();
   InputPlanes planes(kInputPlanes);
   for (auto& plane : planes) {
@@ -1595,7 +1595,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     OptionsDict options;
     options.Set<int>(key, value);
     try {
-      MakeVulkanNetworkFp16(weights, options);
+      MakeVulkanNetwork<fp16>(weights, options);
       FAIL() << key << "=" << value << " should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -1617,7 +1617,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<bool>("multi_stream", true);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
@@ -1625,13 +1625,13 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<int>("res_block_fusing", 1);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
     options.Set<int>("min_batch", 8);
     options.Set<int>("max_batch", 4);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
@@ -1639,7 +1639,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<std::string>("policy_head", "missing");
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
@@ -1647,7 +1647,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     options.Set<int>("min_batch", 1);
     options.Set<int>("opt_batch", 1);
     options.Set<std::string>("value_head", "missing");
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
 
   auto options = std::make_unique<OptionsDict>();
@@ -1669,7 +1669,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
   options->Set<int>("gpu_timeout_ms", 2000);
   options->Set<bool>("debug_checks", true);
   {
-    auto network = MakeVulkanNetworkFp16(weights, *options);
+    auto network = MakeVulkanNetwork<fp16>(weights, *options);
     EXPECT_NE(network.get(), nullptr);
   }
   EXPECT_NO_THROW(options->CheckAllOptionsRead("vulkan"));
@@ -1679,7 +1679,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     bool_fusing.Set<int>("min_batch", 1);
     bool_fusing.Set<int>("opt_batch", 1);
     bool_fusing.Set<bool>("res_block_fusing", true);
-    auto network = MakeVulkanNetworkFp16(weights, bool_fusing);
+    auto network = MakeVulkanNetwork<fp16>(weights, bool_fusing);
     EXPECT_NE(network.get(), nullptr);
     EXPECT_NO_THROW(bool_fusing.CheckAllOptionsRead("vulkan"));
   }
@@ -1689,7 +1689,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     zero_sg.Set<int>("min_batch", 1);
     zero_sg.Set<int>("opt_batch", 1);
     zero_sg.Set<int>("subgroup_size", 0);
-    auto network = MakeVulkanNetworkFp16(weights, zero_sg);
+    auto network = MakeVulkanNetwork<fp16>(weights, zero_sg);
     EXPECT_NE(network.get(), nullptr);
     EXPECT_NO_THROW(zero_sg.CheckAllOptionsRead("vulkan"));
   }
@@ -1698,7 +1698,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     small_opt.Set<int>("max_batch", 16);
     small_opt.Set<int>("min_batch", 1);
     small_opt.Set<int>("opt_batch", opt);
-    auto network = MakeVulkanNetworkFp16(weights, small_opt);
+    auto network = MakeVulkanNetwork<fp16>(weights, small_opt);
     EXPECT_EQ(network->GetPreferredBatchStep(), opt < 7 ? 1 : 7) << opt;
   }
   {
@@ -1707,7 +1707,7 @@ TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
     no_mlh.Set<int>("min_batch", 1);
     no_mlh.Set<int>("opt_batch", 1);
     no_mlh.Set<bool>("mlh", false);
-    auto network = MakeVulkanNetworkFp16(weights, no_mlh);
+    auto network = MakeVulkanNetwork<fp16>(weights, no_mlh);
     EXPECT_EQ(network->GetCapabilities().moves_left,
               pblczero::NetworkFormat::MOVES_LEFT_NONE);
   }
@@ -1722,7 +1722,7 @@ TEST(ConvAttentionNetworkTest, AddInputBoundsAndComputeFinite) {
   options.Set<int>("opt_batch", 1);
   options.Set<bool>("debug_checks", true);
   {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     InputPlanes good(kInputPlanes);
     for (auto& plane : good) {
@@ -1769,7 +1769,7 @@ TEST(ConvAttentionNetworkTest, AddInputBoundsAndComputeFinite) {
   start[0].mask = 0x000000000000ffffULL;
   start[0].value = 1.0f;
   for (int i = 0; i < 10; ++i) {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     computation->AddInput(InputPlanes(start));
     computation->ComputeBlocking();

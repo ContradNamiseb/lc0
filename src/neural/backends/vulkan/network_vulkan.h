@@ -35,6 +35,7 @@
 namespace lczero {
 namespace vulkan_backend {
 
+template <typename DataType>
 class VulkanNetworkComputation;
 
 struct VulkanMemoryBudget {
@@ -46,15 +47,10 @@ struct VulkanMemoryBudget {
   }
 };
 
-enum class VulkanPrecision {
-  kFp16,
-  kFp32,
-};
-
+template <typename DataType>
 class VulkanNetwork final : public Network {
  public:
-  VulkanNetwork(const WeightsFile& file, const OptionsDict& options,
-                VulkanPrecision precision = VulkanPrecision::kFp16);
+  VulkanNetwork(const WeightsFile& file, const OptionsDict& options);
   ~VulkanNetwork() override;
   VulkanNetwork(const VulkanNetwork&) = delete;
   VulkanNetwork& operator=(const VulkanNetwork&) = delete;
@@ -73,7 +69,7 @@ class VulkanNetwork final : public Network {
   uint32_t SubgroupSize() const { return subgroup_size_; }
 
  private:
-  friend class VulkanNetworkComputation;
+  friend class VulkanNetworkComputation<DataType>;
 
   std::unique_lock<std::mutex> LockEval();
   std::unique_ptr<InputsOutputs> GetInputsOutputs();
@@ -125,31 +121,31 @@ class VulkanNetwork final : public Network {
   bool dense_policy_ = false;
   bool attention_body_ = false;
   bool pe_dense_ = false;
-  bool fp32_ = false;
   bool use_winograd_ = false;
   std::unique_ptr<ExpandPlanesLayer> expand_;
-  std::unique_ptr<Conv3x3Layer> input_conv_;
-  std::vector<std::unique_ptr<ResidualBlockLayer>> blocks_;
-  std::unique_ptr<WinogradInputConvLayer> wino_input_conv_;
-  std::vector<WinogradResidualBlockLayer> wino_blocks_;
-  std::unique_ptr<WinogradPolicyHeadLayer> wino_policy_head_;
-  std::unique_ptr<InputPreprocessAttnLayer> pe_dense_extract_;
-  std::unique_ptr<GemmLayer> pe_dense_gemm_;
-  std::unique_ptr<InputPreprocessAttnLayer> input_preprocess_;
-  std::unique_ptr<GemmLayer> input_embed_;
-  std::unique_ptr<LayernormLayer> input_embed_ln_;
-  std::unique_ptr<InputGatingLayer> input_gating_;
-  std::unique_ptr<GemmLayer> input_embed_ffn1_;
-  std::unique_ptr<GemmLayer> input_embed_ffn2_;
-  std::unique_ptr<LayernormLayer> input_embed_ffn_ln_;
-  std::vector<std::unique_ptr<EncoderBlockLayer>> encoder_blocks_;
-  std::unique_ptr<PolicyHeadLayer> policy_head_;
-  std::unique_ptr<DensePolicyHeadLayer> dense_policy_head_;
-  std::unique_ptr<PolicyAttentionHeadLayer> attn_policy_head_;
-  std::vector<std::unique_ptr<PolicyEncoderBlockLayer>> policy_encoders_;
-  std::unique_ptr<FcHeadLayer> value_head_;
-  std::unique_ptr<FcHeadLayer> moves_head_;
-  std::unique_ptr<HeadsLayer> heads_;
+  std::unique_ptr<Conv3x3Layer<DataType>> input_conv_;
+  std::vector<std::unique_ptr<ResidualBlockLayer<DataType>>> blocks_;
+  std::unique_ptr<WinogradInputConvLayer<DataType>> wino_input_conv_;
+  std::vector<WinogradResidualBlockLayer<DataType>> wino_blocks_;
+  std::unique_ptr<WinogradPolicyHeadLayer<DataType>> wino_policy_head_;
+  std::unique_ptr<InputPreprocessAttnLayer<DataType>> pe_dense_extract_;
+  std::unique_ptr<GemmLayer<DataType>> pe_dense_gemm_;
+  std::unique_ptr<InputPreprocessAttnLayer<DataType>> input_preprocess_;
+  std::unique_ptr<GemmLayer<DataType>> input_embed_;
+  std::unique_ptr<LayernormLayer<DataType>> input_embed_ln_;
+  std::unique_ptr<InputGatingLayer<DataType>> input_gating_;
+  std::unique_ptr<GemmLayer<DataType>> input_embed_ffn1_;
+  std::unique_ptr<GemmLayer<DataType>> input_embed_ffn2_;
+  std::unique_ptr<LayernormLayer<DataType>> input_embed_ffn_ln_;
+  std::vector<std::unique_ptr<EncoderBlockLayer<DataType>>> encoder_blocks_;
+  std::unique_ptr<PolicyHeadLayer<DataType>> policy_head_;
+  std::unique_ptr<DensePolicyHeadLayer<DataType>> dense_policy_head_;
+  std::unique_ptr<PolicyAttentionHeadLayer<DataType>> attn_policy_head_;
+  std::vector<std::unique_ptr<PolicyEncoderBlockLayer<DataType>>>
+      policy_encoders_;
+  std::unique_ptr<FcHeadLayer<DataType>> value_head_;
+  std::unique_ptr<FcHeadLayer<DataType>> moves_head_;
+  std::unique_ptr<HeadsLayer<DataType>> heads_;
   uint64_t weights_bytes_ = 0;
   uint64_t activation_capacity_ = 0;
   int max_batch_size_ = 0;
@@ -177,9 +173,11 @@ class VulkanNetwork final : public Network {
   std::vector<std::unique_ptr<InputsOutputs>> free_inputs_outputs_;
 };
 
+template <typename DataType>
 class VulkanNetworkComputation final : public NetworkComputation {
  public:
-  VulkanNetworkComputation(VulkanNetwork* network, bool wdl, bool moves_left);
+  VulkanNetworkComputation(VulkanNetwork<DataType>* network, bool wdl,
+                           bool moves_left);
   ~VulkanNetworkComputation() override;
   VulkanNetworkComputation(const VulkanNetworkComputation&) = delete;
   VulkanNetworkComputation& operator=(const VulkanNetworkComputation&) = delete;
@@ -199,13 +197,13 @@ class VulkanNetworkComputation final : public NetworkComputation {
   int batch_size_ = 0;
   bool wdl_ = false;
   bool moves_left_ = false;
-  VulkanNetwork* network_ = nullptr;
+  VulkanNetwork<DataType>* network_ = nullptr;
 };
 
-std::unique_ptr<Network> MakeVulkanNetworkFp16(
+template <typename DataType>
+std::unique_ptr<Network> MakeVulkanNetwork(
     const std::optional<WeightsFile>& weights, const OptionsDict& options);
-std::unique_ptr<Network> MakeVulkanNetworkFp32(
-    const std::optional<WeightsFile>& weights, const OptionsDict& options);
+
 std::unique_ptr<Network> MakeVulkanNetworkAuto(
     const std::optional<WeightsFile>& weights, const OptionsDict& options);
 

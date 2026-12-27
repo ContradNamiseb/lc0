@@ -38,7 +38,6 @@ struct WeightFormatFlags {
   bool moves_left = true;
   bool conv_policy = true;  // false selects POLICY_CLASSICAL (dense FC)
   bool require_se = true;   // false permits residual blocks without SE units
-  bool fp32 = false;
 };
 
 struct AttentionBodyFormatFlags {
@@ -48,7 +47,6 @@ struct AttentionBodyFormatFlags {
   bool moves_left = true;
   std::string policy_head = "vanilla";
   std::string value_head = "winner";
-  bool fp32 = false;
 };
 
 // Strict A3/A4 weight validation on the raw protobuf message, before any
@@ -57,17 +55,21 @@ struct AttentionBodyFormatFlags {
 // zero/negative BN stddivs, and shapes incompatible with the requested network
 // family. Throws lczero::Exception with a specific message.
 void ValidateConvWeights(const pblczero::Weights& weights,
-                        const WeightFormatFlags& flags = {});
+                         const WeightFormatFlags& flags = {});
+template <typename DataType = fp16>
 void ValidateFoldedConvWeights(const MultiHeadWeights& weights,
-                              const WeightFormatFlags& flags = {});
+                               const WeightFormatFlags& flags = {});
 void ValidateConvAttentionWeights(const pblczero::Weights& weights,
-                        const WeightFormatFlags& flags = {});
+                                  const WeightFormatFlags& flags = {});
+template <typename DataType = fp16>
 void ValidateFoldedConvAttentionWeights(const MultiHeadWeights& weights,
-                              const WeightFormatFlags& flags = {});
+                                        const WeightFormatFlags& flags = {});
 void ValidateAttentionBodyWeights(const pblczero::Weights& weights,
-                       const AttentionBodyFormatFlags& flags = {});
-void ValidateFoldedAttentionBodyWeights(const MultiHeadWeights& weights,
-                             const AttentionBodyFormatFlags& flags = {});
+                                  const AttentionBodyFormatFlags& flags = {});
+template <typename DataType = fp16>
+void ValidateFoldedAttentionBodyWeights(
+    const MultiHeadWeights& weights,
+    const AttentionBodyFormatFlags& flags = {});
 void ValidateExpectedElements(const std::string& name, int64_t got,
                               int64_t expected);
 
@@ -112,6 +114,7 @@ struct ConvWeightTensors {
 struct ConvWeightBlob {
   ConvWeightTensors tensors;
   std::vector<std::byte> bytes;
+  std::vector<std::vector<std::byte>> extra_chunks;
   uint64_t bytes_used = 0;
   uint32_t policy_channels = 0;
   uint32_t policy_dense_outputs = 0;
@@ -170,6 +173,7 @@ struct ConvAttentionWeightTensors {
 struct ConvAttentionWeightBlob {
   ConvAttentionWeightTensors tensors;
   std::vector<std::byte> bytes;
+  std::vector<std::vector<std::byte>> extra_chunks;
   uint64_t bytes_used = 0;
   uint32_t residual_channels = 0;
   uint32_t policy_embedding_channels = 0;
@@ -259,6 +263,7 @@ struct AttentionBodyWeightTensors {
 struct AttentionBodyWeightBlob {
   AttentionBodyWeightTensors tensors;
   std::vector<std::byte> bytes;
+  std::vector<std::vector<std::byte>> extra_chunks;
   uint64_t bytes_used = 0;
   uint32_t preproc_channels = 64;
   uint32_t embedding_channels = 0;
@@ -283,24 +288,26 @@ struct AttentionBodyWeightBlob {
   uint32_t hidden_moves_channels = 0;
 };
 
-// Repacks/repairs convolutional ResNet weights into fp16 packed words and fp32 biases,
-// assigning 64-byte-aligned offsets through a BumpAllocator whose max_range is
-// capped at max_range (strictly < 1 GiB). bytes_used == blob.bytes.size() <=
-// max_range.
+// Repacks/repairs convolutional ResNet weights into DataType storage (fp16
+// packed words or native float) and fp32 biases, assigning aligned offsets
+// across one or more chunks each capped at max_range (strictly < 1 GiB).
+// Single-chunk blobs leave extra_chunks empty with bytes.size() == bytes_used.
+template <typename DataType = fp16>
 ConvWeightBlob PrepareConvWeights(const MultiHeadWeights& weights,
-                                uint64_t max_range, uint64_t alignment = 64,
-                                bool transpose_gemm = false,
-                                bool use_winograd = false,
-                                const WeightFormatFlags& flags = {});
-ConvAttentionWeightBlob PrepareConvAttentionWeights(const MultiHeadWeights& weights,
-                                uint64_t max_range, uint64_t alignment = 64,
-                                bool transpose_gemm = false,
-                                bool use_winograd = false,
-                                const WeightFormatFlags& flags = {});
-AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weights,
-                              uint64_t max_range, uint64_t alignment = 64,
-                              bool transpose_gemm = false,
-                              const AttentionBodyFormatFlags& flags = {});
+                                  uint64_t max_range, uint64_t alignment = 64,
+                                  bool transpose_gemm = false,
+                                  bool use_winograd = false,
+                                  const WeightFormatFlags& flags = {});
+template <typename DataType = fp16>
+ConvAttentionWeightBlob PrepareConvAttentionWeights(
+    const MultiHeadWeights& weights, uint64_t max_range,
+    uint64_t alignment = 64, bool transpose_gemm = false,
+    bool use_winograd = false, const WeightFormatFlags& flags = {});
+template <typename DataType = fp16>
+AttentionBodyWeightBlob PrepareAttentionBodyWeights(
+    const MultiHeadWeights& weights, uint64_t max_range,
+    uint64_t alignment = 64, bool transpose_gemm = false,
+    const AttentionBodyFormatFlags& flags = {});
 
 }  // namespace vulkan_backend
 }  // namespace lczero

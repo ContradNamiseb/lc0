@@ -141,6 +141,13 @@ Tensor Arena::Allocate(uint64_t bytes) {
 }
 
 BufferSlice Arena::Slice(Tensor tensor) const {
+  if (tensor.chunk != 0) {
+    if (tensor.chunk - 1 >= extra_chunks_.size()) {
+      throw Exception("Vulkan arena tensor chunk index out of range.");
+    }
+    return extra_chunks_[tensor.chunk - 1]->Slice(
+        Tensor{tensor.offset, tensor.bytes, 0});
+  }
   const uint64_t offset = tensor.offset;
   const uint64_t range = tensor.bytes;
   const uint64_t size = buffer_.Size();
@@ -153,6 +160,13 @@ BufferSlice Arena::Slice(Tensor tensor) const {
     throw Exception("Vulkan arena tensor offset is not aligned.");
   }
   return BufferSlice{buffer_.Get(), size, offset, range};
+}
+
+uint32_t Arena::AddChunk(uint64_t capacity, VkBufferUsageFlags usage,
+                         Kind kind) {
+  extra_chunks_.push_back(
+      std::make_unique<Arena>(*context_, capacity, usage, kind));
+  return static_cast<uint32_t>(extra_chunks_.size());
 }
 
 void Arena::Write(const Tensor& tensor, const void* data, uint64_t bytes) {
@@ -201,6 +215,18 @@ void Arena::Invalidate(uint64_t offset, uint64_t size) const {
 void Arena::Upload(const void* data, uint64_t bytes, uint64_t timeout_ns,
                    bool* submitted_out) {
   UploadAt(0, data, bytes, timeout_ns, submitted_out);
+}
+
+void Arena::UploadChunk(uint32_t chunk, const void* data, uint64_t bytes,
+                        uint64_t timeout_ns, bool* submitted_out) {
+  if (chunk == 0) {
+    UploadAt(0, data, bytes, timeout_ns, submitted_out);
+    return;
+  }
+  if (chunk - 1 >= extra_chunks_.size()) {
+    throw Exception("Vulkan arena upload chunk index out of range.");
+  }
+  extra_chunks_[chunk - 1]->UploadAt(0, data, bytes, timeout_ns, submitted_out);
 }
 
 void Arena::UploadAt(uint64_t offset, const void* data, uint64_t bytes,

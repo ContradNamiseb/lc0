@@ -1285,7 +1285,7 @@ TEST(ValidatorTest, RejectsPostBnFoldOverflow) {
   OptionsDict options;
   options.Set<int>("gpu", 999);
   try {
-    MakeVulkanNetworkFp16(std::optional<WeightsFile>(net), options);
+    MakeVulkanNetwork<fp16>(std::optional<WeightsFile>(net), options);
     FAIL() << "Post-BN-fold overflow should be rejected before GPU init";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -1301,7 +1301,7 @@ TEST(FactoryRejectTest, MalformedWeightsRejectedBeforeGpu) {
   const auto expect_message = [&](WeightsFile net, const std::string& needle) {
     std::optional<WeightsFile> opt = net;
     try {
-      MakeVulkanNetworkFp16(opt, options);
+      MakeVulkanNetwork<fp16>(opt, options);
       FAIL() << "Malformed net should be rejected: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -1387,52 +1387,52 @@ pblczero::Net MakeValidFormatNet() {
 
 TEST(FactoryRejectTest, FormatAndOptionValidationWithoutWeights) {
   const OptionsDict empty;
-  EXPECT_THROW(MakeVulkanNetworkFp16(std::nullopt, empty), Exception);
+  EXPECT_THROW(MakeVulkanNetwork<fp16>(std::nullopt, empty), Exception);
   {
     std::optional<WeightsFile> net = MakeValidFormatNet();
-    EXPECT_THROW(MakeVulkanNetworkFp16(net, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(net, empty), Exception);
   }
   {
     auto net = MakeValidFormatNet();
     net.mutable_format()->mutable_network_format()->set_value(
         pblczero::NetworkFormat::VALUE_CLASSICAL);
     std::optional<WeightsFile> opt = net;
-    EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(opt, empty), Exception);
   }
   {
     auto net = MakeValidFormatNet();
     net.mutable_format()->mutable_network_format()->set_moves_left(
         pblczero::NetworkFormat::MOVES_LEFT_NONE);
     std::optional<WeightsFile> opt = net;
-    EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(opt, empty), Exception);
   }
   {
     auto net = MakeValidFormatNet();
     net.mutable_format()->mutable_network_format()->set_network(
         pblczero::NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT);
     std::optional<WeightsFile> opt = net;
-    EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(opt, empty), Exception);
   }
   {
     auto net = MakeValidFormatNet();
     net.mutable_format()->mutable_network_format()->set_policy(
         pblczero::NetworkFormat::POLICY_ATTENTION);
     std::optional<WeightsFile> opt = net;
-    EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(opt, empty), Exception);
   }
   {
     auto net = MakeValidFormatNet();
     net.mutable_format()->mutable_network_format()->set_input_embedding(
         pblczero::NetworkFormat::INPUT_EMBEDDING_PE_MAP);
     std::optional<WeightsFile> opt = net;
-    EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(opt, empty), Exception);
   }
   {
     auto net = MakeValidFormatNet();
     net.mutable_format()->set_weights_encoding(
         static_cast<pblczero::Format::Encoding>(2));
     std::optional<WeightsFile> opt = net;
-    EXPECT_THROW(MakeVulkanNetworkFp16(opt, empty), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(opt, empty), Exception);
   }
 }
 
@@ -1590,7 +1590,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   auto expect_bad = [&](const char* key, int value) {
     OptionsDict options;
     options.Set<int>(key, value);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception) << key;
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception) << key;
   };
   expect_bad("max_batch", 0);
   expect_bad("max_batch", -4);
@@ -1604,18 +1604,18 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   {
     OptionsDict options;
     options.Set<bool>("multi_stream", true);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
     options.Set<int>("res_block_fusing", 1);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   {
     OptionsDict options;
     options.Set<int>("min_batch", 8);
     options.Set<int>("max_batch", 4);
-    EXPECT_THROW(MakeVulkanNetworkFp16(weights, options), Exception);
+    EXPECT_THROW(MakeVulkanNetwork<fp16>(weights, options), Exception);
   }
   // All documented options set with valid types must be consumed so
   // CheckAllOptionsRead succeeds (catches any unread option).
@@ -1637,7 +1637,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   options->Set<bool>("debug_dump", false);
   options->Set<int>("gpu_timeout_ms", 2000);
   options->Set<bool>("debug_checks", true);
-  EXPECT_NO_THROW(MakeVulkanNetworkFp16(weights, *options));
+  EXPECT_NO_THROW(MakeVulkanNetwork<fp16>(weights, *options));
   EXPECT_NO_THROW(options->CheckAllOptionsRead("vulkan"));
   // Bool form of res_block_fusing is also accepted.
   OptionsDict bool_fusing;
@@ -1645,7 +1645,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   bool_fusing.Set<int>("min_batch", 1);
   bool_fusing.Set<int>("opt_batch", 1);
   bool_fusing.Set<bool>("res_block_fusing", true);
-  EXPECT_NO_THROW(MakeVulkanNetworkFp16(weights, bool_fusing));
+  EXPECT_NO_THROW(MakeVulkanNetwork<fp16>(weights, bool_fusing));
   EXPECT_NO_THROW(bool_fusing.CheckAllOptionsRead("vulkan"));
   // subgroup_size=0 selects the device default subgroup size.
   OptionsDict zero_sg;
@@ -1653,7 +1653,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   zero_sg.Set<int>("min_batch", 1);
   zero_sg.Set<int>("opt_batch", 1);
   zero_sg.Set<int>("subgroup_size", 0);
-  EXPECT_NO_THROW(MakeVulkanNetworkFp16(weights, zero_sg));
+  EXPECT_NO_THROW(MakeVulkanNetwork<fp16>(weights, zero_sg));
   EXPECT_NO_THROW(zero_sg.CheckAllOptionsRead("vulkan"));
   // opt_batch < 7 must not loop in GetPreferredBatchStep().
   for (int opt = 1; opt <= 7; ++opt) {
@@ -1661,7 +1661,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
     small_opt.Set<int>("max_batch", 16);
     small_opt.Set<int>("min_batch", 1);
     small_opt.Set<int>("opt_batch", opt);
-    auto network = MakeVulkanNetworkFp16(weights, small_opt);
+    auto network = MakeVulkanNetwork<fp16>(weights, small_opt);
     EXPECT_EQ(network->GetPreferredBatchStep(), opt < 7 ? 1 : 7) << opt;
   }
   // mlh=false advertises MOVES_LEFT_NONE.
@@ -1671,7 +1671,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
     no_mlh.Set<int>("min_batch", 1);
     no_mlh.Set<int>("opt_batch", 1);
     no_mlh.Set<bool>("mlh", false);
-    auto network = MakeVulkanNetworkFp16(weights, no_mlh);
+    auto network = MakeVulkanNetwork<fp16>(weights, no_mlh);
     EXPECT_EQ(network->GetCapabilities().moves_left,
               pblczero::NetworkFormat::MOVES_LEFT_NONE);
   }
@@ -1686,7 +1686,7 @@ TEST(VulkanNetworkTest, AddInputBoundsAndRecreate) {
   options.Set<int>("opt_batch", 1);
   options.Set<bool>("debug_checks", true);
   {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     InputPlanes good(kInputPlanes);
     for (int p = 0; p < kInputPlanes; ++p) {
@@ -1712,7 +1712,7 @@ TEST(VulkanNetworkTest, AddInputBoundsAndRecreate) {
   }
   // Empty batch is a no-op.
   {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     EXPECT_NO_THROW(computation->ComputeBlocking());
   }
@@ -1724,7 +1724,7 @@ TEST(VulkanNetworkTest, AddInputBoundsAndRecreate) {
   start[0].mask = 0x000000000000ffffULL;
   start[0].value = 1.0f;
   for (int i = 0; i < 100; ++i) {
-    auto network = MakeVulkanNetworkFp16(weights, options);
+    auto network = MakeVulkanNetwork<fp16>(weights, options);
     auto computation = network->NewComputation();
     computation->AddInput(InputPlanes(start));
     computation->ComputeBlocking();
@@ -1742,7 +1742,7 @@ TEST(VulkanNetworkTest, ForkInt8Rejected) {
   const WeightsFile weights = LoadWeightsFromFile(path);
   const OptionsDict options;
   try {
-    MakeVulkanNetworkFp16(weights, options);
+    MakeVulkanNetwork<fp16>(weights, options);
     FAIL() << "fork INT8 net should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find("INT8"), std::string::npos)

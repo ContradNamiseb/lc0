@@ -33,10 +33,12 @@ vulkan backend for lc0 (`vulkan-auto`, `vulkan-fp16`, `vulkan-fp32`). File map:
 10. vulkan_common.h / vulkan_loader.h/.cc -> RAII Vulkan handles, dynamic
     loader (`VK_NO_PROTOTYPES`, no SDK link dependency), Device/Instance and
     pipeline/pipeline-cache wrappers.
-11. shaders/ -> 41 compiled SPIR-V compute shaders (16 baseline FP16 +
-    13 native-FP16 fast paths + 12 native-FP32 `-DUSE_FP32=1` variants),
-    lc0_common.glsl / winograd_common.glsl shared helpers and meson glslc
-    rules (depfiles, no specialization constants).
+11. shaders/ -> 52 compiled SPIR-V compute shaders (16 baseline FP16 +
+    13 native-FP16 fast paths + 23 standalone native-FP32 `*_f32.comp`
+    shaders covering baseline, SLM GEMM, Winograd F(4x4,3x3), fused
+    attention, fast LayerNorm, and fast policy QK), lc0_common.glsl /
+    winograd_common.glsl / winograd_f16_common.glsl shared helpers and meson
+    glslc rules (depfiles, no specialization constants).
 12. readme.txt -> this file.
 
 Supported networks (LINEAR16 / fp16 weights only):
@@ -69,14 +71,15 @@ Supported networks (LINEAR16 / fp16 weights only):
   etc.), optional input gating, attention policy head with independent
   embedding/d_model multiples of 8, WDL or classical value head, and optional
   moves-left head.
-- Fast paths adapt automatically: `vulkan-fp16` enables native-FP16 SLM GEMMs
-  and fused attention (head depth 32 + SG16) where shape contracts hold, and
-  Winograd F(4x4,3x3) for ResNet towers (fused output+SE for C=128/192 with
-  K<=64, generic Winograd output + dynamic SE unit for other SE shapes, fused
-  output+residual+input transform for non-SE ResNets); head depth != 32 uses
-  runtime-depth unfused attention kernels. `vulkan-fp32` runs all tensors and
-  weights in native IEEE FP32 without FP16 extension requirements (direct 3x3
-  conv + FP32 tiled GEMM + FP32 attention/LN/heads).
+- Fast paths adapt automatically via `template <typename DataType>` (`fp16` /
+  `float`, matching Lc0's CUDA/SYCL backend architecture): both `vulkan-fp16`
+  and `vulkan-fp32` use SLM-tiled batched GEMMs (`gemm_f16_slm` /
+  `gemm_f32_slm`, small-M, and split-K tiny-M), Winograd F(4x4,3x3) for ResNet
+  towers (whenever 36-tile weights fit the <1 GiB arena cap; oversized 512x20
+  FP32 towers cleanly fall back to direct 3x3 conv with a TDR-safe default
+  `opt_batch`), fused FlashAttention (head depth 32 + SG16 when shared memory
+  fits), single-pass LayerNorm, and SLM-tiled policy QK with fused Q+K
+  projection. `vulkan-fp32` requires zero FP16 Vulkan extensions.
 - Requirements enforced at factory construction: all 7 standard 112-plane
   input formats (`INPUT_CLASSICAL_112_PLANE` through
   `INPUT_112_WITH_CANONICALIZATION_V2_ARMAGEDDON`), WDL or classical value
@@ -239,7 +242,7 @@ Build and tests:
   --no-rebuild --print-errorlogs` runs the four gtest suites.
 - Validation status: local Windows development ran on Intel Iris Xe with 0
   instance validation layers available; local gates are `spirv-val
-  --target-env vulkan1.3` on all 41 compiled shaders, 0 `OpSpecConstant`,
+  --target-env vulkan1.3` on all 52 compiled shaders, 0 `OpSpecConstant`,
   unit/parity tests (`VkCommon`, `VkConv`, `VkConvAttention`, `VkAttentionBody`), 13-net parity
   against `blas` FP32 across both `vulkan-fp16` and `vulkan-fp32`, and
   bounded waits. `vk_extended_check` runs eigen vs Vulkan parity on 14 FENs

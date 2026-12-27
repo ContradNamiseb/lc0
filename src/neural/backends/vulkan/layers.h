@@ -47,11 +47,11 @@ class ExpandPlanesLayer {
             uint32_t layout = 1) const;
 };
 
+template <typename DataType>
 class Conv3x3Layer {
  public:
   Conv3x3Layer(Tensor weights, Tensor bias, int input_channels,
-               int output_channels, ActivationFunction activation,
-               bool fp32 = false);
+               int output_channels, ActivationFunction activation);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor output, uint32_t subgroup_size) const;
@@ -62,14 +62,14 @@ class Conv3x3Layer {
   int input_channels_ = 0;
   int output_channels_ = 0;
   uint32_t activation_ = 0;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class SeUnitLayer {
  public:
   SeUnitLayer(Tensor w1, Tensor b1, Tensor w2, Tensor b2, int channels,
               int se_hidden, ActivationFunction activation,
-              bool transposed_weights = false, bool fp32 = false);
+              bool transposed_weights = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor skip, Tensor output) const;
@@ -83,15 +83,15 @@ class SeUnitLayer {
   int se_hidden_ = 0;
   uint32_t activation_ = 0;
   bool transposed_weights_ = false;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class GemmLayer {
  public:
   GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
             ActivationFunction activation, int output_pitch = 0,
             int dst_col_offset = 0, bool has_bias = true, bool use_slm = false,
-            bool output_f32 = false, bool fp32 = false);
+            bool output_f32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int m,
             Tensor input, Tensor output, uint32_t subgroup_size,
@@ -108,13 +108,12 @@ class GemmLayer {
   bool has_bias_ = true;
   bool use_slm_ = false;
   bool output_f32_ = false;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class InputPreprocessAttnLayer {
  public:
-  explicit InputPreprocessAttnLayer(int channels = 176, uint32_t mode = 0,
-                                    bool fp32 = false);
+  explicit InputPreprocessAttnLayer(int channels = 176, uint32_t mode = 0);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor planes, Tensor pos_encoding, Tensor output) const;
@@ -122,27 +121,26 @@ class InputPreprocessAttnLayer {
  private:
   int channels_ = 0;
   uint32_t mode_ = 0;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class InputGatingLayer {
  public:
-  explicit InputGatingLayer(int channels, bool fp32 = false);
+  explicit InputGatingLayer(int channels);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor mult, Tensor add, Tensor output) const;
 
  private:
   int channels_ = 0;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class LayernormLayer {
  public:
   LayernormLayer(Tensor bias, Tensor gamma, Tensor beta, int channels,
                  ActivationFunction activation, bool has_skip, bool has_bias,
-                 float eps, float alpha, bool use_fast_f16 = false,
-                 bool fp32 = false);
+                 float eps, float alpha, bool use_fast = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int rows,
             Tensor input, Tensor skip, Tensor output,
@@ -158,14 +156,13 @@ class LayernormLayer {
   bool has_bias_ = true;
   float eps_ = 0.0f;
   float alpha_ = 1.0f;
-  bool use_fast_f16_ = false;
-  bool fp32_ = false;
+  bool use_fast_ = false;
 };
 
+template <typename DataType>
 class AttnQkSoftmaxLayer {
  public:
-  AttnQkSoftmaxLayer(int heads, int depth, int channels, bool has_bias = true,
-                     bool fp32 = false);
+  AttnQkSoftmaxLayer(int heads, int depth, int channels, bool has_bias = true);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qkv, Tensor bias, Tensor output,
@@ -176,12 +173,12 @@ class AttnQkSoftmaxLayer {
   int depth_ = 0;
   int channels_ = 0;
   bool has_bias_ = true;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class AttnAvLayer {
  public:
-  AttnAvLayer(int heads, int depth, int channels, bool fp32 = false);
+  AttnAvLayer(int heads, int depth, int channels);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor prob, Tensor qkv, Tensor output) const;
@@ -190,7 +187,6 @@ class AttnAvLayer {
   int heads_ = 0;
   int depth_ = 0;
   int channels_ = 0;
-  bool fp32_ = false;
 };
 
 class Softmax64Layer {
@@ -200,6 +196,7 @@ class Softmax64Layer {
             Tensor input, Tensor output, uint32_t subgroup_size) const;
 };
 
+template <typename DataType>
 class EncoderBlockLayer {
  public:
   EncoderBlockLayer(const EncoderWeightTensors& weights,
@@ -209,7 +206,7 @@ class EncoderBlockLayer {
                     ActivationFunction smolgen_activation,
                     ActivationFunction ffn_activation, float ln_eps,
                     float alpha, bool use_slm = false,
-                    bool use_fused_attn = false, bool fp32 = false);
+                    bool use_fused_attn = false);
   static constexpr uint32_t kDispatchCount = 14;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor state, Tensor residual, Tensor scratch, Tensor scratch2,
@@ -217,20 +214,20 @@ class EncoderBlockLayer {
             Tensor smolgen_b, uint32_t subgroup_size) const;
 
  private:
-  GemmLayer smol_compress_;
-  GemmLayer smol_dense1_;
-  LayernormLayer smol_ln1_;
-  GemmLayer smol_dense2_;
-  LayernormLayer smol_ln2_;
-  GemmLayer smol_global_;
-  GemmLayer qkv_;
-  AttnQkSoftmaxLayer attn_qk_;
-  AttnAvLayer attn_av_;
-  GemmLayer dense_;
-  LayernormLayer ln1_;
-  GemmLayer ffn1_;
-  GemmLayer ffn2_;
-  LayernormLayer ln2_;
+  GemmLayer<DataType> smol_compress_;
+  GemmLayer<DataType> smol_dense1_;
+  LayernormLayer<DataType> smol_ln1_;
+  GemmLayer<DataType> smol_dense2_;
+  LayernormLayer<DataType> smol_ln2_;
+  GemmLayer<DataType> smol_global_;
+  GemmLayer<DataType> qkv_;
+  AttnQkSoftmaxLayer<DataType> attn_qk_;
+  AttnAvLayer<DataType> attn_av_;
+  GemmLayer<DataType> dense_;
+  LayernormLayer<DataType> ln1_;
+  GemmLayer<DataType> ffn1_;
+  GemmLayer<DataType> ffn2_;
+  LayernormLayer<DataType> ln2_;
   int channels_ = 0;
   int heads_ = 0;
   int depth_ = 0;
@@ -255,53 +252,52 @@ class PolicyMapLayer {
   bool input_f32_ = false;
 };
 
+template <typename DataType>
 class PolicyAttnQkLayer {
  public:
-  explicit PolicyAttnQkLayer(int d_model, bool use_fast_f16 = false,
-                             bool fp32 = false);
+  explicit PolicyAttnQkLayer(int d_model, bool use_fast = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qk, Tensor logits, float scale) const;
 
  private:
   int d_model_ = 0;
-  bool use_fast_f16_ = false;
-  bool fp32_ = false;
+  bool use_fast_ = false;
 };
 
+template <typename DataType>
 class PromotionLogitsLayer {
  public:
-  explicit PromotionLogitsLayer(int d_model, bool fp32 = false);
+  explicit PromotionLogitsLayer(int d_model);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qk, Tensor promo_w, Tensor logits) const;
 
  private:
   int d_model_ = 0;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class PolicyEncoderBlockLayer {
  public:
   PolicyEncoderBlockLayer(const PolicyEncoderWeightTensors& weights,
                           int embedding, int heads, int depth, int d_model,
                           int dff, ActivationFunction ffn_activation,
-                          float ln_eps, float alpha, bool use_slm = false,
-                          bool fp32 = false);
+                          float ln_eps, float alpha, bool use_slm = false);
   static constexpr uint32_t kDispatchCount = 8;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor state, Tensor residual, Tensor scratch, Tensor scratch2,
             Tensor qkv, Tensor probs, uint32_t subgroup_size) const;
 
  private:
-  GemmLayer qkv_;
-  AttnQkSoftmaxLayer attn_qk_;
-  AttnAvLayer attn_av_;
-  GemmLayer dense_;
-  LayernormLayer ln1_;
-  GemmLayer ffn1_;
-  GemmLayer ffn2_;
-  LayernormLayer ln2_;
+  GemmLayer<DataType> qkv_;
+  AttnQkSoftmaxLayer<DataType> attn_qk_;
+  AttnAvLayer<DataType> attn_av_;
+  GemmLayer<DataType> dense_;
+  LayernormLayer<DataType> ln1_;
+  GemmLayer<DataType> ffn1_;
+  GemmLayer<DataType> ffn2_;
+  LayernormLayer<DataType> ln2_;
   int embedding_ = 0;
   int heads_ = 0;
   int depth_ = 0;
@@ -309,12 +305,13 @@ class PolicyEncoderBlockLayer {
   int dff_ = 0;
 };
 
+template <typename DataType>
 class PolicyAttentionHeadLayer {
  public:
-  PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q, GemmLayer k,
-                           Tensor promo_w, PolicyMapLayer map, int d_model,
-                           bool use_fast_qk = false, bool fused_qk = false,
-                           bool fp32 = false);
+  PolicyAttentionHeadLayer(GemmLayer<DataType> embed, GemmLayer<DataType> q,
+                           GemmLayer<DataType> k, Tensor promo_w,
+                           PolicyMapLayer map, int d_model,
+                           bool use_fast_qk = false, bool fused_qk = false);
   static constexpr uint32_t kDispatchCount = 6;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor embed, Tensor qk, Tensor logits, Tensor output,
@@ -327,22 +324,22 @@ class PolicyAttentionHeadLayer {
                      bool emit_barrier = true) const;
 
  private:
-  GemmLayer embed_;
-  GemmLayer q_;
-  GemmLayer k_;
+  GemmLayer<DataType> embed_;
+  GemmLayer<DataType> q_;
+  GemmLayer<DataType> k_;
   Tensor promo_w_;
   PolicyMapLayer map_;
-  PolicyAttnQkLayer qk_layer_;
-  PromotionLogitsLayer promo_layer_;
+  PolicyAttnQkLayer<DataType> qk_layer_;
+  PromotionLogitsLayer<DataType> promo_layer_;
   int d_model_ = 0;
   bool fused_qk_ = false;
 };
 
+template <typename DataType>
 class HeadsLayer {
  public:
   HeadsLayer(Tensor value_w, Tensor value_b, Tensor moves_w, Tensor moves_b,
-             int hidden_value, int hidden_moves, bool wdl = true,
-             bool fp32 = false);
+             int hidden_value, int hidden_moves, bool wdl = true);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor value_hidden, Tensor moves_hidden, Tensor wdl, Tensor mlh,
@@ -356,14 +353,15 @@ class HeadsLayer {
   int hidden_value_ = 0;
   int hidden_moves_ = 0;
   bool wdl_ = true;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class ResidualBlockLayer {
  public:
-  ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, SeUnitLayer se);
-  ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, int channels,
-                     ActivationFunction activation, bool fp32 = false);
+  ResidualBlockLayer(Conv3x3Layer<DataType> conv1, Conv3x3Layer<DataType> conv2,
+                     SeUnitLayer<DataType> se);
+  ResidualBlockLayer(Conv3x3Layer<DataType> conv1, Conv3x3Layer<DataType> conv2,
+                     int channels, ActivationFunction activation);
   static constexpr uint32_t kDispatchCount = 3;
   // conv1(residual) -> conv_hidden, conv2(conv_hidden) -> conv_out,
   // se(conv_out, skip=residual) or residual_act(conv_out + residual)
@@ -373,46 +371,50 @@ class ResidualBlockLayer {
             uint32_t subgroup_size) const;
 
  private:
-  Conv3x3Layer conv1_;
-  Conv3x3Layer conv2_;
-  std::optional<SeUnitLayer> se_;
+  Conv3x3Layer<DataType> conv1_;
+  Conv3x3Layer<DataType> conv2_;
+  std::optional<SeUnitLayer<DataType>> se_;
   int channels_ = 0;
   uint32_t activation_ = 0;
-  bool fp32_ = false;
 };
 
+template <typename DataType>
 class PolicyHeadLayer {
  public:
-  PolicyHeadLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, PolicyMapLayer map);
+  PolicyHeadLayer(Conv3x3Layer<DataType> conv1, Conv3x3Layer<DataType> conv2,
+                  PolicyMapLayer map);
   static constexpr uint32_t kDispatchCount = 3;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor scratch1, Tensor scratch2, Tensor output,
             uint32_t subgroup_size) const;
 
  private:
-  Conv3x3Layer conv1_;
-  Conv3x3Layer conv2_;
+  Conv3x3Layer<DataType> conv1_;
+  Conv3x3Layer<DataType> conv2_;
   PolicyMapLayer map_;
 };
 
 // Classical dense FC policy head: 1x1 conv (C -> P, act) -> FC (P*64 -> 1864
 // fp32) -> policy_map (1864 -> 1858).
+template <typename DataType>
 class DensePolicyHeadLayer {
  public:
-  DensePolicyHeadLayer(GemmLayer conv, GemmLayer fc, PolicyMapLayer map);
+  DensePolicyHeadLayer(GemmLayer<DataType> conv, GemmLayer<DataType> fc,
+                       PolicyMapLayer map);
   static constexpr uint32_t kDispatchCount = 3;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor scratch, Tensor logits_f32, Tensor output,
             uint32_t subgroup_size, bool emit_barrier = true) const;
 
  private:
-  GemmLayer conv_;
-  GemmLayer fc_;
+  GemmLayer<DataType> conv_;
+  GemmLayer<DataType> fc_;
   PolicyMapLayer map_;
 };
 
 // Winograd F(4x4, 3x3) input convolution:
 //   wino_in(x -> v) -> batched_gemm36(v -> m) -> wino_out_in(m -> y & v_next)
+template <typename DataType>
 class WinogradInputConvLayer {
  public:
   WinogradInputConvLayer(Tensor weights, Tensor bias, int input_channels,
@@ -429,11 +431,12 @@ class WinogradInputConvLayer {
   uint32_t activation_ = 0;
 };
 
-// Fused Winograd F(4x4, 3x3) residual + SE block (4 dispatches total):
+// Fused Winograd F(4x4, 3x3) residual + SE block (4-6 dispatches total):
 //   1) batched_gemm36(conv1_w, v_buf -> m_buf)
 //   2) winograd_out_in(conv1_b, act, m_buf -> v_buf)
 //   3) batched_gemm36(conv2_w, v_buf -> m_buf)
-//   4) winograd_out_se(conv2_b, se, m_buf, skip -> y_out & optional v_buf)
+//   4) fused SE (FP16 C=128/192) or pipelined out_gap + se_fc + apply_wino_in
+template <typename DataType>
 class WinogradResidualBlockLayer {
  public:
   WinogradResidualBlockLayer(const ResidualWeightTensors& weights, int channels,
@@ -460,7 +463,7 @@ class WinogradResidualBlockLayer {
   bool has_se_ = true;
   bool write_v_next_ = false;
   bool fused_se_ = false;
-  std::optional<SeUnitLayer> se_unit_;
+  std::optional<SeUnitLayer<DataType>> se_unit_;
 };
 
 // Winograd F(4x4, 3x3) convolution policy head (5 dispatches total;
@@ -470,6 +473,7 @@ class WinogradResidualBlockLayer {
 //   3) batched_gemm36(policy2_w, v_buf -> m_buf)
 //   4) winograd_out_in(policy2_b, NONE, flags=1 [NHWC only], m_buf -> scratch)
 //   5) policy_map(scratch -> output)
+template <typename DataType>
 class WinogradPolicyHeadLayer {
  public:
   WinogradPolicyHeadLayer(Tensor policy1_w, Tensor policy1_b, Tensor policy2_w,
@@ -491,19 +495,20 @@ class WinogradPolicyHeadLayer {
   PolicyMapLayer map_;
 };
 
-// Value/moves-left hidden heads: 1x1 conv (m=n*64, K=128, n=channels) with
+// Value/moves-left hidden heads: 1x1 conv (m=n*64, K=C, n=channels) with
 // bias+activation, then FC (m=n, K=channels*64, n=hidden) with bias+activation.
+template <typename DataType>
 class FcHeadLayer {
  public:
-  FcHeadLayer(GemmLayer conv, GemmLayer fc);
+  FcHeadLayer(GemmLayer<DataType> conv, GemmLayer<DataType> fc);
   static constexpr uint32_t kDispatchCount = 2;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor input, Tensor scratch, Tensor output,
             uint32_t subgroup_size) const;
 
  private:
-  GemmLayer conv_;
-  GemmLayer fc_;
+  GemmLayer<DataType> conv_;
+  GemmLayer<DataType> fc_;
 };
 
 }  // namespace vulkan_backend

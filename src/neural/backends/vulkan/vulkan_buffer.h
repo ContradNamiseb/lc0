@@ -34,6 +34,7 @@ namespace vulkan_backend {
 struct Tensor {
   uint32_t offset = 0;
   uint32_t bytes = 0;
+  uint32_t chunk = 0;
   bool operator==(const Tensor& other) const = default;
 };
 
@@ -97,6 +98,10 @@ class Arena {
 
   Tensor Allocate(uint64_t bytes);
   BufferSlice Slice(Tensor tensor) const;
+  uint32_t AddChunk(uint64_t capacity, VkBufferUsageFlags usage, Kind kind);
+  uint32_t ChunkCount() const {
+    return static_cast<uint32_t>(1 + extra_chunks_.size());
+  }
   uint64_t Capacity() const { return buffer_.Size(); }
   uint64_t Used() const { return allocator_.Used(); }
   bool HostVisible() const { return mapped_ != nullptr; }
@@ -111,6 +116,9 @@ class Arena {
   void Upload(const void* data, uint64_t bytes,
               uint64_t timeout_ns = kDefaultWaitTimeoutNs,
               bool* submitted_out = nullptr);
+  void UploadChunk(uint32_t chunk, const void* data, uint64_t bytes,
+                   uint64_t timeout_ns = kDefaultWaitTimeoutNs,
+                   bool* submitted_out = nullptr);
   void UploadAt(uint64_t offset, const void* data, uint64_t bytes,
                 uint64_t timeout_ns = kDefaultWaitTimeoutNs,
                 bool* submitted_out = nullptr);
@@ -124,6 +132,7 @@ class Arena {
   BumpAllocator allocator_;
   void* mapped_ = nullptr;
   bool coherent_ = false;
+  std::vector<std::unique_ptr<Arena>> extra_chunks_;
 };
 
 }  // namespace vulkan_backend
