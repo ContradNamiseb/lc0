@@ -51,10 +51,4 @@ void wino_at_6(const float m0, const float m1, const float m2, const float m3,
   o3 = d12 + 2.0f * d34 + 2.0f * m5;
 }
 
-// Clamps to finite fp16 range (NaN -> 0) before casting to float16_t.
-float16_t to_f16_clamped(const float x) {
-  const float c = clamp(x, -65504.0f, 65504.0f);
-  return float16_t(c == c ? c : 0.0f);
-}
-
 #endif

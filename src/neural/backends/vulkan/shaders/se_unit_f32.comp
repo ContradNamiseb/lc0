@@ -1,0 +1,175 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// (4) Squeeze-and-Excitation unit, fused, fp16 NHWC.
+//
+// Replaces CUDA's three-GEMM SELayer and fused SE_Layer_NHWC with one FP32
+// dispatch per board (matches BLAS ApplySEUnit / CUDA non-fused math):
+//   pool   : avg[n][c]  = mean_hw x[n][hw][c]   (x already has conv2 bias)
+//   fc1    : h[n][k]    = act(b1[k] + sum_c avg[n][c] * w1[k][c])
+//   fc2    : sb[n][j]   = b2[j] + sum_k h[n][k] * w2[j][k]
+//   apply  : y[n][hw][c] = act(x[n][hw][c] * sigmoid(sb[n][c]) + sb[n][C+c]
+//                              (+ skip[n][hw][c]))
+// Weights are fp16 pairs, biases are fp32. FLAGS bit0 adds skip; FLAGS bit1
+// selects the transposed layout used by Winograd paths:
+//   flag 0: w1 [SEK][C], w2 [2C][SEK] (lc0-native row-major order)
+//   flag 1: w1 [C][SEK], w2 [SEK][2C] (PackF16Transposed layout)
+// Exactly like CUDA/BLAS, the block activation is applied to fc1 hidden outputs
+// and to the scaled/residual result.
+//
+// Work decomposition: one workgroup (128 invocations) per board. Subgroups own
+// disjoint channel chunks for global average pooling (each subgroup's lanes
+// split the 64 squares and subgroupAdd reduces them in registers), then the
+// workgroup computes fc1, fc2 and the apply pass across all lanes. Barriers
+// (A)-(C) are workgroup wide and every invocation reaches them. The shared
+// footprint is only (3*MAXC + MAXK) floats.
+// Requirements: C % 8 == 0, C <= MAXC, SEK % 8 == 0, SEK <= MAXK.
+// Shared bytes MAXC=1024, MAXK=128: (3*1024 + 128)*4 = 12800 B (< 32768).
+// Runtime push (20 bytes): uint NB, C, SEK, ACT, FLAGS.
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -DMAXC=1024 -DMAXK=128
+//        -o built/se_unit.spv se_unit.comp
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "lc0_common.glsl"
+
+#ifndef MAXC
+#define MAXC 1024
+#endif
+#ifndef MAXK
+#define MAXK 128
+#endif
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint NB;     // batch
+  uint C;      // channels, multiple of 8
+  uint SEK;    // fc1 outputs, multiple of 8
+  uint ACT;    // block activation (RELU / MISH / ...)
+  uint FLAGS;  // bit0: add skip, bit1: transposed Winograd weight layout
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer X { float x_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Skip { float skip_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer W1 { float w1_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B1 { float b1_el[]; };
+layout(std430, set = 0, binding = 4) readonly buffer W2 { float w2_el[]; };
+layout(std430, set = 0, binding = 5) readonly buffer B2 { float b2_el[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer Y { float y_el[]; };
+
+shared float avgv[MAXC];  // global average pool
+shared float hid[MAXK];   // single fc1 hidden vector per board
+shared float scale[MAXC]; // sigmoid(fc2 scale) per channel
+shared float bias[MAXC];  // fc2 bias per channel
+
+// One fc2 output row j: b2_el[j] + sum_k hid[k]*w2[j][k].
+float fc2(const uint j) {
+  float s = b2_el[j];
+  for (uint k = 0; k < pc.SEK; ++k) {
+    s += hid[k] * w2_el[j * pc.SEK + k];
+  }
+  return s;
+}
+
+void main() {
+  const uint n = gl_WorkGroupID.x;  // one workgroup per board
+  if (n >= pc.NB) return;
+  const uint SG = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint nsub = gl_WorkGroupSize.x / SG;
+  const uint tid = sg * SG + lane;
+  const uint cvn = pc.C >> 3u;  // vec8 channel chunks per token
+
+  // ---- Phase 1: global average pool. Each subgroup owns channel chunks
+  // cv with cv == sg (mod nsub); its lanes split the 64 squares and
+  // subgroupAdd reduces the eight channel sums in registers.
+  for (uint cv = sg; cv < cvn; cv += nsub) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (uint hw = lane; hw < 64u; hw += SG) {
+      const uint base = (n * 64u + hw) * pc.C + cv * 8u;
+      const vec4 v0 = vec4(x_el[base + 0u], x_el[base + 1u], x_el[base + 2u],
+                           x_el[base + 3u]);
+      const vec4 v1 = vec4(x_el[base + 4u], x_el[base + 5u], x_el[base + 6u],
+                           x_el[base + 7u]);
+      s0 += v0.x;
+      s1 += v0.y;
+      s2 += v0.z;
+      s3 += v0.w;
+      s4 += v1.x;
+      s5 += v1.y;
+      s6 += v1.z;
+      s7 += v1.w;
+    }
+    s0 = subgroupAdd(s0);
+    s1 = subgroupAdd(s1);
+    s2 = subgroupAdd(s2);
+    s3 = subgroupAdd(s3);
+    s4 = subgroupAdd(s4);
+    s5 = subgroupAdd(s5);
+    s6 = subgroupAdd(s6);
+    s7 = subgroupAdd(s7);
+    if (lane == 0u) {
+      const uint c = cv * 8u;
+      const float inv64 = 1.0f / 64.0f;
+      avgv[c + 0u] = s0 * inv64;
+      avgv[c + 1u] = s1 * inv64;
+      avgv[c + 2u] = s2 * inv64;
+      avgv[c + 3u] = s3 * inv64;
+      avgv[c + 4u] = s4 * inv64;
+      avgv[c + 5u] = s5 * inv64;
+      avgv[c + 6u] = s6 * inv64;
+      avgv[c + 7u] = s7 * inv64;
+    }
+  }
+  barrier();  // (A) global average visible
+
+  // ---- Phase 2: single fc1 pass per workgroup.
+  for (uint k = tid; k < pc.SEK; k += gl_WorkGroupSize.x) {
+    float h = b1_el[k];
+    for (uint c = 0; c < pc.C; ++c) {
+      h += avgv[c] * w1_el[k * pc.C + c];
+    }
+    hid[k] = activate(h, pc.ACT);
+  }
+  barrier();  // (B) fc1 outputs visible
+
+  // ---- Phase 3: single fc2 pass for scale and bias rows (all lanes).
+  for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
+    scale[c] = 1.0f / (1.0f + exp(-fc2(c)));  // sigmoid on scale only
+    bias[c] = fc2(pc.C + c);
+  }
+  barrier();  // (C) fc2 scale/bias visible
+
+  // ---- Phase 4: apply scale/bias/skip/activation over flat (hw, cv) items.
+  const bool addSkip = (pc.FLAGS & 1u) != 0u;
+  const uint total_items = cvn * 64u;
+  for (uint idx = tid; idx < total_items; idx += gl_WorkGroupSize.x) {
+    const uint hw = idx / cvn;
+    const uint cv = idx - hw * cvn;
+    const uint c = cv * 8u;
+    const uint base = (n * 64u + hw) * pc.C + c;
+    for (uint j = 0u; j < 8u; ++j) {
+      float t = x_el[base + j] * scale[c + j] + bias[c + j];
+      if (addSkip) t += skip_el[base + j];
+      y_el[base + j] = activate(t, pc.ACT);
+    }
+  }
+}

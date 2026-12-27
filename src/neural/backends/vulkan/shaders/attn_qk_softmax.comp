@@ -45,11 +45,7 @@
 #include "lc0_common.glsl"
 
 #ifndef MAXD
-#ifdef USE_FP32
-#define MAXD 32
-#else
 #define MAXD 64
-#endif
 #endif
 #if (MAXD % 8) != 0 || MAXD < 8
 #error "MAXD must be a positive multiple of 8"
@@ -65,19 +61,11 @@ layout(push_constant) uniform PC {
   float SCALE;   // 1 / sqrt(D)
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer QKV  { float qkv_el[]; };
-layout(std430, set = 0, binding = 1) readonly buffer Bias { float bias_el[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer P   { float p_el[]; };
-
-shared float ksh[64][MAXD];      // 8192 B at MAXD=32
-#else
 layout(std430, set = 0, binding = 0) readonly buffer QKV  { uint qkv_el[]; };   // [NB][64][3*HD] fp16
 layout(std430, set = 0, binding = 1) readonly buffer Bias { uint bias_el[]; };  // [NB*H][64][64] fp16
 layout(std430, set = 0, binding = 2) writeonly buffer P    { uint p_el[]; };    // [NB*H][64][64] fp16
 
 shared uint ksh[64][MAXD / 2];   // one D-chunk of K for this (batch, head)
-#endif
 
 float safe_logit(float x) {
   if (isnan(x)) return -131008.0f;  // NaN -> masked entry
@@ -98,16 +86,10 @@ void main() {
   const bool live = bhn < pc.NB * pc.H;
   const uint n = live ? bhn / pc.H : 0u;
   const uint h = live ? bhn - n * pc.H : 0u;
-#ifdef USE_FP32
-  const uint tokPitch = 3u * pc.HD;
-  const uint headW = h * D;
-  const uint kBase = (n * 64u) * tokPitch + pc.HD + headW;
-#else
   const uint tokPitch = (3u * pc.HD) >> 1;      // fp16 words per token
   const uint headW = (h * D) >> 1;              // word offset of this head
   const uint kBase =
       (n * 64u) * tokPitch + (pc.HD >> 1) + headW;
-#endif
   const uint s = gl_WorkGroupID.y * nsub + sg;
   const uint queryRowBase = (n * 64u + s) * tokPitch + headW;
   const uint npairs = 64u / (2u * SG);          // pairs of keys per lane (1..4)
@@ -116,16 +98,6 @@ void main() {
 
   for (uint d0 = 0u; d0 < D; d0 += uint(MAXD)) {
     const uint chunk = min(uint(MAXD), D - d0);
-#ifdef USE_FP32
-    const uint kwords = chunk;
-    const uint totalW = 64u * kwords;
-    for (uint i = gl_LocalInvocationIndex; i < totalW;
-         i += gl_WorkGroupSize.x) {
-      const uint j = i / kwords;
-      const uint w = i - j * kwords;
-      ksh[j][w] = live ? qkv_el[kBase + d0 + j * tokPitch + w] : 0.0f;
-    }
-#else
     const uint kwords = chunk >> 1;
     const uint totalW = 64u * kwords;
     for (uint i = gl_LocalInvocationIndex; i < totalW;
@@ -135,31 +107,8 @@ void main() {
       ksh[j][w] =
           live ? qkv_el[kBase + (d0 >> 1) + j * tokPitch + w] : 0u;
     }
-#endif
     barrier();                                    // K chunk visible
     if (live && s < 64u) {
-#ifdef USE_FP32
-      const uint qbase = queryRowBase + d0;
-      for (uint kk = 0u; kk < npairs; ++kk) {
-        const uint j0 = (kk * SG + lane) * 2u;
-        float a0 = 0.0f;
-        float a1 = 0.0f;
-        for (uint d8 = 0u; d8 < (chunk >> 3); ++d8) {
-          const uint qb = qbase + d8 * 8u;
-          const vec4 q0 = vec4(qkv_el[qb + 0u], qkv_el[qb + 1u], qkv_el[qb + 2u], qkv_el[qb + 3u]);
-          const vec4 q1 = vec4(qkv_el[qb + 4u], qkv_el[qb + 5u], qkv_el[qb + 6u], qkv_el[qb + 7u]);
-          const uint k0b = d8 * 8u;
-          const vec4 k00 = vec4(ksh[j0][k0b + 0u], ksh[j0][k0b + 1u], ksh[j0][k0b + 2u], ksh[j0][k0b + 3u]);
-          const vec4 k01 = vec4(ksh[j0][k0b + 4u], ksh[j0][k0b + 5u], ksh[j0][k0b + 6u], ksh[j0][k0b + 7u]);
-          const vec4 k10 = vec4(ksh[j0 + 1u][k0b + 0u], ksh[j0 + 1u][k0b + 1u], ksh[j0 + 1u][k0b + 2u], ksh[j0 + 1u][k0b + 3u]);
-          const vec4 k11 = vec4(ksh[j0 + 1u][k0b + 4u], ksh[j0 + 1u][k0b + 5u], ksh[j0 + 1u][k0b + 6u], ksh[j0 + 1u][k0b + 7u]);
-          a0 += dot(q0, k00) + dot(q1, k01);
-          a1 += dot(q0, k10) + dot(q1, k11);
-        }
-        sc[2u * kk] += a0;
-        sc[2u * kk + 1u] += a1;
-      }
-#else
       const uint qbase = queryRowBase + (d0 >> 1);
       for (uint kk = 0u; kk < npairs; ++kk) {
         const uint j0 = (kk * SG + lane) * 2u;
@@ -186,7 +135,6 @@ void main() {
         sc[2u * kk] += a0;
         sc[2u * kk + 1u] += a1;
       }
-#endif
     }
     barrier();                                    // safe to overwrite K chunk
   }
@@ -199,13 +147,9 @@ void main() {
     if ((pc.FLAGS & 1u) != 0u) {
       const uint kk = i >> 1u;
       const uint j = (kk * SG + lane) * 2u + (i & 1u);
-#ifdef USE_FP32
-      a += bias_el[(bhn * 64u + s) * 64u + j];
-#else
       const uint b = (bhn * 64u + s) * 32u + (j >> 1u);
       const vec2 bv = unpackHalf2x16(bias_el[b]);
       a += ((j & 1u) != 0u) ? bv.y : bv.x;
-#endif
     }
     a = safe_logit(a);
     sc[i] = a;
@@ -220,13 +164,7 @@ void main() {
   sum = 1.0f / subgroupAdd(sum);
   for (uint kk = 0u; kk < npairs; ++kk) {
     const uint j0 = (kk * SG + lane) * 2u;
-#ifdef USE_FP32
-    const uint pout = (bhn * 64u + s) * 64u + j0;
-    p_el[pout + 0u] = sc[2u * kk] * sum;
-    p_el[pout + 1u] = sc[2u * kk + 1u] * sum;
-#else
     p_el[(bhn * 64u + s) * 32u + (j0 >> 1)] =
         packHalf2x16Clamped(vec2(sc[2u * kk] * sum, sc[2u * kk + 1u] * sum));
-#endif
   }
 }

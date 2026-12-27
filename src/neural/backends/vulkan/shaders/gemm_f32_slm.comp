@@ -1,0 +1,223 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// High-throughput 2D SLM-tiled, register-blocked, vectorized native FP32
+// batched GEMM.
+//
+// Computes for each batch b in [0, BATCH_COUNT):
+//   C[b][m][DST_COL_OFFSET + n] = act(OUT_SCALE * sum_k A[b][m][k] * W[b][k][n]
+//                                     (+ bias[n]) (+ skip[b][m][DST_COL_OFFSET + n]))
+//
+// Zero-transpose SLM + 128-bit vec4 loads/stores + native FP32 FMA:
+//   - BM=64, BN=64, BK=16, TM=4, TN=4, local_size_x=256 (8192 B SLM)
+//   - BM=16, BN=64, BK=16, TM=4, TN=4, local_size_x=64  (5120 B SLM): small M.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#include "lc0_common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef BK
+#define BK 16
+#endif
+#ifndef TM
+#define TM 4
+#endif
+
+#if (BM != 64) && (BM != 16)
+#error "gemm_f32_slm supports BM=64 or BM=16"
+#endif
+#if BN != 64
+#error "gemm_f32_slm requires BN=64"
+#endif
+#if BK != 16
+#error "gemm_f32_slm requires BK=16"
+#endif
+#if TM != 4
+#error "gemm_f32_slm requires TM=4"
+#endif
+
+#define WG_X (BN / 4)
+#define WG_Y (BM / TM)
+#define WG_SIZE (WG_X * WG_Y)
+
+layout(local_size_x = WG_SIZE) in;
+
+layout(push_constant) uniform PC {
+  uint M;
+  uint K;
+  uint NLOG;
+  uint NPAD;
+  uint ACT;
+  uint FLAGS;           // bit0: bias, bit1: skip, bit2: fp32 output (always)
+  uint DST_COL_OFFSET;  // multiple of 8
+  uint BATCH_COUNT;     // >= 1 (36 for Winograd)
+  uint A_STRIDE;        // vec4 units per batch slice
+  uint W_STRIDE;        // vec4 units per batch slice
+  uint C_STRIDE;        // vec4 units per batch slice
+  float OUT_SCALE;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer A { vec4 a_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { vec4 w_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Bias { float bias_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Skip { vec4 skip_el[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { vec4 c_el[]; };
+
+shared vec4 as_nt[BM][4];   // 4096 B (BM=64) / 1024 B (BM=16)
+shared vec4 ws_v[16][16];   // 4096 B
+
+vec4 activate4(const vec4 x, const uint act) {
+  if (act == ACT_NONE) return x;
+  if (act == ACT_RELU) return max(x, vec4(0.0f));
+  if (act == ACT_RELU2) {
+    const vec4 r = max(x, vec4(0.0f));
+    return r * r;
+  }
+  return vec4(activate(x.x, act), activate(x.y, act), activate(x.z, act),
+              activate(x.w, act));
+}
+
+void store_row(const uint row, const uint col_base, const uint c_batch_off,
+               const uint skip_batch_off, const vec4 bias_v, vec4 val) {
+  if (row >= pc.M || col_base >= pc.NLOG) return;
+  val *= pc.OUT_SCALE;
+  if ((pc.FLAGS & 1u) != 0u) val += bias_v;
+  const uint dst_col = pc.DST_COL_OFFSET + col_base;
+  if ((pc.FLAGS & 2u) != 0u) {
+    val += skip_el[skip_batch_off + row * (pc.NPAD >> 2u) + (dst_col >> 2u)];
+  }
+  val = activate4(val, pc.ACT);
+  c_el[c_batch_off + row * (pc.NPAD >> 2u) + (dst_col >> 2u)] = val;
+}
+
+void main() {
+  const uint M = pc.M;
+  const uint K = pc.K;
+  const uint nlog = pc.NLOG;
+  const uint batch = gl_WorkGroupID.z;
+  if (M == 0u || K == 0u || nlog == 0u || batch >= pc.BATCH_COUNT) return;
+  if ((K & 7u) != 0u || (nlog & 7u) != 0u || (pc.NPAD & 7u) != 0u ||
+      (pc.DST_COL_OFFSET & 7u) != 0u || pc.DST_COL_OFFSET > pc.NPAD ||
+      nlog > pc.NPAD - pc.DST_COL_OFFSET) {
+    return;
+  }
+
+  const uint tid = gl_LocalInvocationIndex;
+  const uint tx = tid & 15u;  // 0..15 -> 4 contiguous N columns
+  const uint ty = tid >> 4u;  // 0..15 (BM=64) or 0..3 (BM=16)
+  const uint m0 = gl_WorkGroupID.x * uint(BM);
+  const uint n0 = gl_WorkGroupID.y * 64u;
+  const uint k_v4 = K >> 2u;
+  const uint n_v4 = nlog >> 2u;
+  const uint a_batch_off = batch * pc.A_STRIDE;
+  const uint w_batch_off = batch * pc.W_STRIDE;
+  const uint c_batch_off = batch * pc.C_STRIDE;
+  const uint skip_batch_off =
+      ((pc.FLAGS & 2u) != 0u) ? (batch * M * (pc.NPAD >> 2u)) : 0u;
+
+  const uint mr = ty * uint(TM);
+
+  vec4 acc0 = vec4(0.0f);
+  vec4 acc1 = vec4(0.0f);
+  vec4 acc2 = vec4(0.0f);
+  vec4 acc3 = vec4(0.0f);
+
+  const uint a_rows_per_iter = uint(WG_SIZE) / 4u;
+  const uint a_m_base = tid >> 2u;
+  const uint a_kv = tid & 3u;  // 0..3
+  const uint w_k_per_iter = uint(WG_SIZE) / 16u;
+  const uint w_k_base = tid >> 4u;
+  const uint w_nv = tid & 15u;  // 0..15
+  const uint w_gnv = (n0 >> 2u) + w_nv;
+  const bool w_n_ok = (n0 + w_nv * 4u) < nlog;
+
+  for (uint kb = 0u; kb < K; kb += 16u) {
+    const uint kb_v4 = kb >> 2u;
+    const bool ak_ok = (kb_v4 + a_kv) < k_v4;
+
+#pragma unroll
+    for (uint s = 0u; s < uint(BM); s += a_rows_per_iter) {
+      const uint am = a_m_base + s;
+      if ((m0 + am) < M && ak_ok) {
+        as_nt[am][a_kv] = a_el[a_batch_off + (m0 + am) * k_v4 + kb_v4 + a_kv];
+      } else {
+        as_nt[am][a_kv] = vec4(0.0f);
+      }
+    }
+
+#pragma unroll
+    for (uint s = 0u; s < 16u; s += w_k_per_iter) {
+      const uint wk = w_k_base + s;
+      if (w_n_ok && (kb + wk) < K) {
+        ws_v[wk][w_nv] = w_el[w_batch_off + (kb + wk) * n_v4 + w_gnv];
+      } else {
+        ws_v[wk][w_nv] = vec4(0.0f);
+      }
+    }
+
+    barrier();
+
+#define STEP4_F32(KK4)                                   \
+  {                                                      \
+    const vec4 b0_ = ws_v[(KK4) * 4u + 0u][tx];          \
+    const vec4 b1_ = ws_v[(KK4) * 4u + 1u][tx];          \
+    const vec4 b2_ = ws_v[(KK4) * 4u + 2u][tx];          \
+    const vec4 b3_ = ws_v[(KK4) * 4u + 3u][tx];          \
+    const vec4 a0_ = as_nt[mr + 0u][KK4];                \
+    const vec4 a1_ = as_nt[mr + 1u][KK4];                \
+    const vec4 a2_ = as_nt[mr + 2u][KK4];                \
+    const vec4 a3_ = as_nt[mr + 3u][KK4];                \
+    acc0 = fma(vec4(a0_.x), b0_, acc0);                  \
+    acc1 = fma(vec4(a1_.x), b0_, acc1);                  \
+    acc2 = fma(vec4(a2_.x), b0_, acc2);                  \
+    acc3 = fma(vec4(a3_.x), b0_, acc3);                  \
+    acc0 = fma(vec4(a0_.y), b1_, acc0);                  \
+    acc1 = fma(vec4(a1_.y), b1_, acc1);                  \
+    acc2 = fma(vec4(a2_.y), b1_, acc2);                  \
+    acc3 = fma(vec4(a3_.y), b1_, acc3);                  \
+    acc0 = fma(vec4(a0_.z), b2_, acc0);                  \
+    acc1 = fma(vec4(a1_.z), b2_, acc1);                  \
+    acc2 = fma(vec4(a2_.z), b2_, acc2);                  \
+    acc3 = fma(vec4(a3_.z), b2_, acc3);                  \
+    acc0 = fma(vec4(a0_.w), b3_, acc0);                  \
+    acc1 = fma(vec4(a1_.w), b3_, acc1);                  \
+    acc2 = fma(vec4(a2_.w), b3_, acc2);                  \
+    acc3 = fma(vec4(a3_.w), b3_, acc3);                  \
+  }
+    STEP4_F32(0u) STEP4_F32(1u) STEP4_F32(2u) STEP4_F32(3u)
+
+    barrier();
+  }
+
+  const uint col_base = n0 + tx * 4u;
+  vec4 bias_v = vec4(0.0f);
+  if ((pc.FLAGS & 1u) != 0u && col_base < nlog) {
+    bias_v = vec4(bias_el[col_base + 0u], bias_el[col_base + 1u],
+                  bias_el[col_base + 2u], bias_el[col_base + 3u]);
+  }
+  const uint row_base = m0 + mr;
+  store_row(row_base + 0u, col_base, c_batch_off, skip_batch_off, bias_v, acc0);
+  store_row(row_base + 1u, col_base, c_batch_off, skip_batch_off, bias_v, acc1);
+  store_row(row_base + 2u, col_base, c_batch_off, skip_batch_off, bias_v, acc2);
+  store_row(row_base + 3u, col_base, c_batch_off, skip_batch_off, bias_v, acc3);
+}

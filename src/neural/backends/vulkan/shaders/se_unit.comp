@@ -65,15 +65,6 @@ layout(push_constant) uniform PC {
   uint FLAGS;  // bit0: add skip, bit1: transposed Winograd weight layout
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer X { float x_el[]; };
-layout(std430, set = 0, binding = 1) readonly buffer Skip { float skip_el[]; };
-layout(std430, set = 0, binding = 2) readonly buffer W1 { float w1_el[]; };
-layout(std430, set = 0, binding = 3) readonly buffer B1 { float b1_el[]; };
-layout(std430, set = 0, binding = 4) readonly buffer W2 { float w2_el[]; };
-layout(std430, set = 0, binding = 5) readonly buffer B2 { float b2_el[]; };
-layout(std430, set = 0, binding = 6) writeonly buffer Y { float y_el[]; };
-#else
 layout(std430, set = 0, binding = 0) readonly buffer X { uint x_el[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Skip { uint skip_el[]; };
 layout(std430, set = 0, binding = 2) readonly buffer W1 { uint w1_el[]; };
@@ -81,7 +72,6 @@ layout(std430, set = 0, binding = 3) readonly buffer B1 { float b1_el[]; };
 layout(std430, set = 0, binding = 4) readonly buffer W2 { uint w2_el[]; };
 layout(std430, set = 0, binding = 5) readonly buffer B2 { float b2_el[]; };
 layout(std430, set = 0, binding = 6) writeonly buffer Y { uint y_el[]; };
-#endif
 
 shared float avgv[MAXC];  // global average pool
 shared float hid[MAXK];   // single fc1 hidden vector per board
@@ -91,11 +81,6 @@ shared float bias[MAXC];  // fc2 bias per channel
 // One fc2 output row j: b2_el[j] + sum_k hid[k]*w2[j][k].
 float fc2(const uint j) {
   float s = b2_el[j];
-#ifdef USE_FP32
-  for (uint k = 0; k < pc.SEK; ++k) {
-    s += hid[k] * w2_el[j * pc.SEK + k];
-  }
-#else
   if ((pc.FLAGS & 2u) == 0u) {
     for (uint cv = 0; cv < (pc.SEK >> 3); ++cv) {
       const uint base = (j * pc.SEK >> 1) + cv * 4u;
@@ -123,7 +108,6 @@ float fc2(const uint j) {
       s += hid[k] * (odd ? hv.y : hv.x);
     }
   }
-#endif
   return s;
 }
 
@@ -144,19 +128,11 @@ void main() {
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
     for (uint hw = lane; hw < 64u; hw += SG) {
-#ifdef USE_FP32
-      const uint base = (n * 64u + hw) * pc.C + cv * 8u;
-      const vec4 v0 = vec4(x_el[base + 0u], x_el[base + 1u], x_el[base + 2u],
-                           x_el[base + 3u]);
-      const vec4 v1 = vec4(x_el[base + 4u], x_el[base + 5u], x_el[base + 6u],
-                           x_el[base + 7u]);
-#else
       const uint base = ((n * 64u + hw) * pc.C >> 1) + cv * 4u;
       const vec4 v0 =
           vec4(unpackHalf2x16(x_el[base]), unpackHalf2x16(x_el[base + 1u]));
       const vec4 v1 = vec4(unpackHalf2x16(x_el[base + 2u]),
                            unpackHalf2x16(x_el[base + 3u]));
-#endif
       s0 += v0.x;
       s1 += v0.y;
       s2 += v0.z;
@@ -190,38 +166,6 @@ void main() {
   barrier();  // (A) global average visible
 
   // ---- Phase 2: single fc1 pass per workgroup.
-#ifdef USE_FP32
-  for (uint k = tid; k < pc.SEK; k += gl_WorkGroupSize.x) {
-    float h = b1_el[k];
-    for (uint c = 0; c < pc.C; ++c) {
-      h += avgv[c] * w1_el[k * pc.C + c];
-    }
-    hid[k] = activate(h, pc.ACT);
-  }
-  barrier();  // (B) fc1 outputs visible
-
-  // ---- Phase 3: single fc2 pass for scale and bias rows (all lanes).
-  for (uint c = tid; c < pc.C; c += gl_WorkGroupSize.x) {
-    scale[c] = 1.0f / (1.0f + exp(-fc2(c)));  // sigmoid on scale only
-    bias[c] = fc2(pc.C + c);
-  }
-  barrier();  // (C) fc2 scale/bias visible
-
-  // ---- Phase 4: apply scale/bias/skip/activation over flat (hw, cv) items.
-  const bool addSkip = (pc.FLAGS & 1u) != 0u;
-  const uint total_items = cvn * 64u;
-  for (uint idx = tid; idx < total_items; idx += gl_WorkGroupSize.x) {
-    const uint hw = idx / cvn;
-    const uint cv = idx - hw * cvn;
-    const uint c = cv * 8u;
-    const uint base = (n * 64u + hw) * pc.C + c;
-    for (uint j = 0u; j < 8u; ++j) {
-      float t = x_el[base + j] * scale[c + j] + bias[c + j];
-      if (addSkip) t += skip_el[base + j];
-      y_el[base + j] = activate(t, pc.ACT);
-    }
-  }
-#else
   const bool transposed = (pc.FLAGS & 2u) != 0u;
   if (!transposed) {
     for (uint k = tid; k < pc.SEK; k += gl_WorkGroupSize.x) {
@@ -350,5 +294,4 @@ void main() {
     y_el[base + 2u] = packHalf2x16Clamped(y1.xy);
     y_el[base + 3u] = packHalf2x16Clamped(y1.zw);
   }
-#endif
 }

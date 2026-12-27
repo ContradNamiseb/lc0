@@ -29,7 +29,7 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
-#include "winograd_common.glsl"
+#include "winograd_f16_common.glsl"
 
 layout(local_size_x = 128) in;
 
@@ -50,7 +50,7 @@ layout(std430, set = 0, binding = 4) writeonly buffer VNext {
   float16_t v_el[];
 };
 
-shared float16_t board_s[64][32];  // 4096 B
+shared float16_t board_s[64][32];  // 4096 B (fp16) / 8192 B (fp32)
 
 void main() {
   const uint n = gl_WorkGroupID.y;

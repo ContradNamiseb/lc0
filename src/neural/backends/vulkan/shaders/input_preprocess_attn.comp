@@ -43,11 +43,7 @@ layout(push_constant) uniform PC {
 
 layout(std430, set = 0, binding = 0) readonly buffer Planes { uint planes_el[]; };  // fp32 bits, [N][112][64] NCHW
 layout(std430, set = 0, binding = 1) readonly buffer PE     { uint pe_el[]; };      // mode 0: fp32 [64][64]; mode 2: fp16 pairs or fp32 [N][64][enc_ch]
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 2) writeonly buffer Out   { float out_el[]; };    // fp32, [N][64][opad]
-#else
 layout(std430, set = 0, binding = 2) writeonly buffer Out   { uint out_el[]; };     // fp16 pairs, [N][64][opad]
-#endif
 
 float chan_map(const uint n, const uint hw, const uint c) {
   float x = 0.0f;
@@ -72,19 +68,12 @@ void main() {
 
   if (mode == 1u) {
     // PE_DENSE step 1: extract first 12 planes [N][112][64] -> [N][64][12].
-#ifdef USE_FP32
-    const uint c = gl_LocalInvocationID.x;
-    if (c < 12u) {
-      out_el[(n * 64u + hw) * 12u + c] = plane_val(n, hw, c);
-    }
-#else
     const uint pair = gl_LocalInvocationID.x;
     if (pair < 6u) {
       const uint c = pair * 2u;
       out_el[(n * 64u + hw) * 6u + pair] = packHalf2x16Clamped(
           vec2(plane_val(n, hw, c), plane_val(n, hw, c + 1u)));
     }
-#endif
     return;
   }
 
@@ -97,19 +86,6 @@ void main() {
     const uint enc_ch = opad - 112u;
     for (uint v = gl_LocalInvocationID.x; v < nvec; v += 64u) {
       const uint c = v * 8u;
-#ifdef USE_FP32
-      const uint base = (n * 64u + hw) * opad + c;
-      if (c < 112u) {
-        for (uint k = 0u; k < 8u; ++k) {
-          out_el[base + k] = plane_val(n, hw, c + k);
-        }
-      } else {
-        const uint pbase = (n * 64u + hw) * enc_ch + (c - 112u);
-        for (uint k = 0u; k < 8u; ++k) {
-          out_el[base + k] = uintBitsToFloat(pe_el[pbase + k]);
-        }
-      }
-#else
       const uint base = ((n * 64u + hw) * opad) / 2u + v * 4u;
       if (c < 112u) {
         out_el[base + 0u] = packHalf2x16Clamped(
@@ -128,7 +104,6 @@ void main() {
         out_el[base + 2u] = pe_el[pbase + 2u];
         out_el[base + 3u] = pe_el[pbase + 3u];
       }
-#endif
     }
     return;
   }
@@ -136,12 +111,6 @@ void main() {
   // Mode 0: PE_MAP (112 planes + fixed 64-channel positional encoding).
   for (uint v = gl_LocalInvocationID.x; v < nvec; v += 64u) {
     const uint c = v * 8u;
-#ifdef USE_FP32
-    const uint base = (n * 64u + hw) * opad + c;
-    for (uint k = 0u; k < 8u; ++k) {
-      out_el[base + k] = chan_map(n, hw, c + k);
-    }
-#else
     const uint o0 = packHalf2x16Clamped(
         vec2(chan_map(n, hw, c), chan_map(n, hw, c + 1u)));
     const uint o1 = packHalf2x16Clamped(
@@ -155,6 +124,5 @@ void main() {
     out_el[base + 1u] = o1;
     out_el[base + 2u] = o2;
     out_el[base + 3u] = o3;
-#endif
   }
 }

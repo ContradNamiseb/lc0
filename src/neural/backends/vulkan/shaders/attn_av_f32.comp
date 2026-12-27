@@ -1,0 +1,97 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Attention-weighted values:  O[s][d] = sum_j P[s][j] * V[j][d] per
+// (batch, head).
+//
+// P is the fp16 [NB*H][64][64] matrix written by attn_qk_softmax.comp; V is
+// read out of the fused QKV projection [NB][64][3*HD] fp16 at offset 2*HD.
+// O is written as [NB*64][HD] fp16 with head slices merged at channel offset
+// h*D (same layout as CUDA's buffer2 output), ready for the mha_dense GEMM.
+//
+// One workgroup of 64 invocations per (batch, head, 32-dim head-depth tile):
+// invocation s owns query row s. The V tile [64][TILE_D] is staged in shared
+// memory (up to 4096 B), then each query row accumulates over all 64 keys in
+// registers. Tiling the output depth keeps register pressure fixed at 32
+// accumulators and supports arbitrary runtime D (multiple of 8) by launching
+// grid y = ceil(D / 32). When tile_d == 32 the fully unrolled fast path is
+// used; a tail tile (8/16/24) uses the generic loop.
+//
+// Runtime parameters (push, 16 bytes): uint NB, H, HD, D.
+// Grid: x = NB*H, y = ceil(D / 32).
+//
+// Build: glslc --target-env=vulkan1.3 -O -I . -o built/attn_av.spv
+//          attn_av.comp
+#version 450
+#include "lc0_common.glsl"
+
+layout(local_size_x = 64) in;  // one workgroup per (batch, head, depth tile)
+layout(push_constant) uniform PC {
+  uint NB;        // batch
+  uint H;         // heads
+  uint HD;        // d_model = H * D
+  uint D;         // head depth, multiple of 8
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer P { float p_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer V { float v_el[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer O { float o_el[]; };
+
+shared float vt[64][32];  // 8192 B
+
+void main() {
+  const uint bhn = gl_WorkGroupID.x;              // (batch, head) pair
+  const uint d0 = gl_WorkGroupID.y * 32u;         // output-depth tile start
+  const uint D = pc.D;
+  if (D == 0u || (D & 7u) != 0u || d0 >= D) return;
+  const uint tile_d = min(32u, D - d0);
+  const bool live = bhn < pc.NB * pc.H;
+  const uint local = gl_LocalInvocationIndex;      // 0..63
+  const uint n = live ? bhn / pc.H : 0u;
+  const uint h = live ? bhn - n * pc.H : 0u;
+  const uint tokPitch = 3u * pc.HD;
+  const uint vBase = 2u * pc.HD;
+  const uint vHead = h * D + d0;
+  const uint wpr = tile_d;
+  const uint total_words = 64u * wpr;
+  for (uint i = local; i < total_words; i += 64u) {
+    const uint row = i / wpr;
+    const uint w = i - row * wpr;
+    vt[row][w] = live
+                     ? v_el[(n * 64u + row) * tokPitch + vBase + vHead + w]
+                     : 0.0f;
+  }
+  barrier();
+  if (!live) return;
+
+  const uint s = local;
+  const uint pbase = (bhn * 64u + s) * 64u;
+  const uint outBase = (n * 64u + s) * pc.HD + h * D + d0;
+
+  float acc[32];
+  for (uint d = 0u; d < tile_d; ++d) acc[d] = 0.0f;
+  for (uint j = 0u; j < 64u; ++j) {
+    const float pv = p_el[pbase + j];
+    for (uint d = 0u; d < tile_d; ++d) {
+      acc[d] += pv * vt[j][d];
+    }
+  }
+  for (uint d = 0u; d < tile_d; ++d) {
+    o_el[outBase + d] = acc[d];
+  }
+}

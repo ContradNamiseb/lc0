@@ -72,13 +72,8 @@ layout(push_constant) uniform PC {
   uint FLAGS;
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer X { vec4 x_el[]; };
-layout(std430, set = 0, binding = 1) readonly buffer W { vec4 w_el[]; };
-#else
 layout(std430, set = 0, binding = 0) readonly buffer X { uvec4 x_el[]; };
 layout(std430, set = 0, binding = 1) readonly buffer W { uvec4 w_el[]; };
-#endif
 layout(std430, set = 0, binding = 2) readonly buffer Bias { float bias_el[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Skip { uint skip_el[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer Y { uint y_el[]; };
@@ -88,40 +83,6 @@ shared float part[128][32];
 shared float redv[128][4];
 #endif
 
-#ifdef USE_FP32
-#define LOAD_ROW(IDX, AR0, AR1) \
-  { \
-    const uint m_ = m0 + uint(IDX); \
-    AR0 = vec4(0.0f); \
-    AR1 = vec4(0.0f); \
-    if (kvalid && m_ < M) { \
-      const uint nb_ = m_ >> 6; \
-      const uint p_ = m_ & 63u; \
-      const int yy_ = int(p_ >> 3) + int(ty) - 1; \
-      const int xx_ = int(p_ & 7u) + int(tx) - 1; \
-      if (yy_ >= 0 && yy_ < 8 && xx_ >= 0 && xx_ < 8) { \
-        const uint tok_ = nb_ * 64u + uint(yy_) * 8u + uint(xx_); \
-        AR0 = x_el[tok_ * cpw + c8]; \
-        AR1 = x_el[tok_ * cpw + c8 + 1u]; \
-      } \
-    } \
-  }
-
-#define UPDATE_TN(IDX, AC0, AC1, AC2, AC3) \
-  { \
-    const uint n_ = n0 + uint(IDX); \
-    vec4 b0_ = vec4(0.0f); \
-    vec4 b1_ = vec4(0.0f); \
-    if (kvalid && n_ < nlog) { \
-      b0_ = w_el[(n_ * 9u + t) * cpw + c8]; \
-      b1_ = w_el[(n_ * 9u + t) * cpw + c8 + 1u]; \
-    } \
-    AC0 += dot(a00, b0_) + dot(a01, b1_); \
-    AC1 += dot(a10, b0_) + dot(a11, b1_); \
-    AC2 += dot(a20, b0_) + dot(a21, b1_); \
-    AC3 += dot(a30, b0_) + dot(a31, b1_); \
-  }
-#else
 #define LOAD_ROW(IDX, AR0, AR1) \
   { \
     const uint m_ = m0 + uint(IDX); \
@@ -155,7 +116,6 @@ shared float redv[128][4];
     AC2 += dot(a20, b0_) + dot(a21, b1_); \
     AC3 += dot(a30, b0_) + dot(a31, b1_); \
   }
-#endif
 
 void main() {
   const uint nlog = pc.NLOG;
@@ -169,11 +129,7 @@ void main() {
   const uint M = pc.NB * 64u;
   const uint m0 = gl_WorkGroupID.x * 4u;
   const uint n0 = gl_WorkGroupID.y * NC + sg * 8u;
-#ifdef USE_FP32
-  const uint cpw = pc.CPAD >> 2;  // vec4 slices (4 channels) per token row
-#else
   const uint cpw = pc.CPAD >> 3;  // uvec4 slices (8 channels) per token row
-#endif
   const uint KPAD = 9u * pc.CPAD;
 
   float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
@@ -189,11 +145,7 @@ void main() {
     const uint k = kb + lane * 8u;
     const uint t = k / pc.CPAD;
     const uint c = k - t * pc.CPAD;
-#ifdef USE_FP32
-    const uint c8 = c >> 2;
-#else
     const uint c8 = c >> 3;
-#endif
     const uint ty = t / 3u;
     const uint tx = t - ty * 3u;
     const bool kvalid = k < KPAD;
@@ -329,17 +281,6 @@ void main() {
   if (store && row < M && nc0 < nlog) {
     const uint flags = pc.FLAGS;
     const uint act = pc.ACT;
-#ifdef USE_FP32
-#define EPI(COL, VAL) \
-  { \
-    float x_ = VAL; \
-    if ((flags & 1u) != 0u) x_ += bias_el[nc0 + uint(COL)]; \
-    if ((flags & 2u) != 0u) { \
-      x_ += uintBitsToFloat(skip_el[row * pc.NPAD + nc0 + uint(COL)]); \
-    } \
-    VAL = activate(x_, act); \
-  }
-#else
 #define EPI(COL, VAL) \
   { \
     float x_ = VAL; \
@@ -351,7 +292,6 @@ void main() {
     } \
     VAL = activate(x_, act); \
   }
-#endif
     EPI(0u, v0)
     EPI(1u, v1)
     EPI(2u, v2)
@@ -360,16 +300,6 @@ void main() {
     EPI(5u, v5)
     EPI(6u, v6)
     EPI(7u, v7)
-#ifdef USE_FP32
-    y_el[row * pc.NPAD + nc0 + 0u] = floatBitsToUint(v0);
-    y_el[row * pc.NPAD + nc0 + 1u] = floatBitsToUint(v1);
-    y_el[row * pc.NPAD + nc0 + 2u] = floatBitsToUint(v2);
-    y_el[row * pc.NPAD + nc0 + 3u] = floatBitsToUint(v3);
-    y_el[row * pc.NPAD + nc0 + 4u] = floatBitsToUint(v4);
-    y_el[row * pc.NPAD + nc0 + 5u] = floatBitsToUint(v5);
-    y_el[row * pc.NPAD + nc0 + 6u] = floatBitsToUint(v6);
-    y_el[row * pc.NPAD + nc0 + 7u] = floatBitsToUint(v7);
-#else
     if ((flags & 4u) != 0u) {
       y_el[row * pc.NPAD + nc0 + 0u] = floatBitsToUint(v0);
       y_el[row * pc.NPAD + nc0 + 1u] = floatBitsToUint(v1);
@@ -386,6 +316,5 @@ void main() {
       y_el[dst + 2u] = packHalf2x16Clamped(vec2(v4, v5));
       y_el[dst + 3u] = packHalf2x16Clamped(vec2(v6, v7));
     }
-#endif
   }
 }

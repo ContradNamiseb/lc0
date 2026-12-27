@@ -1,0 +1,135 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Head tails: value FC2 (KV -> 3 WDL logits) and moves-left FC2 (KM -> 1,
+// ReLU), one subgroup per batch element using lock-free subgroupAdd (0 SLM,
+// 0 barriers). Runtime KV/KM dimensions (multiples of 8) allow independent
+// value and moves hidden sizes.
+//
+// Runtime parameters: push { uint NB; uint KV; uint KM; uint WDL_SOFTMAX; }
+// (16 bytes).
+// Grid: ceil(NB / (128/SG)), local_size_x = 128.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "lc0_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+  uint NB;           // batch
+  uint KV;           // value hidden size, multiple of 8
+  uint KM;           // moves hidden size, multiple of 8 (0 when no MLH)
+  uint WDL_SOFTMAX;  // bit0: WDL softmax (w-l, d); bit1: classical tanh(v)
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer HV { float hv_el[]; };
+layout(std430, set = 0, binding = 1) readonly buffer HM { float hm_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WV { float wv_el[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BV { float bv_el[]; };
+layout(std430, set = 0, binding = 4) readonly buffer WM { float wm_el[]; };
+layout(std430, set = 0, binding = 5) readonly buffer BM { float bm_el[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer WDL { float wdl_el[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer MLH { float mlh_el[]; };
+
+void main() {
+  if (pc.NB == 0u || pc.KV == 0u) return;
+  const uint SG = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint nsub = gl_WorkGroupSize.x / SG;
+  const uint n = gl_WorkGroupID.x * nsub + sg;
+  if (n >= pc.NB) return;  // subgroup-uniform; no barriers follow
+
+  const bool classical_val = (pc.WDL_SOFTMAX & 2u) != 0u;
+  const bool do_wdl_softmax = (pc.WDL_SOFTMAX & 1u) != 0u;
+
+  float pw = 0.0f;
+  float pd = 0.0f;
+  float pl = 0.0f;
+  const uint kwv = pc.KV;
+  if (classical_val) {
+    for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
+      const uint b = n * kwv + cv * 8u;
+      const uint wb = cv * 8u;
+      const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
+      const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
+      const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
+      const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
+      pw += dot(h0, ww) + dot(h1, ww1);
+    }
+  } else {
+    for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
+      const uint b = n * kwv + cv * 8u;
+      const uint wb = cv * 8u;
+      const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
+      const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
+      const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
+      const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
+      const vec4 wd = vec4(wv_el[kwv + wb + 0u], wv_el[kwv + wb + 1u], wv_el[kwv + wb + 2u], wv_el[kwv + wb + 3u]);
+      const vec4 wd1 = vec4(wv_el[kwv + wb + 4u], wv_el[kwv + wb + 5u], wv_el[kwv + wb + 6u], wv_el[kwv + wb + 7u]);
+      const vec4 wl = vec4(wv_el[2u * kwv + wb + 0u], wv_el[2u * kwv + wb + 1u], wv_el[2u * kwv + wb + 2u], wv_el[2u * kwv + wb + 3u]);
+      const vec4 wl1 = vec4(wv_el[2u * kwv + wb + 4u], wv_el[2u * kwv + wb + 5u], wv_el[2u * kwv + wb + 6u], wv_el[2u * kwv + wb + 7u]);
+      pw += dot(h0, ww) + dot(h1, ww1);
+      pd += dot(h0, wd) + dot(h1, wd1);
+      pl += dot(h0, wl) + dot(h1, wl1);
+    }
+  }
+
+  float mv = 0.0f;
+  if (pc.KM != 0u) {
+    float pm = 0.0f;
+    const uint kwm = pc.KM;
+    for (uint cv = lane; cv < (pc.KM >> 3u); cv += SG) {
+      const uint b = n * kwm + cv * 8u;
+      const uint wb = cv * 8u;
+      const vec4 m0 = vec4(hm_el[b + 0u], hm_el[b + 1u], hm_el[b + 2u], hm_el[b + 3u]);
+      const vec4 m1 = vec4(hm_el[b + 4u], hm_el[b + 5u], hm_el[b + 6u], hm_el[b + 7u]);
+      const vec4 wm = vec4(wm_el[wb + 0u], wm_el[wb + 1u], wm_el[wb + 2u], wm_el[wb + 3u]);
+      const vec4 wm1 = vec4(wm_el[wb + 4u], wm_el[wb + 5u], wm_el[wb + 6u], wm_el[wb + 7u]);
+      pm += dot(m0, wm) + dot(m1, wm1);
+    }
+    mv = subgroupAdd(pm) + bm_el[0];
+  }
+
+  const float w = subgroupAdd(pw) + bv_el[0];
+  float d = 0.0f;
+  float l = 0.0f;
+  if (!classical_val) {
+    d = subgroupAdd(pd) + bv_el[1];
+    l = subgroupAdd(pl) + bv_el[2];
+  }
+
+  if (lane == 0u) {
+    if (classical_val) {
+      wdl_el[n] = tanh(w);
+    } else if (do_wdl_softmax) {
+      const float m = max(w, max(d, l));
+      const float ew = exp(w - m);
+      const float ed = exp(d - m);
+      const float el = exp(l - m);
+      const float sum = ew + ed + el;
+      wdl_el[n * 2u] = ew / sum - el / sum;
+      wdl_el[n * 2u + 1u] = ed / sum;
+    } else {
+      wdl_el[n * 3u] = w;
+      wdl_el[n * 3u + 1u] = d;
+      wdl_el[n * 3u + 2u] = l;
+    }
+    mlh_el[n] = (pc.KM != 0u) ? max(mv, 0.0f) : 0.0f;
+  }
+}

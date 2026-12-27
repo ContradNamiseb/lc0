@@ -45,8 +45,8 @@ layout(std430, set = 0, binding = 1) writeonly buffer Logits {
 
 const uint kPolicyVecV4 = (64u * 64u + 8u * 24u) / 4u;  // 1072 vec4s per board
 
-shared f16vec4 qs[32][8];     // 2048 B: Q[32][32] fp16
-shared f16vec4 ks_t[32][16];  // 4096 B: K^T[32][64] fp16 (4 keys per f16vec4!)
+shared f16vec4 qs[32][8];     // 2048 B (fp16) / 4096 B (fp32)
+shared f16vec4 ks_t[32][16];  // 4096 B (fp16) / 8192 B (fp32)
 
 void main() {
   const uint n = gl_WorkGroupID.x;
@@ -85,17 +85,13 @@ void main() {
     // Load 4 consecutive K rows and transpose 4x4 into ks_t[d][k4]!
     const uint k0 = l_row * 4u;
     const f16vec4 r0 =
-        d_ok ? qk_v4[board_k_base + (k0 + 0u) * tok_v4 + db + l_d4]
-             : f16vec4(0.0hf);
+        d_ok ? qk_v4[board_k_base + (k0 + 0u) * tok_v4 + db + l_d4] : f16vec4(0.0hf);
     const f16vec4 r1 =
-        d_ok ? qk_v4[board_k_base + (k0 + 1u) * tok_v4 + db + l_d4]
-             : f16vec4(0.0hf);
+        d_ok ? qk_v4[board_k_base + (k0 + 1u) * tok_v4 + db + l_d4] : f16vec4(0.0hf);
     const f16vec4 r2 =
-        d_ok ? qk_v4[board_k_base + (k0 + 2u) * tok_v4 + db + l_d4]
-             : f16vec4(0.0hf);
+        d_ok ? qk_v4[board_k_base + (k0 + 2u) * tok_v4 + db + l_d4] : f16vec4(0.0hf);
     const f16vec4 r3 =
-        d_ok ? qk_v4[board_k_base + (k0 + 3u) * tok_v4 + db + l_d4]
-             : f16vec4(0.0hf);
+        d_ok ? qk_v4[board_k_base + (k0 + 3u) * tok_v4 + db + l_d4] : f16vec4(0.0hf);
     ks_t[l_d4 * 4u + 0u][l_row] = f16vec4(r0.x, r1.x, r2.x, r3.x);
     ks_t[l_d4 * 4u + 1u][l_row] = f16vec4(r0.y, r1.y, r2.y, r3.y);
     ks_t[l_d4 * 4u + 2u][l_row] = f16vec4(r0.z, r1.z, r2.z, r3.z);

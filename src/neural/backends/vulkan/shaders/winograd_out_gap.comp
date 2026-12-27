@@ -31,7 +31,7 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
-#include "winograd_common.glsl"
+#include "winograd_f16_common.glsl"
 
 layout(local_size_x = 128) in;
 

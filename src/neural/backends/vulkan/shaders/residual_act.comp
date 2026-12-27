@@ -43,48 +43,27 @@ layout(push_constant) uniform PC {
   uint MODE;
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer A { float a_el[]; };
-layout(std430, set = 0, binding = 1) readonly buffer B { float b_el[]; };
-layout(std430, set = 0, binding = 2) readonly buffer CB { float cb_el[]; };
-layout(std430, set = 0, binding = 3) writeonly buffer Y { float y_el[]; };
-#else
 layout(std430, set = 0, binding = 0) readonly buffer A { uint a_el[]; };
 layout(std430, set = 0, binding = 1) readonly buffer B { uint b_el[]; };
 layout(std430, set = 0, binding = 2) readonly buffer CB { float cb_el[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer Y { uint y_el[]; };
-#endif
 
 void main() {
   const uint i8 = gl_GlobalInvocationID.x * 8u;
   if (i8 >= pc.TOTAL) return;
   if (pc.NROW == 0u && (pc.MODE == 1u || pc.MODE >= 3u)) return;
-#ifdef USE_FP32
-  const vec4 a0 = vec4(a_el[i8 + 0u], a_el[i8 + 1u], a_el[i8 + 2u],
-                       a_el[i8 + 3u]);
-  const vec4 a1 = vec4(a_el[i8 + 4u], a_el[i8 + 5u], a_el[i8 + 6u],
-                       a_el[i8 + 7u]);
-#else
   const uint base = i8 >> 1;
   const vec4 a0 =
       vec4(unpackHalf2x16(a_el[base]), unpackHalf2x16(a_el[base + 1u]));
   const vec4 a1 =
       vec4(unpackHalf2x16(a_el[base + 2u]), unpackHalf2x16(a_el[base + 3u]));
-#endif
   vec4 y0;
   vec4 y1;
   if (pc.MODE == 0u) {
-#ifdef USE_FP32
-    const vec4 b0 = vec4(b_el[i8 + 0u], b_el[i8 + 1u], b_el[i8 + 2u],
-                         b_el[i8 + 3u]);
-    const vec4 b1 = vec4(b_el[i8 + 4u], b_el[i8 + 5u], b_el[i8 + 6u],
-                         b_el[i8 + 7u]);
-#else
     const vec4 b0 =
         vec4(unpackHalf2x16(b_el[base]), unpackHalf2x16(b_el[base + 1u]));
     const vec4 b1 =
         vec4(unpackHalf2x16(b_el[base + 2u]), unpackHalf2x16(b_el[base + 3u]));
-#endif
     y0 = vec4(activate(a0.x + b0.x, pc.ACT), activate(a0.y + b0.y, pc.ACT),
               activate(a0.z + b0.z, pc.ACT), activate(a0.w + b0.w, pc.ACT));
     y1 = vec4(activate(a1.x + b1.x, pc.ACT), activate(a1.y + b1.y, pc.ACT),
@@ -108,17 +87,10 @@ void main() {
     const uint r = i8 / pc.NROW;
     const uint c = i8 - r * pc.NROW;
     const uint sb = r * (2u * pc.NROW);
-#ifdef USE_FP32
-    const vec4 b0 = vec4(b_el[i8 + 0u], b_el[i8 + 1u], b_el[i8 + 2u],
-                         b_el[i8 + 3u]);
-    const vec4 b1 = vec4(b_el[i8 + 4u], b_el[i8 + 5u], b_el[i8 + 6u],
-                         b_el[i8 + 7u]);
-#else
     const vec4 b0 =
         vec4(unpackHalf2x16(b_el[base]), unpackHalf2x16(b_el[base + 1u]));
     const vec4 b1 =
         vec4(unpackHalf2x16(b_el[base + 2u]), unpackHalf2x16(b_el[base + 3u]));
-#endif
     y0 = vec4(
         activate(a0.x * cb_el[sb + c] + cb_el[sb + pc.NROW + c] + b0.x,
                  pc.ACT),
@@ -145,19 +117,8 @@ void main() {
                      b1.w,
                  pc.ACT));
   }
-#ifdef USE_FP32
-  y_el[i8 + 0u] = y0.x;
-  y_el[i8 + 1u] = y0.y;
-  y_el[i8 + 2u] = y0.z;
-  y_el[i8 + 3u] = y0.w;
-  y_el[i8 + 4u] = y1.x;
-  y_el[i8 + 5u] = y1.y;
-  y_el[i8 + 6u] = y1.z;
-  y_el[i8 + 7u] = y1.w;
-#else
   y_el[base + 0u] = packHalf2x16Clamped(y0.xy);
   y_el[base + 1u] = packHalf2x16Clamped(y0.zw);
   y_el[base + 2u] = packHalf2x16Clamped(y1.xy);
   y_el[base + 3u] = packHalf2x16Clamped(y1.zw);
-#endif
 }

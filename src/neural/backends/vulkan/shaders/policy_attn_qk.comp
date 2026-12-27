@@ -46,11 +46,7 @@ layout(push_constant) uniform PC {
   float SCALE;    // 1 / sqrt(DM)
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer QK     { float qk_el[]; };   // [NB][64][2*DM] fp32
-#else
 layout(std430, set = 0, binding = 0) readonly buffer QK     { uint qk_el[]; };    // [NB][64][2*DM] fp16
-#endif
 layout(std430, set = 0, binding = 1) writeonly buffer Logits { float logits_el[]; }; // [NB][4288]
 
 const uint kPolicyVecSize = 64u * 64u + 8u * 24u; // 4288
@@ -61,20 +57,6 @@ void main() {
   const uint j = gl_LocalInvocationID.x;          // 0..63 key index
   if (n >= pc.NB || s >= 64u || j >= 64u) return;
   float acc = 0.0f;
-#ifdef USE_FP32
-  const uint tokPitch = 2u * pc.DM;
-  const uint qb = (n * 64u + s) * tokPitch;
-  const uint kb = (n * 64u + j) * tokPitch + pc.DM;
-  for (uint d8 = 0; d8 < (pc.DM >> 3); ++d8) {
-    const uint qo = qb + d8 * 8u;
-    const uint ko = kb + d8 * 8u;
-    const vec4 q0 = vec4(qk_el[qo + 0u], qk_el[qo + 1u], qk_el[qo + 2u], qk_el[qo + 3u]);
-    const vec4 q1 = vec4(qk_el[qo + 4u], qk_el[qo + 5u], qk_el[qo + 6u], qk_el[qo + 7u]);
-    const vec4 k0 = vec4(qk_el[ko + 0u], qk_el[ko + 1u], qk_el[ko + 2u], qk_el[ko + 3u]);
-    const vec4 k1 = vec4(qk_el[ko + 4u], qk_el[ko + 5u], qk_el[ko + 6u], qk_el[ko + 7u]);
-    acc += dot(q0, k0) + dot(q1, k1);
-  }
-#else
   const uint tokPitch = pc.DM;                    // (2*DM) fp16 = DM words per token
   const uint qb = (n * 64u + s) * tokPitch;
   const uint kb = (n * 64u + j) * tokPitch + (pc.DM >> 1);   // K at channel DM
@@ -87,6 +69,5 @@ void main() {
     const vec4 k1 = vec4(unpackHalf2x16(qk_el[ko + 2u]), unpackHalf2x16(qk_el[ko + 3u]));
     acc += dot(q0, k0) + dot(q1, k1);
   }
-#endif
   logits_el[n * kPolicyVecSize + s * 64u + j] = acc * pc.SCALE;
 }

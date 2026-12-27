@@ -42,29 +42,16 @@ layout(push_constant) uniform PC {
   uint C;   // channels, multiple of 8 (256)
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer X   { float x_el[]; };
-layout(std430, set = 0, binding = 1) readonly buffer Mul { float mult_el[]; };
-layout(std430, set = 0, binding = 2) readonly buffer Add { float add_el[]; };
-layout(std430, set = 0, binding = 3) writeonly buffer Y  { float y_el[]; };
-#else
 layout(std430, set = 0, binding = 0) readonly buffer X   { uint x_el[]; };     // [NB][64][C] fp16
 layout(std430, set = 0, binding = 1) readonly buffer Mul { uint mult_el[]; };  // [64][C] fp16
 layout(std430, set = 0, binding = 2) readonly buffer Add { uint add_el[]; };   // [64][C] fp16
 layout(std430, set = 0, binding = 3) writeonly buffer Y  { uint y_el[]; };     // [NB][64][C] fp16
-#endif
 
 void main() {
   if ((pc.C & 7u) != 0u) return;  // C multiple of 8 is a kernel contract
   const uint i8 = gl_GlobalInvocationID.x * 8u;  // 8 channels per invocation
   const uint total = pc.NB * 64u * pc.C;
   if (i8 >= total) return;
-#ifdef USE_FP32
-  const uint gb = i8 % (64u * pc.C);
-  for (uint k = 0u; k < 8u; ++k) {
-    y_el[i8 + k] = x_el[i8 + k] * mult_el[gb + k] + add_el[gb + k];
-  }
-#else
   const uint base = i8 >> 1;
   const uint gb = ((i8 % (64u * pc.C)) >> 1);  // same (hw, c) inside one board
   const vec4 x0 = vec4(unpackHalf2x16(x_el[base]), unpackHalf2x16(x_el[base + 1u]));
@@ -77,5 +64,4 @@ void main() {
   y_el[base + 1u] = packHalf2x16Clamped(x0.zw * m0.zw + a0.zw);
   y_el[base + 2u] = packHalf2x16Clamped(x1.xy * m1.xy + a1.xy);
   y_el[base + 3u] = packHalf2x16Clamped(x1.zw * m1.zw + a1.zw);
-#endif
 }

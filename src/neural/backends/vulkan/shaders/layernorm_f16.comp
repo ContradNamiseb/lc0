@@ -70,7 +70,7 @@ vec4 load_v4(const uint row_v4, const uint cv) {
 }
 
 f16vec4 norm_store(const vec4 v, const uint cv, const float mean,
-                   const float den, const bool stats_ok) {
+                const float den, const bool stats_ok) {
   const vec4 b = b_v4[cv];
   const vec4 o = stats_ok ? fma(g_v4[cv], (v - mean) * den, b) : b;
   return f16vec4(clamp(o, vec4(-65504.0f), vec4(65504.0f)));

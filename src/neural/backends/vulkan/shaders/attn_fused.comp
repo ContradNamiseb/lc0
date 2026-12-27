@@ -53,9 +53,9 @@ layout(std430, set = 0, binding = 1) readonly buffer Bias {
 };
 layout(std430, set = 0, binding = 2) writeonly buffer O { f16vec2 o_v2[]; };
 
-shared f16vec4 k_sh[64][8];   // 4096 B
-shared f16vec2 v_sh[64][16];  // 4096 B
-shared f16vec4 p_sh[16][16];  // 2048 B
+shared f16vec4 k_sh[64][8];   // 4096 B (fp16) / 8192 B (fp32)
+shared f16vec2 v_sh[64][16];  // 4096 B (fp16) / 8192 B (fp32)
+shared f16vec4 p_sh[16][16];  // 2048 B (fp16) / 4096 B (fp32)
 
 float safe_logit(const float x) {
   if (isnan(x)) return -131008.0f;
@@ -142,8 +142,8 @@ void main() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
-    // Native f16vec2 inner accumulation over 16 keys -> fp32 outer sum.
     vec2 ov = vec2(0.0f);
+    // Native f16vec2 inner accumulation over 16 keys -> fp32 outer sum.
     for (uint kk4 = 0u; kk4 < 4u; ++kk4) {
       f16vec2 tv = f16vec2(0.0hf);
       for (uint r = 0u; r < 4u; ++r) {

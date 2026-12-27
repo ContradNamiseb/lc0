@@ -37,21 +37,12 @@ layout(push_constant) uniform PC {
   uint WDL_SOFTMAX;  // bit0: WDL softmax (w-l, d); bit1: classical tanh(v)
 } pc;
 
-#ifdef USE_FP32
-layout(std430, set = 0, binding = 0) readonly buffer HV { float hv_el[]; };
-layout(std430, set = 0, binding = 1) readonly buffer HM { float hm_el[]; };
-layout(std430, set = 0, binding = 2) readonly buffer WV { float wv_el[]; };
-layout(std430, set = 0, binding = 3) readonly buffer BV { float bv_el[]; };
-layout(std430, set = 0, binding = 4) readonly buffer WM { float wm_el[]; };
-layout(std430, set = 0, binding = 5) readonly buffer BM { float bm_el[]; };
-#else
 layout(std430, set = 0, binding = 0) readonly buffer HV { uint hv_el[]; };
 layout(std430, set = 0, binding = 1) readonly buffer HM { uint hm_el[]; };
 layout(std430, set = 0, binding = 2) readonly buffer WV { uint wv_el[]; };
 layout(std430, set = 0, binding = 3) readonly buffer BV { float bv_el[]; };
 layout(std430, set = 0, binding = 4) readonly buffer WM { uint wm_el[]; };
 layout(std430, set = 0, binding = 5) readonly buffer BM { float bm_el[]; };
-#endif
 layout(std430, set = 0, binding = 6) writeonly buffer WDL { float wdl_el[]; };
 layout(std430, set = 0, binding = 7) writeonly buffer MLH { float mlh_el[]; };
 
@@ -70,36 +61,6 @@ void main() {
   float pw = 0.0f;
   float pd = 0.0f;
   float pl = 0.0f;
-#ifdef USE_FP32
-  const uint kwv = pc.KV;
-  if (classical_val) {
-    for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
-      const uint b = n * kwv + cv * 8u;
-      const uint wb = cv * 8u;
-      const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
-      const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
-      const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
-      const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
-      pw += dot(h0, ww) + dot(h1, ww1);
-    }
-  } else {
-    for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
-      const uint b = n * kwv + cv * 8u;
-      const uint wb = cv * 8u;
-      const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
-      const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
-      const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
-      const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
-      const vec4 wd = vec4(wv_el[kwv + wb + 0u], wv_el[kwv + wb + 1u], wv_el[kwv + wb + 2u], wv_el[kwv + wb + 3u]);
-      const vec4 wd1 = vec4(wv_el[kwv + wb + 4u], wv_el[kwv + wb + 5u], wv_el[kwv + wb + 6u], wv_el[kwv + wb + 7u]);
-      const vec4 wl = vec4(wv_el[2u * kwv + wb + 0u], wv_el[2u * kwv + wb + 1u], wv_el[2u * kwv + wb + 2u], wv_el[2u * kwv + wb + 3u]);
-      const vec4 wl1 = vec4(wv_el[2u * kwv + wb + 4u], wv_el[2u * kwv + wb + 5u], wv_el[2u * kwv + wb + 6u], wv_el[2u * kwv + wb + 7u]);
-      pw += dot(h0, ww) + dot(h1, ww1);
-      pd += dot(h0, wd) + dot(h1, wd1);
-      pl += dot(h0, wl) + dot(h1, wl1);
-    }
-  }
-#else
   const uint kwv = pc.KV >> 1u;
   if (classical_val) {
     for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
@@ -140,23 +101,10 @@ void main() {
       pl += dot(h0, wl) + dot(h1, wl1);
     }
   }
-#endif
 
   float mv = 0.0f;
   if (pc.KM != 0u) {
     float pm = 0.0f;
-#ifdef USE_FP32
-    const uint kwm = pc.KM;
-    for (uint cv = lane; cv < (pc.KM >> 3u); cv += SG) {
-      const uint b = n * kwm + cv * 8u;
-      const uint wb = cv * 8u;
-      const vec4 m0 = vec4(hm_el[b + 0u], hm_el[b + 1u], hm_el[b + 2u], hm_el[b + 3u]);
-      const vec4 m1 = vec4(hm_el[b + 4u], hm_el[b + 5u], hm_el[b + 6u], hm_el[b + 7u]);
-      const vec4 wm = vec4(wm_el[wb + 0u], wm_el[wb + 1u], wm_el[wb + 2u], wm_el[wb + 3u]);
-      const vec4 wm1 = vec4(wm_el[wb + 4u], wm_el[wb + 5u], wm_el[wb + 6u], wm_el[wb + 7u]);
-      pm += dot(m0, wm) + dot(m1, wm1);
-    }
-#else
     const uint kwm = pc.KM >> 1u;
     for (uint cv = lane; cv < (pc.KM >> 3u); cv += SG) {
       const uint b = n * kwm + cv * 4u;
@@ -171,7 +119,6 @@ void main() {
           vec4(unpackHalf2x16(wm_el[wb + 2u]), unpackHalf2x16(wm_el[wb + 3u]));
       pm += dot(m0, wm) + dot(m1, wm1);
     }
-#endif
     mv = subgroupAdd(pm) + bm_el[0];
   }
 
