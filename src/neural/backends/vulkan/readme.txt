@@ -2,7 +2,7 @@ vulkan backend for lc0 (`vulkan-auto`, `vulkan-fp16`, `vulkan-fp32`). File map:
 
 1. network_vulkan.h/.cc -> VulkanNetwork, VulkanNetworkComputation, options,
    factory validation, registration (`vulkan-auto`, `vulkan-fp16`,
-   `vulkan-fp32`), ResNet/T74/T79/T1/T3 layer dispatch and network teardown
+   `vulkan-fp32`), Conv/ConvAttention/AttentionBody layer dispatch and network teardown
    (pipeline-cache save).
 2. layers.h/.cc -> layer wrappers: expand/preprocess planes, input gating,
    conv3x3 direct, SE unit, tiled GEMM, SLM FP16 GEMMs, Winograd F(4x4,3x3)
@@ -25,7 +25,7 @@ vulkan backend for lc0 (`vulkan-auto`, `vulkan-fp16`, `vulkan-fp32`). File map:
    per-dispatch descriptor set, prebuilt pipeline/layout table, push-constant
    bind, dispatch and conservative compute->compute barrier (trailing barriers
    are elided before the next writer/barrier chain).
-9. vulkan_weights.h/.cc -> strict T74/T79/T1 raw weight validation (rejects
+9. vulkan_weights.h/.cc -> strict Conv/ConvAttention/AttentionBody raw weight validation (rejects
    INT8 encoding=5, non-finite/overflowing weights/biases/LN values, bad
    dims/formats, unexpected tensors) and CPU fp16/BIAS repacking into
    64-byte aligned weight tensors, including Winograd-transformed and
@@ -133,7 +133,7 @@ Subgroup auto-select and device limits:
 - Subgroup auto-select and performance defaults:
   - auto default (when `subgroup_size` is absent) prefers SG=16 (then 32, 8)
     on native-FP16 devices (shaderFloat16 + storageBuffer16BitAccess) and for
-    T1 attention-body networks; SG=8 (then 16, 32) on non-FP16 fallback
+    attention-body transformer networks; SG=8 (then 16, 32) on non-FP16 fallback
     devices. Explicit `subgroup_size=8/16/32` overrides the auto default;
     explicit `subgroup_size=0` means the device's reported default subgroup
     size (not auto). Fallback candidates among
@@ -145,7 +145,7 @@ Subgroup auto-select and device limits:
     unsupported for the subgroup shaders (attn_qk_softmax guards npairs=0 and
     returns).
 - SG32 cliff: explicit SG=32 is dramatically slower on the reference Intel
-  Iris Xe (T1 B=32 ~31 nps / 1033 ms, B=256 ~30 nps / 8676 ms vs SG8/SG16
+  Iris Xe (attention-body B=32 ~31 nps / 1033 ms, B=256 ~30 nps / 8676 ms vs SG8/SG16
   ~170-200 nps); avoid SG32 unless a device requires it.
 - Device validation (`ValidateKernel`): local size <= max workgroup invocations
   and maxComputeWorkGroupSize[0], bindings <= per-stage/per-set storage
@@ -157,7 +157,7 @@ Subgroup auto-select and device limits:
   dispatch. `kDefaultArenaRange = (1<<30)-64` (strictly below 1 GiB, 64-byte
   aligned); maxArenaRange = min(maxStorageBufferRange, cap). The host-side
   <1 GiB/buffer-range checks are mandatory on Intel because 4 GiB storage
-  range/buffer wrapping is a driver hazard; T1 B=256 weights + activations +
+  range/buffer wrapping is a driver hazard; attention-body B=256 weights + activations +
   io is ~205.2 MB (max_batch=256), validated by tests.
 
 Pipeline cache behavior:
@@ -195,7 +195,7 @@ Precision/layout notes:
   and attention/embedding/hidden widths derived from the network).
 - 3x3 convolutions and the convolution policy head use diagonally-rescaled
   Winograd F(4x4,3x3) (36-slice batched SLM GEMM + fused input/output/SE
-  transforms) for T74/T79 when native FP16 is available; otherwise the direct
+  transforms) for ResNet towers when native FP16 is available; otherwise the direct
   implicit-GEMM `conv3x3_direct` kernel is used. C=128/192 with SE K<=64 uses
   the fused output+SE transform; other widths use the generic Winograd output
   transform + dynamic SE unit (`se_unit.comp`, transposed packed weights) and
@@ -216,7 +216,7 @@ Precision/layout notes:
   descriptor/command-record overhead. `attn_qk_softmax` tiles runtime head
   depth (multiple of 8 <= 1024) through its 8 KiB shared K tile, and `attn_av`
   tiles output depth in 32-channel workgroups (4 KiB shared V tile) for
-  arbitrary runtime depth (including T78 policy encoders at depth 256).
+  arbitrary runtime depth (including deep policy encoders at depth 256).
 - Extended parity (`vk_extended_check`, 33 cases) gates Q/D <= 2e-2, legal
   policy softmax <= 1e-2, top1_mismatch==0, finite/wdl_sum/legal and
   `!r.kl_negative` (`kl_neg==0`); worst raw_pol/M/KL divergence are reported
@@ -231,24 +231,24 @@ Build and tests:
   `meson setup build --buildtype=release -Dvulkan=true
   -Dvulkan_include=<path/to/vulkan/include> -Dgtest=true -Dblas=true
   -Dnative_arch=false` (reuse local zlib/etc subproject junctions as needed;
-  `meson compile -C build lc0 vk_common_test vk_t74_test vk_t79_test
-  vk_t1_test vk_extended_check`). Tests use env `VK_TEST_T74_WEIGHTS`,
-  `VK_TEST_T79_WEIGHTS`, `VK_TEST_T1_WEIGHTS` and the three fork INT8 paths
-  `VK_TEST_FORK_INT8_WEIGHTS` (T74), `VK_TEST_T79_FORK_INT8_WEIGHTS`,
-  `VK_TEST_T1_FORK_INT8_WEIGHTS`; `meson test -C build --suite vulkan
+  `meson compile -C build lc0 vk_common_test vk_conv_test vk_conv_attn_test
+  vk_attention_body_test vk_extended_check`). Tests use env `VK_TEST_CONV_WEIGHTS`,
+  `VK_TEST_CONV_ATTN_WEIGHTS`, `VK_TEST_ATTENTION_BODY_WEIGHTS` and the three fork INT8 paths
+  `VK_TEST_FORK_INT8_WEIGHTS` (conv ResNet), `VK_TEST_CONV_ATTN_FORK_INT8_WEIGHTS`,
+  `VK_TEST_ATTENTION_BODY_FORK_INT8_WEIGHTS`; `meson test -C build --suite vulkan
   --no-rebuild --print-errorlogs` runs the four gtest suites.
 - Validation status: local Windows development ran on Intel Iris Xe with 0
   instance validation layers available; local gates are `spirv-val
   --target-env vulkan1.3` on all 41 compiled shaders, 0 `OpSpecConstant`,
-  unit/parity tests (`VkCommon`, `VkT74`, `VkT79`, `VkT1`), 13-net parity
+  unit/parity tests (`VkCommon`, `VkConv`, `VkConvAttention`, `VkAttentionBody`), 13-net parity
   against `blas` FP32 across both `vulkan-fp16` and `vulkan-fp32`, and
   bounded waits. `vk_extended_check` runs eigen vs Vulkan parity on 14 FENs
   at B=1 and batches B=2,7,32,256 plus default-options B=1/2 (33 lines). The gtest suites also build synthetic
-  non-default-dimension nets for all three families (e.g. T74 C=64/96/128 with
-  SE K=16/64/72, T79 C=64/160/192 with SE K=16/24/40 and policy d_model 48,
-  T1 head depths 16/32/64/128 with embedding 96 != d_model, policy embedding 48 /
+  non-default-dimension nets for all three families (e.g. Conv C=64/96/128 with
+  SE K=16/64/72, ConvAttention C=64/160/192 with SE K=16/24/40 and policy d_model 48,
+  AttentionBody head depths 16/32/64/128 with embedding 96 != d_model, policy embedding 48 /
   d_model 24, independent value/moves hidden sizes) and the generic SE unit
   kernel covers non-transposed/transposed layouts at arbitrary C/K;
-  representative synthetic variants (T74 C=96/C128+K64, T79 C=160, T1 head
+  representative synthetic variants (Conv C=96/C128+K64, ConvAttention C=160, AttentionBody head
   depth 16/32) were additionally cross-checked against eigen parity on 14 FENs
   at B=256.

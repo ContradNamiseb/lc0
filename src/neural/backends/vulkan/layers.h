@@ -212,8 +212,8 @@ class EncoderBlockLayer {
                     bool use_fused_attn = false, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 14;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor x, Tensor x1, Tensor work, Tensor work2, Tensor qkv,
-            Tensor prob, Tensor smolgen_bias, Tensor smolgen_a,
+            Tensor state, Tensor residual, Tensor scratch, Tensor scratch2,
+            Tensor qkv, Tensor probs, Tensor smolgen_bias, Tensor smolgen_a,
             Tensor smolgen_b, uint32_t subgroup_size) const;
 
  private:
@@ -257,27 +257,27 @@ class PolicyMapLayer {
 
 class PolicyAttnQkLayer {
  public:
-  explicit PolicyAttnQkLayer(int dm, bool use_fast_f16 = false,
+  explicit PolicyAttnQkLayer(int d_model, bool use_fast_f16 = false,
                              bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor qk, Tensor logits, float scale) const;
 
  private:
-  int dm_ = 0;
+  int d_model_ = 0;
   bool use_fast_f16_ = false;
   bool fp32_ = false;
 };
 
 class PromotionLogitsLayer {
  public:
-  explicit PromotionLogitsLayer(int dm, bool fp32 = false);
+  explicit PromotionLogitsLayer(int d_model, bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor qk, Tensor ppo, Tensor logits) const;
+            Tensor qk, Tensor promo_w, Tensor logits) const;
 
  private:
-  int dm_ = 0;
+  int d_model_ = 0;
   bool fp32_ = false;
 };
 
@@ -290,8 +290,8 @@ class PolicyEncoderBlockLayer {
                           bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 8;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor x, Tensor x1, Tensor work, Tensor work2, Tensor qkv,
-            Tensor prob, uint32_t subgroup_size) const;
+            Tensor state, Tensor residual, Tensor scratch, Tensor scratch2,
+            Tensor qkv, Tensor probs, uint32_t subgroup_size) const;
 
  private:
   GemmLayer qkv_;
@@ -312,7 +312,7 @@ class PolicyEncoderBlockLayer {
 class PolicyAttentionHeadLayer {
  public:
   PolicyAttentionHeadLayer(GemmLayer embed, GemmLayer q, GemmLayer k,
-                           Tensor ppo, PolicyMapLayer map, int dm,
+                           Tensor promo_w, PolicyMapLayer map, int d_model,
                            bool use_fast_qk = false, bool fused_qk = false,
                            bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 6;
@@ -330,28 +330,29 @@ class PolicyAttentionHeadLayer {
   GemmLayer embed_;
   GemmLayer q_;
   GemmLayer k_;
-  Tensor ppo_;
+  Tensor promo_w_;
   PolicyMapLayer map_;
   PolicyAttnQkLayer qk_layer_;
   PromotionLogitsLayer promo_layer_;
-  int dm_ = 0;
+  int d_model_ = 0;
   bool fused_qk_ = false;
 };
 
 class HeadsLayer {
  public:
-  HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm, int hidden_value,
-             int hidden_moves, bool wdl = true, bool fp32 = false);
+  HeadsLayer(Tensor value_w, Tensor value_b, Tensor moves_w, Tensor moves_b,
+             int hidden_value, int hidden_moves, bool wdl = true,
+             bool fp32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
-            Tensor hv, Tensor hm, Tensor wdl, Tensor mlh,
+            Tensor value_hidden, Tensor moves_hidden, Tensor wdl, Tensor mlh,
             uint32_t subgroup_size, bool emit_barrier = true) const;
 
  private:
-  Tensor wv_;
-  Tensor bv_;
-  Tensor wm_;
-  Tensor bm_;
+  Tensor value_w_;
+  Tensor value_b_;
+  Tensor moves_w_;
+  Tensor moves_b_;
   int hidden_value_ = 0;
   int hidden_moves_ = 0;
   bool wdl_ = true;
@@ -462,7 +463,7 @@ class WinogradResidualBlockLayer {
   std::optional<SeUnitLayer> se_unit_;
 };
 
-// Winograd F(4x4, 3x3) convolution policy head (T74, 5 dispatches total;
+// Winograd F(4x4, 3x3) convolution policy head (5 dispatches total;
 // expects v_buf already filled by the final residual block):
 //   1) batched_gemm36(policy1_w, v_buf -> m_buf)
 //   2) winograd_out_in(policy1_b, act, m_buf -> v_buf)

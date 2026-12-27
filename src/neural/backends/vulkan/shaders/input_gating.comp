@@ -16,7 +16,7 @@
   along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// T1 input gating:  y[n][hw][c] = x[n][hw][c] * mult[hw][c] + add[hw][c]
+// Attention-body input gating:  y[n][hw][c] = x[n][hw][c] * mult[hw][c] + add[hw][c]
 // (fp16 NHWC, fp32 math).
 //
 // Mirrors CUDA applyInputGating / input_gating_kernel

@@ -277,7 +277,7 @@ void ValidateUnusedEmptyLayer(const pblczero::Weights::Layer& layer,
                               const std::string& name) {
   const LayerMeta meta = CheckLayer(layer, name, false);
   if (meta.elements != 0) {
-    throw Exception(Invalid(name, "unexpected tensor for PE_MAP T1"));
+    throw Exception(Invalid(name, "unexpected tensor for PE_MAP attention body"));
   }
 }
 
@@ -333,7 +333,7 @@ void RequireResidualChannels(const std::string& name, uint64_t channels) {
 
 }  // namespace
 
-void ValidateT74Weights(const pblczero::Weights& weights,
+void ValidateConvWeights(const pblczero::Weights& weights,
                         const WeightFormatFlags& flags) {
   if (!weights.encoder().empty()) {
     throw Exception(
@@ -355,7 +355,7 @@ void ValidateT74Weights(const pblczero::Weights& weights,
     throw Exception("Smolgen is not supported by the vulkan backend yet.");
   }
 
-  // Validate raw encodings of fields that T74 does not use so INT8/unknown
+  // Validate raw encodings of fields that conv/classical ResNets do not use so INT8/unknown
   // encodings cannot hitchhike on empty or extra tensors.
   ValidateUnusedLayer(weights.ip_emb_preproc_w(), "ip_emb_preproc_w");
   ValidateUnusedLayer(weights.ip_emb_preproc_b(), "ip_emb_preproc_b");
@@ -499,7 +499,7 @@ void ValidateT74Weights(const pblczero::Weights& weights,
   }
 }
 
-void ValidateT79Weights(const pblczero::Weights& weights,
+void ValidateConvAttentionWeights(const pblczero::Weights& weights,
                         const WeightFormatFlags& flags) {
   if (!weights.encoder().empty()) {
     throw Exception(
@@ -521,7 +521,7 @@ void ValidateT79Weights(const pblczero::Weights& weights,
   if (weights.has_policy1() || weights.has_policy()) {
     throw Exception(
         "Legacy policy convolution is not supported by the vulkan backend "
-        "for T79.");
+        "for attention-policy networks.");
   }
   ValidateUnusedLayer(weights.ip_emb_preproc_w(), "ip_emb_preproc_w");
   ValidateUnusedLayer(weights.ip_emb_preproc_b(), "ip_emb_preproc_b");
@@ -734,7 +734,7 @@ void ValidateT79Weights(const pblczero::Weights& weights,
   }
 }
 
-void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
+void ValidateFoldedConvAttentionWeights(const MultiHeadWeights& weights,
                               const WeightFormatFlags& flags) {
   if (weights.residual.empty()) {
     throw Exception(Invalid("residual", "missing residual tower"));
@@ -921,28 +921,28 @@ void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
   }
 }
 
-void ValidateT1Weights(const pblczero::Weights& weights,
-                       const T1FormatFlags& flags) {
+void ValidateAttentionBodyWeights(const pblczero::Weights& weights,
+                       const AttentionBodyFormatFlags& flags) {
   if (weights.encoder().empty()) {
     throw Exception(Invalid("encoder", "missing attention encoder stack"));
   }
   if (weights.residual().size() != 0) {
     throw Exception(
-        Invalid("residual", "T1 attention body has no residual tower"));
+        Invalid("residual", "Attention body network has no residual tower"));
   }
   if (weights.has_input()) {
-    throw Exception(Invalid("input", "unexpected input conv block for T1"));
+    throw Exception(Invalid("input", "unexpected input conv block for attention body"));
   }
   if (weights.has_policy1() || weights.has_policy()) {
     throw Exception(
-        Invalid("policy", "Legacy policy convolution is not supported for T1"));
+        Invalid("policy", "Legacy policy convolution is not supported for attention body"));
   }
   if (weights.has_value()) {
-    throw Exception(Invalid("value", "unexpected value conv block for T1"));
+    throw Exception(Invalid("value", "unexpected value conv block for attention body"));
   }
   if (weights.has_moves_left()) {
     throw Exception(
-        Invalid("moves_left", "unexpected moves-left conv block for T1"));
+        Invalid("moves_left", "unexpected moves-left conv block for attention body"));
   }
   if (!flags.multihead && weights.has_policy_heads()) {
     throw Exception(
@@ -957,7 +957,7 @@ void ValidateT1Weights(const pblczero::Weights& weights,
         "Policy encoder stack is not supported by the vulkan backend yet.");
   }
   if (weights.has_smolgen_b()) {
-    throw Exception(Invalid("smolgen_b", "unexpected smolgen_b for T1"));
+    throw Exception(Invalid("smolgen_b", "unexpected smolgen_b for attention body"));
   }
 
   const auto require_meta = [](const pblczero::Weights::Layer& layer,
@@ -1368,11 +1368,11 @@ void ValidateT1Weights(const pblczero::Weights& weights,
   (void)depth;
 }
 
-void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
-                             const T1FormatFlags& flags) {
+void ValidateFoldedAttentionBodyWeights(const MultiHeadWeights& weights,
+                             const AttentionBodyFormatFlags& flags) {
   if (!weights.residual.empty()) {
     throw Exception(
-        Invalid("residual", "T1 attention body has no residual tower"));
+        Invalid("residual", "Attention body network has no residual tower"));
   }
   if (weights.encoder.empty()) {
     throw Exception(Invalid("encoder", "missing attention encoder stack"));
@@ -1403,14 +1403,14 @@ void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
       !policy_head.policy.weights.empty() ||
       !policy_head.policy.biases.empty()) {
     throw Exception(
-        Invalid("policy", "legacy policy convolution is not supported for T1"));
+        Invalid("policy", "legacy policy convolution is not supported for attention body"));
   }
   if (!value_head.value.weights.empty() || !value_head.value.biases.empty()) {
-    throw Exception(Invalid("value", "unexpected value conv for T1"));
+    throw Exception(Invalid("value", "unexpected value conv for attention body"));
   }
   if (!weights.moves_left.weights.empty() ||
       !weights.moves_left.biases.empty()) {
-    throw Exception(Invalid("moves_left", "unexpected moves-left conv for T1"));
+    throw Exception(Invalid("moves_left", "unexpected moves-left conv for attention body"));
   }
 
   const bool check_fp16 = !flags.fp32;
@@ -1666,7 +1666,7 @@ void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
   (void)smol_hidden;
 }
 
-void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
+void ValidateFoldedConvWeights(const MultiHeadWeights& weights,
                               const WeightFormatFlags& flags) {
   if (weights.residual.empty()) {
     throw Exception(Invalid("residual", "missing residual tower"));
@@ -2032,14 +2032,14 @@ std::vector<int32_t> BuildAttnPolicyIndex() {
 
 }  // namespace
 
-T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
+ConvWeightBlob PrepareConvWeights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment,
                                 bool transpose_gemm, bool use_winograd,
                                 const WeightFormatFlags& flags) {
-  ValidateFoldedT74Weights(weights, flags);
+  ValidateFoldedConvWeights(weights, flags);
   WeightBuilder builder(max_range, alignment);
-  T74WeightBlob blob;
-  T74WeightTensors& tensors = blob.tensors;
+  ConvWeightBlob blob;
+  ConvWeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
   const bool fp32 = flags.fp32;
@@ -2208,14 +2208,14 @@ T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
   return blob;
 }
 
-T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
+ConvAttentionWeightBlob PrepareConvAttentionWeights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment,
                                 bool transpose_gemm, bool use_winograd,
                                 const WeightFormatFlags& flags) {
-  ValidateFoldedT79Weights(weights, flags);
+  ValidateFoldedConvAttentionWeights(weights, flags);
   WeightBuilder builder(max_range, alignment);
-  T79WeightBlob blob;
-  T79WeightTensors& tensors = blob.tensors;
+  ConvAttentionWeightBlob blob;
+  ConvAttentionWeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at("vanilla");
   const auto& value_head = weights.value_heads.at("winner");
   const bool fp32 = flags.fp32;
@@ -2420,14 +2420,14 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
   return blob;
 }
 
-T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
+AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weights,
                               uint64_t max_range, uint64_t alignment,
                               bool transpose_gemm,
-                              const T1FormatFlags& flags) {
-  ValidateFoldedT1Weights(weights, flags);
+                              const AttentionBodyFormatFlags& flags) {
+  ValidateFoldedAttentionBodyWeights(weights, flags);
   WeightBuilder builder(max_range, alignment);
-  T1WeightBlob blob;
-  T1WeightTensors& tensors = blob.tensors;
+  AttentionBodyWeightBlob blob;
+  AttentionBodyWeightTensors& tensors = blob.tensors;
   const auto& policy_head = weights.policy_heads.at(flags.policy_head);
   const auto& value_head = weights.value_heads.at(flags.value_head);
   const bool fp32 = flags.fp32;

@@ -1100,7 +1100,7 @@ TEST(ValidatorTest, RejectsMalformedAndInt8Layers) {
     weights.mutable_input()->mutable_weights()->set_encoding(
         static_cast<pblczero::Weights::Layer::Encoding>(5));
     try {
-      ValidateT74Weights(weights);
+      ValidateConvWeights(weights);
       FAIL() << "INT8 encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("INT8"), std::string::npos);
@@ -1116,29 +1116,29 @@ TEST(ValidatorTest, RejectsMalformedAndInt8Layers) {
                                    values.size() * sizeof(float)));
     w->mutable_dims()->clear();
     w->add_dims(16);
-    EXPECT_THROW(ValidateT74Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvWeights(weights), Exception);
     values[3] = std::numeric_limits<float>::infinity();
     w->set_params(std::string_view(reinterpret_cast<const char*>(values.data()),
                                    values.size() * sizeof(float)));
-    EXPECT_THROW(ValidateT74Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvWeights(weights), Exception);
   }
   {
     pblczero::Weights weights = MakeMinimalInputWeights();
     pblczero::Weights::Layer* w = weights.mutable_input()->mutable_weights();
     w->set_params(std::string_view("abc", 3));
-    EXPECT_THROW(ValidateT74Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvWeights(weights), Exception);
     w->set_params(std::string_view("abcd", 4));
     w->mutable_dims()->clear();
     w->add_dims(3);
     w->add_dims(3);
-    EXPECT_THROW(ValidateT74Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvWeights(weights), Exception);
     w->mutable_dims()->clear();
     w->add_dims(0);
-    EXPECT_THROW(ValidateT74Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvWeights(weights), Exception);
     w->mutable_dims()->clear();
     w->add_dims(0x80000000u);
     w->add_dims(0x80000000u);
-    EXPECT_THROW(ValidateT74Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvWeights(weights), Exception);
   }
   {
     pblczero::Weights weights = MakeMinimalInputWeights();
@@ -1156,14 +1156,14 @@ TEST(ValidatorTest, RejectsMalformedAndInt8Layers) {
     set_layer(conv->mutable_bn_means(), 128, 0.0f);
     set_layer(conv->mutable_bn_stddivs(), 128, 0.0f);
     try {
-      ValidateT74Weights(weights);
+      ValidateConvWeights(weights);
       FAIL() << "zero bn_stddivs should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("bn_stddivs"), std::string::npos);
     }
     set_layer(conv->mutable_bn_stddivs(), 128, -1.0f);
     try {
-      ValidateT74Weights(weights);
+      ValidateConvWeights(weights);
       FAIL() << "negative bn_stddivs should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("bn_stddivs"), std::string::npos);
@@ -1171,7 +1171,7 @@ TEST(ValidatorTest, RejectsMalformedAndInt8Layers) {
     set_layer(conv->mutable_bn_means(), 128,
               std::numeric_limits<float>::quiet_NaN());
     try {
-      ValidateT74Weights(weights);
+      ValidateConvWeights(weights);
       FAIL() << "NaN bn_means should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos);
@@ -1190,7 +1190,7 @@ TEST(ValidatorTest, RejectsSmuggledFieldsAndAsymmetricBn) {
   const auto expect_validation_error = [](const pblczero::Weights& weights,
                                           const std::string& needle) {
     try {
-      ValidateT74Weights(weights);
+      ValidateConvWeights(weights);
       FAIL() << "Expected rejection: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -1269,11 +1269,11 @@ TEST(ValidatorTest, RejectsPostBnFoldOverflow) {
   SetLayerF32(input->mutable_bn_stddivs(), std::vector<float>(128, 1.0f));
   SetLayerF32(input->mutable_bn_gammas(), std::vector<float>(128, 1.0e30f));
   SetLayerF32(input->mutable_bn_betas(), std::vector<float>(128, 0.0f));
-  EXPECT_NO_THROW(ValidateT74Weights(raw));
+  EXPECT_NO_THROW(ValidateConvWeights(raw));
 
   MultiHeadWeights folded(raw);
   try {
-    ValidateFoldedT74Weights(folded);
+    ValidateFoldedConvWeights(folded);
     FAIL() << "Post-BN-fold overflow should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -1547,7 +1547,7 @@ void RunGenericT74NetworkCheck(const WeightsFile& net,
   }
 }
 
-TEST(GenericT74NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
+TEST(GenericConvNetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
   struct Config {
     int channels;
     int se_hidden;
@@ -1555,11 +1555,11 @@ TEST(GenericT74NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
   const Config configs[] = {{64, 16}, {96, 16}, {96, 72}, {128, 64}};
   for (const Config& cfg : configs) {
     pblczero::Weights raw = MakeGenericT74Weights(cfg.channels, cfg.se_hidden);
-    EXPECT_NO_THROW(ValidateT74Weights(raw));
+    EXPECT_NO_THROW(ValidateConvWeights(raw));
     MultiHeadWeights folded(raw);
-    EXPECT_NO_THROW(ValidateFoldedT74Weights(folded));
-    const T74WeightBlob blob =
-        PrepareT74Weights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
+    EXPECT_NO_THROW(ValidateFoldedConvWeights(folded));
+    const ConvWeightBlob blob =
+        PrepareConvWeights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
     EXPECT_EQ(blob.residual_channels, static_cast<uint32_t>(cfg.channels));
     EXPECT_EQ(blob.se_hidden, static_cast<uint32_t>(cfg.se_hidden));
     EXPECT_EQ(blob.policy_channels, 88u);
@@ -1579,14 +1579,14 @@ TEST(GenericT74NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
 }
 
 std::optional<WeightsFile> LoadTestWeights() {
-  const char* path = std::getenv("VK_TEST_T74_WEIGHTS");
+  const char* path = std::getenv("VK_TEST_CONV_WEIGHTS");
   if (path == nullptr || *path == '\0') return std::nullopt;
   return LoadWeightsFromFile(path);
 }
 
 TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   auto weights = LoadTestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T74_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_CONV_WEIGHTS not set";
   auto expect_bad = [&](const char* key, int value) {
     OptionsDict options;
     options.Set<int>(key, value);
@@ -1679,7 +1679,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
 
 TEST(VulkanNetworkTest, AddInputBoundsAndRecreate) {
   auto weights = LoadTestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T74_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_CONV_WEIGHTS not set";
   OptionsDict options;
   options.Set<int>("max_batch", 4);
   options.Set<int>("min_batch", 1);

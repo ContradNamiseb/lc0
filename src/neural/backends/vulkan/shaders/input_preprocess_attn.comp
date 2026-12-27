@@ -16,7 +16,7 @@
   along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Transformer input preprocessing (T1, INPUT_EMBEDDING_PE_MAP).
+// Transformer input preprocessing (INPUT_EMBEDDING_PE_MAP / PE_DENSE).
 //
 // Builds the NHWC fp16 token tensor [N][64][112 + 64] from the fp32 NCHW planes
 // and the fixed positional-encoding table (kPosEncoding [64][64] fp32:
@@ -26,7 +26,7 @@
 // the scalar kernel there. This kernel handles the 112+64 split branch-free.
 //
 // Runtime parameters: push { uint N; uint OPAD; }  (8 bytes)
-// OPAD must be a multiple of 8; T1 uses 112 + 64 = 176.
+// OPAD must be a multiple of 8; PE_MAP uses 112 + 64 = 176.
 // Grid: x = 64 (square), y = N (batch). Local size 64.
 //
 // Build: glslc --target-env=vulkan1.3 -O -I . -o built/input_preprocess_attn.spv

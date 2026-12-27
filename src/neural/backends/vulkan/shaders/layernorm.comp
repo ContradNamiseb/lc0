@@ -25,7 +25,7 @@
 //
 // Mirrors CUDA layer_norm_kernel (cuda/common_kernels.cu:944-1105):
 //   - encoder LN1/LN2: bias = mha_dense_b / ffn_dense2_b, skip = residual,
-//     ACT = NONE, ALPHA = (2 * num_encoders)^-0.25 (20^-0.25 for T1),
+//     ACT = NONE, ALPHA = (2 * num_encoders)^-0.25 (e.g. 20^-0.25 for 10 blocks),
 //     EPS = 1e-6 (is_pe_dense_embedding_ ? 1e-3 : 1e-6).
 //   - smolgen LN1/LN2: bias = smol_dense1_b / smol_dense2_b, no skip,
 //     ACT = SWISH, ALPHA = 1, EPS = 1e-3, C = 256 then 2048.
@@ -59,7 +59,7 @@ layout(push_constant) uniform PC {
   uint ACT;       // internal activation id (ACT_NONE for encoder LN, ACT_SWISH for smolgen)
   uint HAS_SKIP;  // 1 for encoder LN, 0 for smolgen LN
   uint HAS_BIAS;  // 1 when bias_el is used
-  float EPS;      // 1e-6 (T1 encoder) or 1e-3 (smolgen)
+  float EPS;      // 1e-6 (PE_MAP encoder) or 1e-3 (PE_DENSE / smolgen)
   float ALPHA;    // (2 * num_encoders)^-0.25 or 1.0
 } pc;
 

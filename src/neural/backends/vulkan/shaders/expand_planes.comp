@@ -22,7 +22,7 @@
 // (upstream 33195d50:src/neural/backends/cuda/common_kernels.cu:492-529) and
 // expandPlanes_NHWC (:461-490); DX ExpandPlanes.hlsl:49-130.
 //   LAYOUT 0: fp32 NCHW [N][112][64] -- reference / input_preprocess_attn input
-//   LAYOUT 1: fp16 NHWC [N][64][CPAD] -- direct input of conv3x3_direct (T74)
+//   LAYOUT 1: fp16 NHWC [N][64][CPAD] -- direct input of conv3x3_direct (ResNet)
 // masks: uvec2 per (position, plane) = the 64-bit mask (.x = squares 0..31,
 // .y = 32..63); values: fp32 per (position, plane).
 // LAYOUT 1 conversion fp32->fp16 is round-to-nearest-even, identical to CUDA's
@@ -30,7 +30,7 @@
 //
 // Runtime parameters live in a push-constant block (12 bytes):
 //   push { uint N; uint LAYOUT; uint CPAD; }
-//   CPAD must be a multiple of 2; for the T74 net CPAD=112.
+//   CPAD must be a multiple of 2; standard lc0 input uses CPAD=112.
 // Grid: LAYOUT 0 -> ceil(N*112*64 / (2*256)) = ceil(N*14);
 //       LAYOUT 1 -> ceil(N*64*(CPAD/2) / 256).
 //

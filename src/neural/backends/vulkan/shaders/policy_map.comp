@@ -16,7 +16,7 @@
   along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// (6) Policy map: convolution policy 73x8x8 (T74) or attention policy
+// (6) Policy map: convolution policy 73x8x8 or attention policy
 //     64x64 + 8x24 -> 1858 raw policy logits (fp32).
 //
 // Mirrors CUDA policyMap_kernel
@@ -24,14 +24,14 @@
 // PolicyMap.hlsl:46-62: output[n][idx[e]] = input[n][e], e in [0, USED).
 //
 // Index conventions (host contract):
-//   * convolution policy (T74): the last conv produces 80 channels (73 used, 7
+//   * convolution policy: the last conv produces 80 channels (73 used, 7
 //     zero padding) in NHWC [N][64][80] = N*5120 elements. The host widens
 //     kConvPolicyMap (src/neural/tables/policy_map.h, 73*64 shorts, C-major
 //     c*64+hw) to the 5120-entry HWC-ordered table exactly like CUDA
 //     PolicyMapLayer::LoadWeights (layers.cc:818-890):
 //       idx[hw*80 + c] = c < 73 ? kConvPolicyMap[c*64 + hw] : -1.
 //     With that table the input read is linear: elem = n*USED + e.
-//   * attention policy (T1/T79): input is the 4288-float vector from
+//   * attention policy: input is the 4288-float vector from
 //     policy_attn_qk + promotion_logits; IN_F32=1, USED=4288.
 //   * policy softmax is NOT done here; lc0 hands raw logits to search which
 //     softmaxes over legal moves on the CPU.

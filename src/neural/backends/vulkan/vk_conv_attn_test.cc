@@ -273,7 +273,7 @@ class GpuRunner {
 constexpr uint32_t kDm = 192;
 constexpr uint32_t kPolicyVecSize = 64 * 64 + 8 * 24;
 
-TEST(T79PolicyAttnQkTest, MatchesCpuAtBatches) {
+TEST(ConvAttentionPolicyQkTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     uint64_t rng = 0x79a1ULL + batch;
     const size_t qk_halves = static_cast<size_t>(batch) * 64 * 2 * kDm;
@@ -315,7 +315,7 @@ TEST(T79PolicyAttnQkTest, MatchesCpuAtBatches) {
   }
 }
 
-TEST(T79PromotionLogitsTest, MatchesCpuAtBatches) {
+TEST(ConvAttentionPromotionLogitsTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     uint64_t rng = 0x79b2ULL + batch;
     const size_t qk_halves = static_cast<size_t>(batch) * 64 * 2 * kDm;
@@ -377,7 +377,7 @@ TEST(T79PromotionLogitsTest, MatchesCpuAtBatches) {
   }
 }
 
-TEST(T79KernelInfoTest, MatchesShaderMetadata) {
+TEST(ConvAttentionKernelInfoTest, MatchesShaderMetadata) {
   const ShaderInfo& qk = GetShaderInfo(KernelId::kPolicyAttnQk);
   EXPECT_STREQ(qk.name, "policy_attn_qk");
   EXPECT_EQ(qk.local_size_x, 64u);
@@ -485,11 +485,11 @@ void RunSeUnitBatch(int batch, uint32_t requested_subgroup_size = 0) {
                          .c_str());
 }
 
-TEST(T79SeUnitTest, MatchesCpuAtBatches) {
+TEST(ConvAttentionSeUnitTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) RunSeUnitBatch(batch);
 }
 
-TEST(T79SeUnitTest, ExplicitSubgroupSizes) {
+TEST(ConvAttentionSeUnitTest, ExplicitSubgroupSizes) {
   VulkanContext& context = VulkanContext::Get(0);
   int tested = 0;
   for (uint32_t subgroup_size : {8u, 16u, 32u}) {
@@ -504,7 +504,7 @@ TEST(T79SeUnitTest, ExplicitSubgroupSizes) {
   EXPECT_GT(tested, 0);
 }
 
-TEST(T79Conv3x3DirectTest, MatchesCpuAtBatches) {
+TEST(ConvAttentionConv3x3DirectTest, MatchesCpuAtBatches) {
   const int c = 192;
   for (int batch : {1, 3, 7, 16, 256}) {
     const int tokens = batch * 64;
@@ -578,7 +578,7 @@ TEST(T79Conv3x3DirectTest, MatchesCpuAtBatches) {
   }
 }
 
-TEST(T79GemmF16TiledTest, MatchesSeluPolicyEmbeddingAtBatches) {
+TEST(ConvAttentionGemmF16TiledTest, MatchesSeluPolicyEmbeddingAtBatches) {
   const int c = 192;
   for (int batch : {1, 3, 7, 16, 256}) {
     const int m = batch * 64;
@@ -641,7 +641,7 @@ TEST(T79GemmF16TiledTest, MatchesSeluPolicyEmbeddingAtBatches) {
   }
 }
 
-TEST(T79GemmF16TiledTest, OutputPitchMatchesQkLayout) {
+TEST(ConvAttentionGemmF16TiledTest, OutputPitchMatchesQkLayout) {
   const uint32_t m = 64;
   const uint32_t k = kDm;
   const uint32_t n = kDm;
@@ -729,7 +729,7 @@ TEST(T79GemmF16TiledTest, OutputPitchMatchesQkLayout) {
   }
 }
 
-// ---- T79 validator helpers and tests (no GPU needed) ----
+// ---- ConvAttention validator helpers and tests (no GPU needed) ----
 
 void SetLayerF32(pblczero::Weights::Layer* layer,
                  const std::vector<float>& values) {
@@ -803,29 +803,29 @@ pblczero::Net MakeValidT79FormatNet() {
   return net;
 }
 
-TEST(T79ValidatorTest, AcceptsMinimalWeights) {
+TEST(ConvAttentionValidatorTest, AcceptsMinimalWeights) {
   pblczero::Weights weights = MakeMinimalT79Weights();
-  EXPECT_NO_THROW(ValidateT79Weights(weights));
+  EXPECT_NO_THROW(ValidateConvAttentionWeights(weights));
   MultiHeadWeights folded(weights);
-  EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
+  EXPECT_NO_THROW(ValidateFoldedConvAttentionWeights(folded));
 
   auto* input = weights.mutable_input();
   SetLayerF32(input->mutable_bn_means(), std::vector<float>(192, 0.0f));
   SetLayerF32(input->mutable_bn_stddivs(), std::vector<float>(192, 1.0f));
   SetLayerF32(input->mutable_bn_gammas(), std::vector<float>(192, 1.0f));
   SetLayerF32(input->mutable_bn_betas(), std::vector<float>(192, 0.0f));
-  EXPECT_NO_THROW(ValidateT79Weights(weights));
+  EXPECT_NO_THROW(ValidateConvAttentionWeights(weights));
   MultiHeadWeights folded_bn(weights);
-  EXPECT_NO_THROW(ValidateFoldedT79Weights(folded_bn));
+  EXPECT_NO_THROW(ValidateFoldedConvAttentionWeights(folded_bn));
 }
 
-TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
+TEST(ConvAttentionValidatorTest, RejectsInt8AndMalformedLayers) {
   {
     pblczero::Weights weights = MakeMinimalT79Weights();
     weights.mutable_ip_pol_w()->set_encoding(
         static_cast<pblczero::Weights::Layer::Encoding>(5));
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "INT8 encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("INT8"), std::string::npos)
@@ -837,7 +837,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     weights.mutable_ip_emb_w()->set_encoding(
         static_cast<pblczero::Weights::Layer::Encoding>(5));
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "unused INT8 encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("INT8"), std::string::npos)
@@ -849,7 +849,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     weights.mutable_ip4_pol_w()->set_encoding(
         pblczero::Weights::Layer::UNKNOWN_ENCODING);
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "unknown encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("unsupported layer encoding"),
@@ -864,7 +864,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     values[3] = std::numeric_limits<float>::quiet_NaN();
     SetLayerF32(w, values);
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "NaN layer should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -872,10 +872,10 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     }
     values[3] = std::numeric_limits<float>::infinity();
     SetLayerF32(w, values);
-    EXPECT_THROW(ValidateT79Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvAttentionWeights(weights), Exception);
     w->set_min_val(std::numeric_limits<float>::quiet_NaN());
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "NaN min_val should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite min_val"),
@@ -885,7 +885,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->set_min_val(-1.0f);
     w->set_max_val(std::numeric_limits<float>::infinity());
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "Inf max_val should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite max_val"),
@@ -898,7 +898,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     auto* w = weights.mutable_ip4_pol_w();
     w->set_params(std::string_view("abc", 3));
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "unaligned FLOAT32 params should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("not divisible by element size"),
@@ -910,7 +910,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->add_dims(3);
     w->add_dims(3);
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "dims mismatch should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("dims do not match"),
@@ -920,7 +920,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->mutable_dims()->clear();
     w->add_dims(0);
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "zero dimension should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("zero dimension"), std::string::npos)
@@ -929,10 +929,10 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->mutable_dims()->clear();
     w->add_dims(0x80000000u);
     w->add_dims(0x80000000u);
-    EXPECT_THROW(ValidateT79Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvAttentionWeights(weights), Exception);
     w->Clear();
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "missing required layer should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("missing tensor"), std::string::npos)
@@ -943,8 +943,8 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT79Weights();
     SetConvBlockF32(weights.mutable_input(), 128, 112, 9, 0.01f);
     try {
-      ValidateT79Weights(weights);
-      FAIL() << "T79 C=128 should be rejected";
+      ValidateConvAttentionWeights(weights);
+      FAIL() << "ConvAttention C=128 should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("residual[0].conv1.weights"),
                 std::string::npos)
@@ -955,14 +955,14 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT79Weights();
     SetConvBlockF32(weights.mutable_residual(0)->mutable_conv1(), 128, 192, 9,
                     0.01f);
-    EXPECT_THROW(ValidateT79Weights(weights), Exception);
+    EXPECT_THROW(ValidateConvAttentionWeights(weights), Exception);
   }
   {
     pblczero::Weights weights = MakeMinimalT79Weights();
     SetConvBlockF32(weights.mutable_value(), 16, 192, 1, 0.01f);
     try {
-      ValidateT79Weights(weights);
-      FAIL() << "T79 value channels 16 should be rejected";
+      ValidateConvAttentionWeights(weights);
+      FAIL() << "ConvAttention value channels 16 should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("ip1_val_w"), std::string::npos)
           << e.what();
@@ -972,8 +972,8 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT79Weights();
     SetConvBlockF32(weights.mutable_moves_left(), 4, 192, 1, 0.01f);
     try {
-      ValidateT79Weights(weights);
-      FAIL() << "T79 moves-left channels 4 should be rejected";
+      ValidateConvAttentionWeights(weights);
+      FAIL() << "ConvAttention moves-left channels 4 should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("moves_left"), std::string::npos)
           << e.what();
@@ -983,8 +983,8 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT79Weights();
     SetLayerF32(weights.mutable_ip_pol_b(), std::vector<float>(128, 0.0f));
     try {
-      ValidateT79Weights(weights);
-      FAIL() << "T79 DM=128 should be rejected";
+      ValidateConvAttentionWeights(weights);
+      FAIL() << "ConvAttention d_model=128 should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("ip_pol_w"), std::string::npos)
           << e.what();
@@ -995,8 +995,8 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     SetLayerF32(weights.mutable_residual(0)->mutable_se()->mutable_b1(),
                 std::vector<float>(16, 0.0f));
     try {
-      ValidateT79Weights(weights);
-      FAIL() << "T79 SEK=16 should be rejected";
+      ValidateConvAttentionWeights(weights);
+      FAIL() << "ConvAttention se_hidden=16 should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("SE hidden size"), std::string::npos)
           << e.what();
@@ -1006,7 +1006,7 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT79Weights();
     weights.mutable_residual()->clear();
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "empty residual tower should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("missing residual tower"),
@@ -1016,11 +1016,11 @@ TEST(T79ValidatorTest, RejectsInt8AndMalformedLayers) {
   }
 }
 
-TEST(T79ValidatorTest, RejectsSmuggledFieldsAndAsymmetricBn) {
+TEST(ConvAttentionValidatorTest, RejectsSmuggledFieldsAndAsymmetricBn) {
   const auto expect_rejection = [](const pblczero::Weights& weights,
                                    const std::string& needle) {
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "Expected rejection: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -1128,7 +1128,7 @@ TEST(T79ValidatorTest, RejectsSmuggledFieldsAndAsymmetricBn) {
   }
 }
 
-TEST(T79ValidatorTest, RejectsPostBnFoldOverflow) {
+TEST(ConvAttentionValidatorTest, RejectsPostBnFoldOverflow) {
   {
     pblczero::Weights raw = MakeMinimalT79Weights();
     auto* input = raw.mutable_input();
@@ -1138,10 +1138,10 @@ TEST(T79ValidatorTest, RejectsPostBnFoldOverflow) {
     SetLayerF32(input->mutable_bn_stddivs(), std::vector<float>(192, 1.0f));
     SetLayerF32(input->mutable_bn_gammas(), std::vector<float>(192, 1.0e30f));
     SetLayerF32(input->mutable_bn_betas(), std::vector<float>(192, 0.0f));
-    EXPECT_NO_THROW(ValidateT79Weights(raw));
+    EXPECT_NO_THROW(ValidateConvAttentionWeights(raw));
     MultiHeadWeights folded(raw);
     try {
-      ValidateFoldedT79Weights(folded);
+      ValidateFoldedConvAttentionWeights(folded);
       FAIL() << "Post-BN-fold non-finite weights should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -1165,10 +1165,10 @@ TEST(T79ValidatorTest, RejectsPostBnFoldOverflow) {
     pblczero::Weights raw = MakeMinimalT79Weights();
     SetLayerF32(raw.mutable_input()->mutable_weights(),
                 std::vector<float>(192 * 112 * 9, 1.0e30f));
-    EXPECT_NO_THROW(ValidateT79Weights(raw));
+    EXPECT_NO_THROW(ValidateConvAttentionWeights(raw));
     MultiHeadWeights folded(raw);
     try {
-      ValidateFoldedT79Weights(folded);
+      ValidateFoldedConvAttentionWeights(folded);
       FAIL() << "Out-of-FP16-range folded weights should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("exceeds FP16 range"),
@@ -1178,7 +1178,7 @@ TEST(T79ValidatorTest, RejectsPostBnFoldOverflow) {
   }
 }
 
-TEST(T79FormatTest, RejectsAttentionWithReluActivation) {
+TEST(ConvAttentionFormatTest, RejectsAttentionWithReluActivation) {
   WeightsFile net = MakeValidT79FormatNet();
   *net.mutable_weights() = MakeMinimalT79Weights();
   net.mutable_format()->mutable_network_format()->set_default_activation(
@@ -1333,7 +1333,7 @@ void AddT79PolicyEncoder(pblczero::Weights* weights, int policy_embedding,
   }
 }
 
-TEST(GenericT79NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
+TEST(GenericConvAttentionNetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
   struct Config {
     int channels;
     int se_hidden;
@@ -1341,11 +1341,11 @@ TEST(GenericT79NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
   const Config configs[] = {{64, 16}, {160, 24}, {192, 40}};
   for (const Config& cfg : configs) {
     pblczero::Weights raw = MakeGenericT79Weights(cfg.channels, cfg.se_hidden);
-    EXPECT_NO_THROW(ValidateT79Weights(raw));
+    EXPECT_NO_THROW(ValidateConvAttentionWeights(raw));
     MultiHeadWeights folded(raw);
-    EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
-    const T79WeightBlob blob =
-        PrepareT79Weights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
+    EXPECT_NO_THROW(ValidateFoldedConvAttentionWeights(folded));
+    const ConvAttentionWeightBlob blob =
+        PrepareConvAttentionWeights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
     EXPECT_EQ(blob.residual_channels, static_cast<uint32_t>(cfg.channels));
     EXPECT_EQ(blob.se_hidden, static_cast<uint32_t>(cfg.se_hidden));
     EXPECT_EQ(blob.policy_embedding_channels, 72u);
@@ -1394,14 +1394,14 @@ TEST(GenericT79NetworkTest, NonDefaultAndFusedDimensionsComputeFinite) {
   }
 }
 
-TEST(GenericT79NetworkTest, PoliciesWithPolicyEncodersValidatePackAndRun) {
+TEST(GenericConvAttentionNetworkTest, PoliciesWithPolicyEncodersValidatePackAndRun) {
   pblczero::Weights raw = MakeGenericT79Weights(64, 16);
   AddT79PolicyEncoder(&raw, 72, 2, 256, 64, 2);
-  EXPECT_NO_THROW(ValidateT79Weights(raw));
+  EXPECT_NO_THROW(ValidateConvAttentionWeights(raw));
   MultiHeadWeights folded(raw);
-  EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
-  const T79WeightBlob blob =
-      PrepareT79Weights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
+  EXPECT_NO_THROW(ValidateFoldedConvAttentionWeights(folded));
+  const ConvAttentionWeightBlob blob =
+      PrepareConvAttentionWeights(folded, (uint64_t{1} << 30) - 64, 64, true, true);
   EXPECT_EQ(blob.policy_embedding_channels, 72u);
   EXPECT_EQ(blob.policy_d_model, 48u);
   EXPECT_EQ(blob.policy_encoder_heads, 2u);
@@ -1444,11 +1444,11 @@ TEST(GenericT79NetworkTest, PoliciesWithPolicyEncodersValidatePackAndRun) {
   }
 }
 
-TEST(T79PolicyEncoderValidatorTest, RejectsMalformedPolicyEncoderFields) {
+TEST(ConvAttentionPolicyEncoderValidatorTest, RejectsMalformedPolicyEncoderFields) {
   const auto expect_raw_reject = [](const pblczero::Weights& weights,
                                     const std::string& needle) {
     try {
-      ValidateT79Weights(weights);
+      ValidateConvAttentionWeights(weights);
       FAIL() << "Expected rejection: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -1484,9 +1484,9 @@ TEST(T79PolicyEncoderValidatorTest, RejectsMalformedPolicyEncoderFields) {
     pblczero::Weights raw = MakeGenericT79Weights(64, 16);
     AddT79PolicyEncoder(&raw, 72, 2, 256, 64);
     MultiHeadWeights folded(raw);
-    EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
+    EXPECT_NO_THROW(ValidateFoldedConvAttentionWeights(folded));
     folded.policy_heads.at("vanilla").pol_encoder[0].mha.has_smolgen = true;
-    EXPECT_THROW(ValidateFoldedT79Weights(folded), Exception);
+    EXPECT_THROW(ValidateFoldedConvAttentionWeights(folded), Exception);
   }
   {
     pblczero::Weights raw = MakeGenericT79Weights(64, 16);
@@ -1494,39 +1494,39 @@ TEST(T79PolicyEncoderValidatorTest, RejectsMalformedPolicyEncoderFields) {
     SetT79LayerPattern(raw.mutable_pol_encoder(0)->mutable_mha()->mutable_q_b(),
                        504, 0x7d99ULL, 0.02f);
     const MultiHeadWeights folded(raw);
-    EXPECT_THROW(ValidateFoldedT79Weights(folded), Exception);
+    EXPECT_THROW(ValidateFoldedConvAttentionWeights(folded), Exception);
   }
 }
 
 std::optional<WeightsFile> LoadT79TestWeights() {
-  const char* path = std::getenv("VK_TEST_T79_WEIGHTS");
+  const char* path = std::getenv("VK_TEST_CONV_ATTN_WEIGHTS");
   if (path == nullptr || *path == '\0') return std::nullopt;
   return LoadWeightsFromFile(path);
 }
 
-TEST(T79NetworkTest, RealWeightsValidate) {
+TEST(ConvAttentionNetworkTest, RealWeightsValidate) {
   auto weights = LoadT79TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T79_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_CONV_ATTN_WEIGHTS not set";
   EXPECT_EQ(weights->format().network_format().policy(),
             pblczero::NetworkFormat::POLICY_ATTENTION);
   EXPECT_EQ(weights->format().network_format().default_activation(),
             pblczero::NetworkFormat::DEFAULT_ACTIVATION_MISH);
-  EXPECT_NO_THROW(ValidateT79Weights(weights->weights()));
+  EXPECT_NO_THROW(ValidateConvAttentionWeights(weights->weights()));
   MultiHeadWeights folded(weights->weights());
-  EXPECT_NO_THROW(ValidateFoldedT79Weights(folded));
+  EXPECT_NO_THROW(ValidateFoldedConvAttentionWeights(folded));
 }
 
-TEST(T79NetworkTest, ForkInt8Rejected) {
-  const char* path = std::getenv("VK_TEST_T79_FORK_INT8_WEIGHTS");
+TEST(ConvAttentionNetworkTest, ForkInt8Rejected) {
+  const char* path = std::getenv("VK_TEST_CONV_ATTN_FORK_INT8_WEIGHTS");
   if (path == nullptr || *path == '\0') {
-    GTEST_SKIP() << "VK_TEST_T79_FORK_INT8_WEIGHTS not set";
+    GTEST_SKIP() << "VK_TEST_CONV_ATTN_FORK_INT8_WEIGHTS not set";
   }
   const WeightsFile weights = LoadWeightsFromFile(path);
   EXPECT_EQ(weights.format().network_format().policy(),
             pblczero::NetworkFormat::POLICY_ATTENTION);
   bool raw_rejected = false;
   try {
-    ValidateT79Weights(weights.weights());
+    ValidateConvAttentionWeights(weights.weights());
   } catch (const Exception& e) {
     raw_rejected = true;
     EXPECT_NE(std::string(e.what()).find(
@@ -1538,12 +1538,12 @@ TEST(T79NetworkTest, ForkInt8Rejected) {
         << e.what();
   }
   EXPECT_TRUE(raw_rejected)
-      << "Fork T79 INT8 weights were not rejected by ValidateT79Weights";
+      << "Fork ConvAttention INT8 weights were not rejected by ValidateConvAttentionWeights";
   OptionsDict options;
   options.Set<int>("gpu", 999);
   try {
     MakeVulkanNetworkFp16(std::optional<WeightsFile>(weights), options);
-    FAIL() << "Fork INT8 T79 net should be rejected";
+    FAIL() << "Fork INT8 ConvAttention net should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find(
                   "INT8 weight encoding is not supported by the vulkan "
@@ -1555,7 +1555,7 @@ TEST(T79NetworkTest, ForkInt8Rejected) {
   }
 }
 
-TEST(T79NetworkTest, SyntheticMinimalComputeFinite) {
+TEST(ConvAttentionNetworkTest, SyntheticMinimalComputeFinite) {
   WeightsFile net = MakeValidT79FormatNet();
   *net.mutable_weights() = MakeMinimalT79Weights();
   OptionsDict options;
@@ -1588,9 +1588,9 @@ TEST(T79NetworkTest, SyntheticMinimalComputeFinite) {
   }
 }
 
-TEST(T79NetworkTest, OptionsRejectedAndAllRead) {
+TEST(ConvAttentionNetworkTest, OptionsRejectedAndAllRead) {
   auto weights = LoadT79TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T79_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_CONV_ATTN_WEIGHTS not set";
   auto expect_bad = [&](const char* key, int value, const char* needle) {
     OptionsDict options;
     options.Set<int>(key, value);
@@ -1713,9 +1713,9 @@ TEST(T79NetworkTest, OptionsRejectedAndAllRead) {
   }
 }
 
-TEST(T79NetworkTest, AddInputBoundsAndComputeFinite) {
+TEST(ConvAttentionNetworkTest, AddInputBoundsAndComputeFinite) {
   auto weights = LoadT79TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T79_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_CONV_ATTN_WEIGHTS not set";
   OptionsDict options;
   options.Set<int>("max_batch", 4);
   options.Set<int>("min_batch", 1);

@@ -41,7 +41,7 @@ struct WeightFormatFlags {
   bool fp32 = false;
 };
 
-struct T1FormatFlags {
+struct AttentionBodyFormatFlags {
   bool pe_dense = false;
   bool multihead = false;
   bool wdl = true;
@@ -56,18 +56,18 @@ struct T1FormatFlags {
 // unknown encodings, malformed dims/sizes, NaN/Inf weights/biases/scales,
 // zero/negative BN stddivs, and shapes incompatible with the requested network
 // family. Throws lczero::Exception with a specific message.
-void ValidateT74Weights(const pblczero::Weights& weights,
+void ValidateConvWeights(const pblczero::Weights& weights,
                         const WeightFormatFlags& flags = {});
-void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
+void ValidateFoldedConvWeights(const MultiHeadWeights& weights,
                               const WeightFormatFlags& flags = {});
-void ValidateT79Weights(const pblczero::Weights& weights,
+void ValidateConvAttentionWeights(const pblczero::Weights& weights,
                         const WeightFormatFlags& flags = {});
-void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
+void ValidateFoldedConvAttentionWeights(const MultiHeadWeights& weights,
                               const WeightFormatFlags& flags = {});
-void ValidateT1Weights(const pblczero::Weights& weights,
-                       const T1FormatFlags& flags = {});
-void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
-                             const T1FormatFlags& flags = {});
+void ValidateAttentionBodyWeights(const pblczero::Weights& weights,
+                       const AttentionBodyFormatFlags& flags = {});
+void ValidateFoldedAttentionBodyWeights(const MultiHeadWeights& weights,
+                             const AttentionBodyFormatFlags& flags = {});
 void ValidateExpectedElements(const std::string& name, int64_t got,
                               int64_t expected);
 
@@ -84,7 +84,7 @@ struct ResidualWeightTensors {
   bool has_se = true;
 };
 
-struct T74WeightTensors {
+struct ConvWeightTensors {
   Tensor input_w;
   Tensor input_b;
   std::vector<ResidualWeightTensors> residual;
@@ -109,8 +109,8 @@ struct T74WeightTensors {
   Tensor ip2_mov_b;
 };
 
-struct T74WeightBlob {
-  T74WeightTensors tensors;
+struct ConvWeightBlob {
+  ConvWeightTensors tensors;
   std::vector<std::byte> bytes;
   uint64_t bytes_used = 0;
   uint32_t policy_channels = 0;
@@ -138,7 +138,7 @@ struct PolicyEncoderWeightTensors {
   Tensor ln2_beta;
 };
 
-struct T79WeightTensors {
+struct ConvAttentionWeightTensors {
   Tensor input_w;
   Tensor input_b;
   std::vector<ResidualWeightTensors> residual;
@@ -167,8 +167,8 @@ struct T79WeightTensors {
   Tensor ip2_mov_b;
 };
 
-struct T79WeightBlob {
-  T79WeightTensors tensors;
+struct ConvAttentionWeightBlob {
+  ConvAttentionWeightTensors tensors;
   std::vector<std::byte> bytes;
   uint64_t bytes_used = 0;
   uint32_t residual_channels = 0;
@@ -213,7 +213,7 @@ struct EncoderWeightTensors {
   SmolgenWeightTensors smolgen;
 };
 
-struct T1WeightTensors {
+struct AttentionBodyWeightTensors {
   Tensor ip_emb_preproc_w;
   Tensor ip_emb_preproc_b;
   Tensor ip_emb_w;
@@ -256,8 +256,8 @@ struct T1WeightTensors {
   Tensor ip2_mov_b;
 };
 
-struct T1WeightBlob {
-  T1WeightTensors tensors;
+struct AttentionBodyWeightBlob {
+  AttentionBodyWeightTensors tensors;
   std::vector<std::byte> bytes;
   uint64_t bytes_used = 0;
   uint32_t preproc_channels = 64;
@@ -283,24 +283,24 @@ struct T1WeightBlob {
   uint32_t hidden_moves_channels = 0;
 };
 
-// Repacks/repairs the T74 weights into fp16 packed words and fp32 biases,
+// Repacks/repairs convolutional ResNet weights into fp16 packed words and fp32 biases,
 // assigning 64-byte-aligned offsets through a BumpAllocator whose max_range is
 // capped at max_range (strictly < 1 GiB). bytes_used == blob.bytes.size() <=
 // max_range.
-T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
+ConvWeightBlob PrepareConvWeights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64,
                                 bool transpose_gemm = false,
                                 bool use_winograd = false,
                                 const WeightFormatFlags& flags = {});
-T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
+ConvAttentionWeightBlob PrepareConvAttentionWeights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64,
                                 bool transpose_gemm = false,
                                 bool use_winograd = false,
                                 const WeightFormatFlags& flags = {});
-T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
+AttentionBodyWeightBlob PrepareAttentionBodyWeights(const MultiHeadWeights& weights,
                               uint64_t max_range, uint64_t alignment = 64,
                               bool transpose_gemm = false,
-                              const T1FormatFlags& flags = {});
+                              const AttentionBodyFormatFlags& flags = {});
 
 }  // namespace vulkan_backend
 }  // namespace lczero

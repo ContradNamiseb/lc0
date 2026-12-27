@@ -18,7 +18,7 @@
 
 // Winograd F(4x4, 3x3) Output Transform + Bias + fused Global Average Pool.
 //
-// Used for non-128/192 residual blocks (e.g. T78 C=512) to eliminate the SE
+// Used for non-128/192 residual blocks (e.g. wide C=512 ResNets) to eliminate the SE
 // unit's full [NB][64][C] DRAM read for GAP: writes NHWC conv2 output to Y
 // and writes the FP32 channel mean [NB][C] to Gap in one pass.
 //

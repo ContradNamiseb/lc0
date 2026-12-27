@@ -21,7 +21,7 @@
 //
 // Mirrors CUDA AttentionPolicyHead::Eval QK^T GEMM
 // (upstream 33195d50:src/neural/backends/cuda/layers.cc:2137-2155): a single-head 64x64
-// attention over the policy d_model (256 for T1, 192 for T79), scale = 1/sqrt(d_model).
+// attention over the policy d_model (e.g. 192 or 256), scale = 1/sqrt(d_model).
 // There is NO softmax here: AttentionPolicyHead outputs raw logits [N][64][64] + promotion
 // logits [N][8][24] (layers.cc:2147-2163) and PolicyMapLayer maps them to 1858 moves; the
 // search softmaxes legal moves on the CPU. No mask (see attn_qk_softmax.comp note).
@@ -42,7 +42,7 @@
 layout(local_size_x = 64) in;
 layout(push_constant) uniform PC {
   uint NB;
-  uint DM;        // policy d_model (256 for T1, 192 for T79)
+  uint DM;        // policy d_model (e.g. 192 or 256)
   float SCALE;    // 1 / sqrt(DM)
 } pc;
 

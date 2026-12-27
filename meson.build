@@ -1292,47 +1292,47 @@ if get_option('gtest')
       ), args: '--gtest_output=xml:vk_common_test.xml', timeout: 90,
       suite: 'vulkan')
 
-    vk_t74_test_deps = [gtest, vulkan_header_dep]
+    vk_network_test_deps = [gtest, vulkan_header_dep]
     if host_machine.system() != 'windows'
-      vk_t74_test_deps += vulkan_dl_dep
+      vk_network_test_deps += vulkan_dl_dep
     endif
-    test('VkT74',
-      executable('vk_t74_test',
-                 'src/neural/backends/vulkan/vk_t74_test.cc',
+    test('VkConv',
+      executable('vk_conv_test',
+                 'src/neural/backends/vulkan/vk_conv_test.cc',
                  'src/neural/network_legacy.cc',
                  'src/utils/weights_adapter.cc',
                  common_files,
                  vulkan_backend_files,
                  vulkan_shader_headers,
         include_directories: includes,
-        dependencies: deps + vk_t74_test_deps
-      ), args: '--gtest_output=xml:vk_t74_test.xml', timeout: 600,
+        dependencies: deps + vk_network_test_deps
+      ), args: '--gtest_output=xml:vk_conv_test.xml', timeout: 600,
       suite: 'vulkan')
 
-    test('VkT79',
-      executable('vk_t79_test',
-                 'src/neural/backends/vulkan/vk_t79_test.cc',
+    test('VkConvAttention',
+      executable('vk_conv_attn_test',
+                 'src/neural/backends/vulkan/vk_conv_attn_test.cc',
                  'src/neural/network_legacy.cc',
                  'src/utils/weights_adapter.cc',
                  common_files,
                  vulkan_backend_files,
                  vulkan_shader_headers,
         include_directories: includes,
-        dependencies: deps + vk_t74_test_deps
-      ), args: '--gtest_output=xml:vk_t79_test.xml', timeout: 600,
+        dependencies: deps + vk_network_test_deps
+      ), args: '--gtest_output=xml:vk_conv_attn_test.xml', timeout: 600,
       suite: 'vulkan')
 
-    test('VkT1',
-      executable('vk_t1_test',
-                 'src/neural/backends/vulkan/vk_t1_test.cc',
+    test('VkAttentionBody',
+      executable('vk_attention_body_test',
+                 'src/neural/backends/vulkan/vk_attention_body_test.cc',
                  'src/neural/network_legacy.cc',
                  'src/utils/weights_adapter.cc',
                  common_files,
                  vulkan_backend_files,
                  vulkan_shader_headers,
         include_directories: includes,
-        dependencies: deps + vk_t74_test_deps
-      ), args: '--gtest_output=xml:vk_t1_test.xml', timeout: 600,
+        dependencies: deps + vk_network_test_deps
+      ), args: '--gtest_output=xml:vk_attention_body_test.xml', timeout: 600,
       suite: 'vulkan')
   endif
 endif

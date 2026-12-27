@@ -26,8 +26,8 @@
 // 64-bit uvec2 C stores:
 //   - BM=64, BN=64, BK=32, TM=4, TN=4, local_size_x=256 (8192 B SLM):
 //       * 48 GRFs/thread at SG=16 (half the pressure of TM=8x4 -> higher EU
-//         occupancy across T74/T79/T78/T1)
-//       * FLUSH16=0: single fp32 flush per 32 K-steps (T1/general/large-K)
+//         occupancy across ResNet and transformer nets)
+//       * FLUSH16=0: single fp32 flush per 32 K-steps (transformer/general/large-K)
 //       * FLUSH16=1: fp32 flush every 16 K-steps (Winograd F(4x4) precision)
 //   - BM=16, BN=64, BK=32, TM=4, TN=4, local_size_x=64 (5120 B SLM): small M.
 #version 450

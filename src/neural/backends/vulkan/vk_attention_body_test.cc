@@ -229,24 +229,24 @@ void ExpectCloseVectors(const std::vector<float>& actual,
 
 void DumpBytesIfRequested(const std::string& name, const void* data,
                           size_t bytes) {
-  const char* dir = std::getenv("VK_T1_DUMP_DIR");
+  const char* dir = std::getenv("VK_ATTENTION_BODY_DUMP_DIR");
   if (dir == nullptr || *dir == '\0') return;
   if (name.empty() || name.find('/') != std::string::npos ||
       name.find('\\') != std::string::npos ||
       name.find("..") != std::string::npos) {
-    ADD_FAILURE() << "invalid VK_T1_DUMP_DIR tensor name: " << name;
+    ADD_FAILURE() << "invalid VK_ATTENTION_BODY_DUMP_DIR tensor name: " << name;
     return;
   }
   const std::string path = std::string(dir) + "/" + name + ".bin";
   std::ofstream file(path, std::ios::binary);
   if (!file) {
-    ADD_FAILURE() << "cannot open VK_T1_DUMP_DIR file: " << path;
+    ADD_FAILURE() << "cannot open VK_ATTENTION_BODY_DUMP_DIR file: " << path;
     return;
   }
   file.write(static_cast<const char*>(data),
              static_cast<std::streamsize>(bytes));
   if (!file) {
-    ADD_FAILURE() << "failed writing VK_T1_DUMP_DIR file: " << path;
+    ADD_FAILURE() << "failed writing VK_ATTENTION_BODY_DUMP_DIR file: " << path;
   }
 }
 
@@ -321,7 +321,7 @@ class GpuRunner {
 
 // ---- Kernel metadata ----
 
-TEST(T1KernelInfoTest, MatchesShaderMetadata) {
+TEST(AttentionBodyKernelInfoTest, MatchesShaderMetadata) {
   const ShaderInfo& pre = GetShaderInfo(KernelId::kInputPreprocessAttn);
   EXPECT_STREQ(pre.name, "input_preprocess_attn");
   EXPECT_EQ(pre.local_size_x, 64u);
@@ -368,7 +368,7 @@ TEST(T1KernelInfoTest, MatchesShaderMetadata) {
 
 // ---- GPU unit tests ----
 
-TEST(T1InputPreprocessAttnTest, MatchesCpuAtBatches) {
+TEST(AttentionBodyInputPreprocessTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     uint64_t rng = 0x1a01ULL + batch;
     const size_t plane_count = static_cast<size_t>(batch) * 112 * 64;
@@ -467,7 +467,7 @@ void RunInputGatingBatch(int batch, bool in_place) {
                          .c_str());
 }
 
-TEST(T1InputGatingTest, MatchesCpuAtBatches) {
+TEST(AttentionBodyInputGatingTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) RunInputGatingBatch(batch, false);
   for (int batch : {1, 3, 16}) RunInputGatingBatch(batch, true);
 }
@@ -594,7 +594,7 @@ void RunLayernormTest(const LayernormParams& p, uint64_t rng_base,
                          .c_str());
 }
 
-TEST(T1LayernormTest, MatchesCpuAtBatches) {
+TEST(AttentionBodyLayernormTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     const uint32_t rows = static_cast<uint32_t>(batch * 64);
     LayernormParams encoder{rows,
@@ -637,7 +637,7 @@ TEST(T1LayernormTest, MatchesCpuAtBatches) {
   EXPECT_GT(tested, 0u);
 }
 
-TEST(T1LayernormTest, VarianceInfGuardKeepsOutputFinite) {
+TEST(AttentionBodyLayernormTest, VarianceInfGuardKeepsOutputFinite) {
   const uint32_t rows = 1;
   const uint32_t c = 256;
   std::vector<uint16_t> x_h(c, 0);
@@ -759,7 +759,7 @@ void RunAttnQkSoftmaxBatch(int batch, bool with_bias, uint32_t requested_sg = 0,
                          .c_str());
 }
 
-TEST(T1AttnQkSoftmaxTest, MatchesCpuAtBatches) {
+TEST(AttentionBodyAttnQkSoftmaxTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     RunAttnQkSoftmaxBatch(batch, true);
   }
@@ -767,13 +767,13 @@ TEST(T1AttnQkSoftmaxTest, MatchesCpuAtBatches) {
   RunAttnQkSoftmaxBatch(3, false);
 }
 
-TEST(T1AttnQkSoftmaxTest, DepthAboveSixtyFourMatchesCpu) {
+TEST(AttentionBodyAttnQkSoftmaxTest, DepthAboveSixtyFourMatchesCpu) {
   RunAttnQkSoftmaxBatch(1, true, 0, 2, 256);
   RunAttnQkSoftmaxBatch(1, true, 0, 2, 72);
   RunAttnQkSoftmaxBatch(1, false, 0, 2, 72);
 }
 
-TEST(T1AttnQkSoftmaxTest, ExplicitSubgroupSizes) {
+TEST(AttentionBodyAttnQkSoftmaxTest, ExplicitSubgroupSizes) {
   VulkanContext& context = VulkanContext::Get(0);
   int tested = 0;
   for (uint32_t sg : {8u, 16u, 32u}) {
@@ -788,7 +788,7 @@ TEST(T1AttnQkSoftmaxTest, ExplicitSubgroupSizes) {
   EXPECT_GT(tested, 0);
 }
 
-TEST(T1AttnQkSoftmaxTest, NanLogitBecomesMaskedEntry) {
+TEST(AttentionBodyAttnQkSoftmaxTest, NanLogitBecomesMaskedEntry) {
   const uint32_t heads = 8;
   const uint32_t depth = 32;
   const uint32_t hd = heads * depth;
@@ -887,13 +887,13 @@ void RunAttnAvBatch(int batch, uint32_t heads, uint32_t depth) {
                          .c_str());
 }
 
-TEST(T1AttnAvTest, MatchesCpuAtBatches) {
+TEST(AttentionBodyAttnAvTest, MatchesCpuAtBatches) {
   for (int batch : {1, 3, 7, 16, 256}) {
     RunAttnAvBatch(batch, 8, 32);
   }
 }
 
-TEST(T1AttnAvTest, DepthAboveSixtyFourMatchesCpu) {
+TEST(AttentionBodyAttnAvTest, DepthAboveSixtyFourMatchesCpu) {
   RunAttnAvBatch(1, 2, 256);
   RunAttnAvBatch(1, 2, 72);
 }
@@ -934,7 +934,7 @@ void RunSoftmax64Rows(int rows, uint32_t requested_sg, uint64_t rng_base) {
                          .c_str());
 }
 
-TEST(T1Softmax64Test, MatchesCpuAtRows) {
+TEST(AttentionBodySoftmax64Test, MatchesCpuAtRows) {
   for (int rows : {1, 3, 7, 16, 256}) {
     RunSoftmax64Rows(rows, 0, 0x1a0aULL + rows);
   }
@@ -977,7 +977,7 @@ std::vector<float> MatmulCpu(const std::vector<float>& a,
   return out;
 }
 
-TEST(T1SmolgenChainTest, MatchesCpuAtBatches) {
+TEST(AttentionBodySmolgenChainTest, MatchesCpuAtBatches) {
   constexpr int embedding_channels = 256;
   constexpr int compress_channels = 32;
   constexpr int hidden_channels = 256;
@@ -1159,7 +1159,7 @@ struct EncoderWeightsHost {
   std::vector<float> ln2_b;
 };
 
-TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
+TEST(AttentionBodyEncoderBlockTest, MatchesCpuAtBatch1) {
   constexpr int batch = 1;
   constexpr int tokens = batch * 64;
   constexpr int channels = 256;
@@ -1422,7 +1422,7 @@ TEST(T1EncoderBlockTest, MatchesCpuAtBatch1) {
   ExpectCloseVectors(out, expected, 2.5e-2f, 1.5e-2f, "encoder block");
 }
 
-// ---- T1 validator and network tests ----
+// ---- AttentionBody validator and network tests ----
 
 void SetLayerF32(pblczero::Weights::Layer* layer,
                  const std::vector<float>& values) {
@@ -1664,14 +1664,14 @@ pblczero::Weights MakeGenericT1Weights(int depth) {
   return weights;
 }
 
-TEST(GenericT1NetworkTest, NonDefaultDimensionsComputeFinite) {
+TEST(GenericAttentionBodyNetworkTest, NonDefaultDimensionsComputeFinite) {
   for (int depth : {16, 32, 64, 128}) {
     pblczero::Weights raw = MakeGenericT1Weights(depth);
-    EXPECT_NO_THROW(ValidateT1Weights(raw));
+    EXPECT_NO_THROW(ValidateAttentionBodyWeights(raw));
     MultiHeadWeights folded(raw);
-    EXPECT_NO_THROW(ValidateFoldedT1Weights(folded));
-    const T1WeightBlob blob =
-        PrepareT1Weights(folded, (uint64_t{1} << 30) - 64, 64, true);
+    EXPECT_NO_THROW(ValidateFoldedAttentionBodyWeights(folded));
+    const AttentionBodyWeightBlob blob =
+        PrepareAttentionBodyWeights(folded, (uint64_t{1} << 30) - 64, 64, true);
     EXPECT_EQ(blob.embedding_channels, 96u);
     EXPECT_EQ(blob.encoder_heads, 4u);
     EXPECT_EQ(blob.encoder_depth, static_cast<uint32_t>(depth));
@@ -1726,7 +1726,7 @@ TEST(GenericT1NetworkTest, NonDefaultDimensionsComputeFinite) {
   }
 }
 
-TEST(T1LayerValidationTest, RejectsInvalidLayerArguments) {
+TEST(AttentionBodyLayerValidationTest, RejectsInvalidLayerArguments) {
   const Tensor dummy{0, 4096};
   EXPECT_THROW(InputPreprocessAttnLayer(160), Exception);
   EXPECT_THROW(InputGatingLayer(250), Exception);
@@ -1748,20 +1748,20 @@ TEST(T1LayerValidationTest, RejectsInvalidLayerArguments) {
   EXPECT_THROW(GemmLayer(dummy, dummy, 250, 256, ACTIVATION_NONE), Exception);
 }
 
-TEST(T1ValidatorTest, AcceptsMinimalWeights) {
+TEST(AttentionBodyValidatorTest, AcceptsMinimalWeights) {
   pblczero::Weights weights = MakeMinimalT1Weights();
-  EXPECT_NO_THROW(ValidateT1Weights(weights));
+  EXPECT_NO_THROW(ValidateAttentionBodyWeights(weights));
   MultiHeadWeights folded(weights);
-  EXPECT_NO_THROW(ValidateFoldedT1Weights(folded));
+  EXPECT_NO_THROW(ValidateFoldedAttentionBodyWeights(folded));
 }
 
-TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
+TEST(AttentionBodyValidatorTest, RejectsInt8AndMalformedLayers) {
   {
     pblczero::Weights weights = MakeMinimalT1Weights();
     weights.mutable_encoder(0)->mutable_mha()->mutable_q_w()->set_encoding(
         static_cast<pblczero::Weights::Layer::Encoding>(5));
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "INT8 encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("INT8"), std::string::npos)
@@ -1775,7 +1775,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     weights.mutable_ip_emb_preproc_w()->set_encoding(
         static_cast<pblczero::Weights::Layer::Encoding>(5));
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "unused INT8 encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("INT8"), std::string::npos)
@@ -1787,7 +1787,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     weights.mutable_ip4_pol_w()->set_encoding(
         pblczero::Weights::Layer::UNKNOWN_ENCODING);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "unknown encoding should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("unsupported layer encoding"),
@@ -1802,7 +1802,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     values[3] = std::numeric_limits<float>::quiet_NaN();
     SetLayerF32(w, values);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "NaN layer should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -1810,12 +1810,12 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     }
     values[3] = std::numeric_limits<float>::infinity();
     SetLayerF32(w, values);
-    EXPECT_THROW(ValidateT1Weights(weights), Exception);
+    EXPECT_THROW(ValidateAttentionBodyWeights(weights), Exception);
     values[3] = 1.0f;
     SetLayerF32(w, values);
     w->set_min_val(std::numeric_limits<float>::quiet_NaN());
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "NaN min_val should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite min_val"),
@@ -1825,7 +1825,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->set_min_val(-1.0f);
     w->set_max_val(std::numeric_limits<float>::infinity());
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "Inf max_val should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite max_val"),
@@ -1838,7 +1838,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     auto* w = weights.mutable_ip4_pol_w();
     w->set_params(std::string_view("abc", 3));
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "unaligned FLOAT32 params should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("not divisible by element size"),
@@ -1850,7 +1850,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->add_dims(3);
     w->add_dims(3);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "dims mismatch should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("dims do not match"),
@@ -1860,7 +1860,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->mutable_dims()->clear();
     w->add_dims(0);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "zero dimension should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("zero dimension"), std::string::npos)
@@ -1869,10 +1869,10 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     w->mutable_dims()->clear();
     w->add_dims(0x80000000u);
     w->add_dims(0x80000000u);
-    EXPECT_THROW(ValidateT1Weights(weights), Exception);
+    EXPECT_THROW(ValidateAttentionBodyWeights(weights), Exception);
     w->Clear();
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "missing required layer should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("missing tensor"), std::string::npos)
@@ -1883,7 +1883,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     weights.mutable_encoder()->clear();
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "empty encoder stack should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("missing attention encoder stack"),
@@ -1895,7 +1895,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     weights.set_headcount(4);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "headcount 4 should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("smolgen_w"), std::string::npos)
@@ -1906,7 +1906,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     weights.mutable_encoder(0)->mutable_mha()->mutable_q_w()->Clear();
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "missing encoder q_w should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("encoder[0].mha.q_w"),
@@ -1922,7 +1922,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
         ->mutable_compress()
         ->Clear();
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "missing encoder smolgen should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("encoder[0].mha.smolgen"),
@@ -1934,7 +1934,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     SetLayerF32Const(weights.mutable_ip_emb_w(), 256 * 176 - 8, 0.01f);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "wrong ip_emb_w size should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("ip_emb_w"), std::string::npos)
@@ -1945,7 +1945,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     SetLayerF32Const(weights.mutable_ip_pol_b(), 255, 0.0f);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "wrong policy DM should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("ip_pol_b"), std::string::npos)
@@ -1956,7 +1956,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     SetLayerF32Const(weights.mutable_ip_val_b(), 16, 0.0f);
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "wrong value channels should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("ip_val_w"), std::string::npos)
@@ -1967,7 +1967,7 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     pblczero::Weights weights = MakeMinimalT1Weights();
     weights.mutable_smolgen_w()->Clear();
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "missing smolgen_w should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("smolgen_w"), std::string::npos)
@@ -1979,15 +1979,15 @@ TEST(T1ValidatorTest, RejectsInt8AndMalformedLayers) {
     std::vector<float> values(256, 1.0f);
     values[0] = std::numeric_limits<float>::quiet_NaN();
     SetLayerF32(weights.mutable_encoder(0)->mutable_ln1_gammas(), values);
-    EXPECT_THROW(ValidateT1Weights(weights), Exception);
+    EXPECT_THROW(ValidateAttentionBodyWeights(weights), Exception);
   }
 }
 
-TEST(T1ValidatorTest, RejectsUnexpectedFieldsAndLegacyBlocks) {
+TEST(AttentionBodyValidatorTest, RejectsUnexpectedFieldsAndLegacyBlocks) {
   const auto expect_rejection = [](const pblczero::Weights& weights,
                                    const std::string& needle) {
     try {
-      ValidateT1Weights(weights);
+      ValidateAttentionBodyWeights(weights);
       FAIL() << "Expected rejection: " << needle;
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
@@ -2047,30 +2047,30 @@ TEST(T1ValidatorTest, RejectsUnexpectedFieldsAndLegacyBlocks) {
   {
     pblczero::Weights weights = MakeMinimalT1Weights();
     SetLayerF32Const(weights.mutable_ip_emb_preproc_w(), 16, 0.01f);
-    expect_rejection(weights, "unexpected tensor for PE_MAP T1");
+    expect_rejection(weights, "unexpected tensor for PE_MAP attention body");
   }
   {
     pblczero::Weights weights = MakeMinimalT1Weights();
     SetLayerF32Const(weights.mutable_ip_emb_ffn()->mutable_dense1_w(), 16,
                      0.01f);
-    expect_rejection(weights, "unexpected tensor for PE_MAP T1");
+    expect_rejection(weights, "unexpected tensor for PE_MAP attention body");
   }
   {
     pblczero::Weights weights = MakeMinimalT1Weights();
     SetLayerF32Const(weights.mutable_encoder(0)->mutable_mha()->mutable_rpe_q(),
                      16, 0.01f);
-    expect_rejection(weights, "unexpected tensor for PE_MAP T1");
+    expect_rejection(weights, "unexpected tensor for PE_MAP attention body");
   }
 }
 
-TEST(T1ValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
+TEST(AttentionBodyValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
   {
     pblczero::Weights raw = MakeMinimalT1Weights();
     SetLayerF32Const(raw.mutable_ip_emb_w(), 256 * 176, 1.0e30f);
-    EXPECT_NO_THROW(ValidateT1Weights(raw));
+    EXPECT_NO_THROW(ValidateAttentionBodyWeights(raw));
     MultiHeadWeights folded(raw);
     try {
-      ValidateFoldedT1Weights(folded);
+      ValidateFoldedAttentionBodyWeights(folded);
       FAIL() << "Out-of-FP16-range folded weights should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("exceeds FP16 range"),
@@ -2096,7 +2096,7 @@ TEST(T1ValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
     MultiHeadWeights folded(MakeMinimalT1Weights());
     folded.ip_emb_w[3] = std::numeric_limits<float>::quiet_NaN();
     try {
-      ValidateFoldedT1Weights(folded);
+      ValidateFoldedAttentionBodyWeights(folded);
       FAIL() << "Non-finite folded weight should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -2107,7 +2107,7 @@ TEST(T1ValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
     MultiHeadWeights folded(MakeMinimalT1Weights());
     folded.encoder[0].ln2_gammas[3] = std::numeric_limits<float>::infinity();
     try {
-      ValidateFoldedT1Weights(folded);
+      ValidateFoldedAttentionBodyWeights(folded);
       FAIL() << "Non-finite folded LN gamma should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("non-finite"), std::string::npos)
@@ -2118,7 +2118,7 @@ TEST(T1ValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
     MultiHeadWeights folded(MakeMinimalT1Weights());
     folded.smolgen_w[7] = 70000.0f;
     try {
-      ValidateFoldedT1Weights(folded);
+      ValidateFoldedAttentionBodyWeights(folded);
       FAIL() << "Out-of-range folded smolgen weight should be rejected";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("exceeds FP16 range"),
@@ -2128,7 +2128,7 @@ TEST(T1ValidatorTest, RejectsPostFoldOverflowAndNonFinite) {
   }
 }
 
-TEST(T1FormatTest, RejectsUnsupportedFormats) {
+TEST(AttentionBodyFormatTest, RejectsUnsupportedFormats) {
   const auto expect_format_error = [](WeightsFile net,
                                       const std::string& needle) {
     OptionsDict options;
@@ -2193,7 +2193,7 @@ TEST(T1FormatTest, RejectsUnsupportedFormats) {
   }
 }
 
-TEST(T1NetworkTest, SyntheticMinimalComputeFinite) {
+TEST(AttentionBodyNetworkTest, SyntheticMinimalComputeFinite) {
   WeightsFile net = MakeValidT1FormatNet();
   *net.mutable_weights() = MakeMinimalT1Weights();
   OptionsDict options;
@@ -2227,14 +2227,14 @@ TEST(T1NetworkTest, SyntheticMinimalComputeFinite) {
 }
 
 std::optional<WeightsFile> LoadT1TestWeights() {
-  const char* path = std::getenv("VK_TEST_T1_WEIGHTS");
+  const char* path = std::getenv("VK_TEST_ATTENTION_BODY_WEIGHTS");
   if (path == nullptr || *path == '\0') return std::nullopt;
   return LoadWeightsFromFile(path);
 }
 
-TEST(T1NetworkTest, RealWeightsValidate) {
+TEST(AttentionBodyNetworkTest, RealWeightsValidate) {
   auto weights = LoadT1TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T1_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_ATTENTION_BODY_WEIGHTS not set";
   const auto nf = weights->format().network_format();
   EXPECT_EQ(nf.network(),
             pblczero::NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT);
@@ -2245,21 +2245,21 @@ TEST(T1NetworkTest, RealWeightsValidate) {
             pblczero::NetworkFormat::DEFAULT_ACTIVATION_MISH);
   EXPECT_EQ(nf.ffn_activation(), pblczero::NetworkFormat::ACTIVATION_RELU_2);
   EXPECT_EQ(nf.smolgen_activation(), pblczero::NetworkFormat::ACTIVATION_SWISH);
-  EXPECT_NO_THROW(ValidateT1Weights(weights->weights()));
+  EXPECT_NO_THROW(ValidateAttentionBodyWeights(weights->weights()));
   MultiHeadWeights folded(weights->weights());
-  EXPECT_NO_THROW(ValidateFoldedT1Weights(folded));
+  EXPECT_NO_THROW(ValidateFoldedAttentionBodyWeights(folded));
   EXPECT_EQ(folded.encoder.size(), 10u);
   EXPECT_EQ(folded.encoder_head_count, 8);
-  const T1WeightBlob blob = PrepareT1Weights(folded, kDefaultArenaRange, 64);
+  const AttentionBodyWeightBlob blob = PrepareAttentionBodyWeights(folded, kDefaultArenaRange, 64);
   EXPECT_EQ(blob.bytes_used, blob.bytes.size());
   EXPECT_GT(blob.bytes_used, 0u);
   EXPECT_LT(blob.bytes_used, kDefaultArenaRange);
 }
 
-TEST(T1NetworkTest, ForkInt8Rejected) {
-  const char* path = std::getenv("VK_TEST_T1_FORK_INT8_WEIGHTS");
+TEST(AttentionBodyNetworkTest, ForkInt8Rejected) {
+  const char* path = std::getenv("VK_TEST_ATTENTION_BODY_FORK_INT8_WEIGHTS");
   if (path == nullptr || *path == '\0') {
-    GTEST_SKIP() << "VK_TEST_T1_FORK_INT8_WEIGHTS not set";
+    GTEST_SKIP() << "VK_TEST_ATTENTION_BODY_FORK_INT8_WEIGHTS not set";
   }
   const WeightsFile weights = LoadWeightsFromFile(path);
   EXPECT_EQ(weights.format().network_format().policy(),
@@ -2303,10 +2303,10 @@ TEST(T1NetworkTest, ForkInt8Rejected) {
     }
   }
   EXPECT_TRUE(has_encoding5)
-      << "Fork T1 INT8 file has no encoding=5 layer to reject";
+      << "Fork AttentionBody INT8 file has no encoding=5 layer to reject";
   bool raw_rejected = false;
   try {
-    ValidateT1Weights(weights.weights());
+    ValidateAttentionBodyWeights(weights.weights());
   } catch (const Exception& e) {
     raw_rejected = true;
     EXPECT_NE(std::string(e.what()).find(
@@ -2318,12 +2318,12 @@ TEST(T1NetworkTest, ForkInt8Rejected) {
         << e.what();
   }
   EXPECT_TRUE(raw_rejected)
-      << "Fork T1 INT8 weights were not rejected by ValidateT1Weights";
+      << "Fork AttentionBody INT8 weights were not rejected by ValidateAttentionBodyWeights";
   OptionsDict options;
   options.Set<int>("gpu", 999);
   try {
     MakeVulkanNetworkFp16(std::optional<WeightsFile>(weights), options);
-    FAIL() << "Fork INT8 T1 net should be rejected";
+    FAIL() << "Fork INT8 AttentionBody net should be rejected";
   } catch (const Exception& e) {
     EXPECT_NE(std::string(e.what()).find(
                   "INT8 weight encoding is not supported by the vulkan "
@@ -2335,9 +2335,9 @@ TEST(T1NetworkTest, ForkInt8Rejected) {
   }
 }
 
-TEST(T1NetworkTest, MemoryBudgetAtBatch256) {
+TEST(AttentionBodyNetworkTest, MemoryBudgetAtBatch256) {
   auto weights = LoadT1TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T1_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_ATTENTION_BODY_WEIGHTS not set";
   OptionsDict options;
   options.Set<int>("max_batch", 256);
   options.Set<int>("min_batch", 1);
@@ -2348,7 +2348,7 @@ TEST(T1NetworkTest, MemoryBudgetAtBatch256) {
   ASSERT_NE(vk_network, nullptr);
   const VulkanMemoryBudget budget = vk_network->GetMemoryBudget();
   constexpr uint64_t limit = (uint64_t{1} << 30) - 64;
-  std::cout << "T1_B256_BUDGET weights_bytes=" << budget.weights_bytes
+  std::cout << "ATTENTION_BODY_B256_BUDGET weights_bytes=" << budget.weights_bytes
             << " activations_bytes=" << budget.activations_bytes
             << " io_bytes=" << budget.io_bytes
             << " total_bytes=" << budget.Total() << " limit=" << limit << "\n";
@@ -2371,9 +2371,9 @@ TEST(T1NetworkTest, MemoryBudgetAtBatch256) {
   ASSERT_TRUE(std::isfinite(computation->GetMVal(0)));
 }
 
-TEST(T1NetworkTest, OptionsRejectedAndAllRead) {
+TEST(AttentionBodyNetworkTest, OptionsRejectedAndAllRead) {
   auto weights = LoadT1TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T1_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_ATTENTION_BODY_WEIGHTS not set";
   auto expect_bad = [&](const char* key, int value, const char* needle) {
     OptionsDict options;
     options.Set<int>(key, value);
@@ -2522,9 +2522,9 @@ TEST(T1NetworkTest, OptionsRejectedAndAllRead) {
   }
 }
 
-TEST(T1NetworkTest, AddInputBoundsAndComputeFinite) {
+TEST(AttentionBodyNetworkTest, AddInputBoundsAndComputeFinite) {
   auto weights = LoadT1TestWeights();
-  if (!weights) GTEST_SKIP() << "VK_TEST_T1_WEIGHTS not set";
+  if (!weights) GTEST_SKIP() << "VK_TEST_ATTENTION_BODY_WEIGHTS not set";
   OptionsDict options;
   options.Set<int>("max_batch", 4);
   options.Set<int>("min_batch", 1);
