@@ -1791,7 +1791,10 @@ TEST(VulkanContextTest, SubgroupAndLimits) {
   EXPECT_THROW(ctx.ResolveSubgroupSize(4), Exception);
   EXPECT_THROW(ctx.ValidateKernel(KernelId::kGemmF16Tiled, 64), Exception);
   EXPECT_GT(ctx.MaxStorageBufferRange(), 0u);
-  EXPECT_LT(ctx.MaxArenaRange(), 1ull << 30);
+  EXPECT_GT(ctx.MaxArenaRange(), 0u);
+  EXPECT_LE(ctx.MaxArenaRange(), ctx.MaxStorageBufferRange());
+  EXPECT_LE(ctx.MaxArenaRange(), kMaxArenaRange);
+  EXPECT_EQ(ctx.MaxArenaRange() % ctx.ArenaAlignment(), 0u);
   EXPECT_EQ(ctx.ArenaAlignment() >= 64, true);
   EXPECT_THROW(ctx.GetPipeline(KernelId::kCount, 0), Exception);
 }
@@ -1882,6 +1885,79 @@ TEST(VulkanNetworkTest, ClassicalHeadsAndNonSeResNet) {
     SetLayerPattern(w->mutable_ip2_val_w(), 128, 0x8604ULL, 0.02f);
     SetLayerPattern(w->mutable_ip2_val_b(), 1, 0x8605ULL, 0.02f);
     check_net(net);
+  }
+}
+
+TEST(VulkanNetworkTest, SubBatchParity) {
+  WeightsFile net = MakeValidFormatNet();
+  auto* w = net.mutable_weights();
+  SetConvBlockPattern(w->mutable_input(), 16, 112, 9, 0x9101ULL);
+  for (int b = 0; b < 2; ++b) {
+    auto* res = w->add_residual();
+    SetConvBlockPattern(res->mutable_conv1(), 16, 16, 9, 0x9110ULL + b * 20);
+    SetConvBlockPattern(res->mutable_conv2(), 16, 16, 9, 0x9115ULL + b * 20);
+    SetSeUnitPattern(res->mutable_se(), 16, 16, 0x911aULL + b * 20);
+  }
+  SetConvBlockPattern(w->mutable_policy1(), 16, 16, 9, 0x9201ULL);
+  SetConvBlockPattern(w->mutable_policy(), 80, 16, 9, 0x9202ULL);
+  SetConvBlockPattern(w->mutable_value(), 32, 16, 1, 0x9301ULL);
+  SetLayerPattern(w->mutable_ip1_val_w(), 128 * 32 * 64, 0x9302ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip1_val_b(), 128, 0x9303ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_val_w(), 3 * 128, 0x9304ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_val_b(), 3, 0x9305ULL, 0.02f);
+  SetConvBlockPattern(w->mutable_moves_left(), 8, 16, 1, 0x9401ULL);
+  SetLayerPattern(w->mutable_ip1_mov_w(), 128 * 8 * 64, 0x9402ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip1_mov_b(), 128, 0x9403ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_mov_w(), 128, 0x9404ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_mov_b(), 1, 0x9405ULL, 0.02f);
+
+  std::vector<InputPlanes> batch_inputs;
+  for (int sample = 0; sample < 8; ++sample) {
+    InputPlanes planes(kInputPlanes);
+    uint64_t state = 0x9501ULL + sample * 257ULL;
+    for (auto& plane : planes) {
+      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+      plane.mask = (state >> 5) & 0x0000000000000fffULL;
+      plane.value = 0.25f + 0.1f * static_cast<float>(sample);
+    }
+    batch_inputs.push_back(std::move(planes));
+  }
+
+  for (const char* backend : {"vulkan-fp16", "vulkan-fp32"}) {
+    OptionsDict ref_opts;
+    ref_opts.Set<int>("max_batch", 8);
+    ref_opts.Set<int>("sub_batch", 8);
+    auto ref_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), ref_opts);
+
+    OptionsDict split_opts;
+    split_opts.Set<int>("max_batch", 8);
+    split_opts.Set<int>("sub_batch", 3);
+    auto split_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), split_opts);
+
+    auto ref_comp = ref_net->NewComputation();
+    auto split_comp = split_net->NewComputation();
+    for (int i = 0; i < 8; ++i) {
+      ref_comp->AddInput(InputPlanes(batch_inputs[i]));
+      split_comp->AddInput(InputPlanes(batch_inputs[i]));
+    }
+    ref_comp->ComputeBlocking();
+    split_comp->ComputeBlocking();
+
+    const float tol = std::string(backend) == "vulkan-fp32" ? 1e-5f : 5e-3f;
+    for (int i = 0; i < 8; ++i) {
+      EXPECT_NEAR(split_comp->GetQVal(i), ref_comp->GetQVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(split_comp->GetDVal(i), ref_comp->GetDVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(split_comp->GetMVal(i), ref_comp->GetMVal(i), tol)
+          << backend << " sample=" << i;
+      for (int m = 0; m < kNumOutputPolicy; ++m) {
+        ASSERT_NEAR(split_comp->GetPVal(i, m), ref_comp->GetPVal(i, m), tol)
+            << backend << " sample=" << i << " move=" << m;
+      }
+    }
   }
 }
 

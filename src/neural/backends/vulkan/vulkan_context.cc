@@ -135,11 +135,6 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
   if (limits_.max_storage_buffer_range == 0) {
     throw Exception("Vulkan device reports maxStorageBufferRange of zero.");
   }
-  limits_.max_arena_range =
-      std::min<uint64_t>(limits_.max_storage_buffer_range, kDefaultArenaRange);
-  if (limits_.max_arena_range == 0) {
-    throw Exception("Vulkan arena range limit is zero.");
-  }
   limits_.arena_alignment =
       std::max<uint64_t>(64, limits.minStorageBufferOffsetAlignment);
   if ((limits_.arena_alignment & (limits_.arena_alignment - 1)) != 0) {
@@ -169,11 +164,34 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
 
   VkPhysicalDeviceSubgroupProperties subgroup_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+  VkPhysicalDeviceMaintenance3Properties maint3_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+  VkPhysicalDeviceMaintenance4Properties maint4_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+  subgroup_props.pNext = &maint3_props;
+  maint3_props.pNext = &maint4_props;
   VkPhysicalDeviceProperties2 props2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   props2.pNext = &subgroup_props;
   instance.Dispatch().vkGetPhysicalDeviceProperties2(
       device_.PhysicalDeviceHandle(), &props2);
+
+  // Derive maxArenaRange automatically from the GPU's reported storage-buffer,
+  // memory-allocation, and buffer-size limits, capped to kMaxArenaRange (2 GiB
+  // minus alignment) and aligned down to arena_alignment.
+  uint64_t arena_cap =
+      std::min<uint64_t>(limits_.max_storage_buffer_range, kMaxArenaRange);
+  if (maint3_props.maxMemoryAllocationSize > 0) {
+    arena_cap =
+        std::min<uint64_t>(arena_cap, maint3_props.maxMemoryAllocationSize);
+  }
+  if (maint4_props.maxBufferSize > 0) {
+    arena_cap = std::min<uint64_t>(arena_cap, maint4_props.maxBufferSize);
+  }
+  limits_.max_arena_range = arena_cap & ~(limits_.arena_alignment - 1);
+  if (limits_.max_arena_range == 0) {
+    throw Exception("Vulkan arena range limit is zero.");
+  }
   limits_.subgroup_size = subgroup_props.subgroupSize;
   limits_.max_compute_workgroup_subgroups =
       device_.MaxComputeWorkgroupSubgroups();

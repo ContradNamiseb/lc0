@@ -131,6 +131,13 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   if (opt_batch <= 0) {
     throw Exception("opt_batch must be positive.");
   }
+  const int sub_batch_opt = options.GetOrDefault<int>("sub_batch", 0);
+  if (sub_batch_opt < 0) {
+    throw Exception("sub_batch must not be negative.");
+  }
+  if (sub_batch_opt > 0 && sub_batch_opt < min_batch) {
+    throw Exception("sub_batch must not be less than min_batch setting.");
+  }
   const bool multi_stream = options.GetOrDefault<bool>("multi_stream", false);
   if (multi_stream) {
     throw Exception(
@@ -621,7 +628,56 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
     throw;
   }
 
-  const uint64_t batch = static_cast<uint64_t>(max_batch_size_);
+  // Choose the per-submission sub-batch limit so oversized batches on very
+  // large networks (e.g. 512x15/512x20 in FP32 on integrated GPUs) split into
+  // multiple command buffers instead of exceeding the Windows 2 s TDR window.
+  // Activation and I/O arenas are sized for sub_batch_size_, saving VRAM too.
+  uint64_t body_work = 0;
+  if (attention_body_) {
+    const uint64_t c = static_cast<uint64_t>(channels);
+    const uint64_t dm = static_cast<uint64_t>(encoder_d_model);
+    const uint64_t dff = static_cast<uint64_t>(encoder_dff);
+    const uint64_t per_tok = CheckedAdd(
+        CheckedMul(4u, CheckedMul(c, dm)),
+        CheckedAdd(CheckedMul(2u, CheckedMul(c, dff)), CheckedMul(128u, dm)));
+    body_work = CheckedMul(
+        CheckedMul(static_cast<uint64_t>(attn_body_weights_.encoder.size()),
+                   64u),
+        per_tok);
+  } else {
+    const uint64_t num_blocks = static_cast<uint64_t>(weights.residual.size());
+    const uint64_t factor = use_winograd_ ? 8u : 18u;
+    const uint64_t c = static_cast<uint64_t>(channels);
+    body_work = CheckedMul(CheckedMul(num_blocks, factor),
+                           CheckedMul(CheckedMul(c, c), 64u));
+  }
+  const uint64_t weighted_work =
+      CheckedMul(body_work, kIsFp32<DataType> ? 2u : 1u);
+  const bool is_discrete_gpu =
+      context_->Properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  if (sub_batch_opt > 0) {
+    sub_batch_size_ = std::clamp(sub_batch_opt, min_batch_size_,
+                                 max_batch_size_);
+  } else {
+    sub_batch_size_ = max_batch_size_;
+    if (is_discrete_gpu) {
+      if (weighted_work >= 3'500'000'000ULL) {
+        sub_batch_size_ = std::min(sub_batch_size_, 128);
+      }
+    } else {
+      if (weighted_work >= 3'500'000'000ULL) {
+        sub_batch_size_ = std::min(sub_batch_size_, 48);
+      } else if (weighted_work >= 1'800'000'000ULL) {
+        sub_batch_size_ = std::min(sub_batch_size_, 96);
+      }
+    }
+    sub_batch_size_ = std::max(sub_batch_size_, min_batch_size_);
+  }
+  if (!opt_batch_explicit) {
+    opt_batch_size_ = std::min(opt_batch_size_, sub_batch_size_);
+  }
+
+  const uint64_t batch = static_cast<uint64_t>(sub_batch_size_);
   const uint64_t tokens = CheckedMul(batch, 64);
   BumpAllocator planner(max_range, context_->ArenaAlignment(), max_range);
   std::vector<Tensor> planned_tensors;
@@ -1135,7 +1191,7 @@ VulkanNetwork<DataType>::~VulkanNetwork() {
 template <typename DataType>
 VulkanMemoryBudget VulkanNetwork<DataType>::GetMemoryBudget() const {
   const IoArenaPlan io_plan =
-      PlanIoArena(max_batch_size_, wdl_, context_->MaxArenaRange(),
+      PlanIoArena(sub_batch_size_, wdl_, context_->MaxArenaRange(),
                   context_->ArenaAlignment());
   VulkanMemoryBudget budget;
   budget.weights_bytes = weights_bytes_;
@@ -1170,7 +1226,7 @@ std::unique_ptr<InputsOutputs> VulkanNetwork<DataType>::GetInputsOutputs() {
     }
     return resource;
   }
-  return std::make_unique<InputsOutputs>(*context_, max_batch_size_, wdl_,
+  return std::make_unique<InputsOutputs>(*context_, sub_batch_size_, wdl_,
                                          dispatch_count_, timeout_ns_,
                                          timed_out_);
 }
@@ -1421,25 +1477,33 @@ void VulkanNetworkComputation<DataType>::AddInput(InputPlanes&& input) {
                     std::to_string(kInputPlanes) + " planes, got " +
                     std::to_string(input.size()) + ".");
   }
-  if (batch_size_ >= io_->MaxBatchSize() ||
-      batch_size_ >= network_->max_batch_size_) {
+  if (batch_size_ >= network_->max_batch_size_) {
     throw Exception("Vulkan backend batch size exceeds max_batch (" +
                     std::to_string(network_->max_batch_size_) + ").");
   }
-  io_->WriteInput(batch_size_, input);
+  if (batch_size_ < io_->MaxBatchSize()) {
+    io_->WriteInput(batch_size_, input);
+  } else {
+    const size_t base = overflow_masks_.size();
+    overflow_masks_.resize(base + kInputPlanes);
+    overflow_values_.resize(base + kInputPlanes);
+    for (int i = 0; i < kInputPlanes; ++i) {
+      overflow_masks_[base + i] = input[i].mask;
+      overflow_values_[base + i] = input[i].value;
+    }
+  }
   batch_size_++;
 }
 
 template <typename DataType>
-void VulkanNetworkComputation<DataType>::ComputeBlocking() {
-  if (GetBatchSize() == 0) return;
+void VulkanNetworkComputation<DataType>::ComputeSubBatch(int valid_count) {
   InputsOutputs* io = io_.get();
   if (io->InFlight()) {
     throw Exception("Vulkan backend slot is already in flight.");
   }
-  const int batch = std::max(batch_size_, network_->min_batch_size_);
-  if (batch > batch_size_) {
-    io->ZeroPadInputs(batch_size_, batch);
+  const int batch = std::max(valid_count, network_->min_batch_size_);
+  if (batch > valid_count) {
+    io->ZeroPadInputs(valid_count, batch);
   }
   io->FlushInputs(batch);
 
@@ -1512,7 +1576,7 @@ void VulkanNetworkComputation<DataType>::ComputeBlocking() {
     throw;
   }
   io->SetInFlight(true);
-  network_->FinishEval(io, batch_size_);
+  network_->FinishEval(io, valid_count);
   if (profiling && ts_count > 0) {
     std::vector<uint64_t> timestamps(ts_count, 0);
     const VkResult res = context.Dispatch().vkGetQueryPoolResults(
@@ -1540,9 +1604,68 @@ void VulkanNetworkComputation<DataType>::ComputeBlocking() {
 }
 
 template <typename DataType>
+void VulkanNetworkComputation<DataType>::ComputeBlocking() {
+  if (GetBatchSize() == 0) return;
+  const int chunk_cap = io_->MaxBatchSize();
+  if (batch_size_ <= chunk_cap) {
+    used_staged_outputs_ = false;
+    ComputeSubBatch(batch_size_);
+    return;
+  }
+
+  // Split oversized batches into sequential GPU submissions of <= chunk_cap so
+  // no single command buffer risks exceeding the Windows 2 s TDR timeout.
+  used_staged_outputs_ = true;
+  const int val_stride = wdl_ ? 3 : 1;
+  staged_policy_.resize(static_cast<size_t>(batch_size_) * kNumOutputPolicy);
+  staged_value_.resize(static_cast<size_t>(batch_size_) * val_stride);
+  if (wdl_) staged_wdl_.resize(static_cast<size_t>(batch_size_) * 2);
+  if (moves_left_) staged_moves_.resize(static_cast<size_t>(batch_size_));
+
+  const auto copy_outputs = [&](int dst_offset, int count) {
+    std::memcpy(staged_policy_.data() +
+                    static_cast<size_t>(dst_offset) * kNumOutputPolicy,
+                io_->PolicyData(),
+                static_cast<size_t>(count) * kNumOutputPolicy * sizeof(float));
+    std::memcpy(staged_value_.data() +
+                    static_cast<size_t>(dst_offset) * val_stride,
+                io_->ValueData(),
+                static_cast<size_t>(count) * val_stride * sizeof(float));
+    if (wdl_) {
+      std::memcpy(staged_wdl_.data() + static_cast<size_t>(dst_offset) * 2,
+                  io_->WdlSoftmaxData(),
+                  static_cast<size_t>(count) * 2 * sizeof(float));
+    }
+    if (moves_left_) {
+      std::memcpy(staged_moves_.data() + static_cast<size_t>(dst_offset),
+                  io_->MovesData(), static_cast<size_t>(count) * sizeof(float));
+    }
+  };
+
+  // Chunk 0 is already written into io_ by AddInput().
+  ComputeSubBatch(chunk_cap);
+  copy_outputs(0, chunk_cap);
+
+  for (int offset = chunk_cap; offset < batch_size_; offset += chunk_cap) {
+    const int count = std::min(chunk_cap, batch_size_ - offset);
+    const size_t overflow_base =
+        static_cast<size_t>(offset - chunk_cap) * kInputPlanes;
+    std::memcpy(io_->MasksData(), overflow_masks_.data() + overflow_base,
+                static_cast<size_t>(count) * kInputPlanes * sizeof(uint64_t));
+    std::memcpy(io_->ValuesData(), overflow_values_.data() + overflow_base,
+                static_cast<size_t>(count) * kInputPlanes * sizeof(float));
+    ComputeSubBatch(count);
+    copy_outputs(offset, count);
+  }
+}
+
+template <typename DataType>
 float VulkanNetworkComputation<DataType>::GetQVal(int sample) const {
   if (sample < 0 || sample >= batch_size_) {
     throw Exception("Vulkan GetQVal sample index out of range.");
+  }
+  if (used_staged_outputs_) {
+    return wdl_ ? staged_wdl_[2 * sample] : staged_value_[sample];
   }
   if (wdl_) return io_->WdlSoftmaxData()[2 * sample];
   return io_->ValueData()[sample];
@@ -1553,8 +1676,9 @@ float VulkanNetworkComputation<DataType>::GetDVal(int sample) const {
   if (sample < 0 || sample >= batch_size_) {
     throw Exception("Vulkan GetDVal sample index out of range.");
   }
-  if (wdl_) return io_->WdlSoftmaxData()[2 * sample + 1];
-  return 0.0f;
+  if (!wdl_) return 0.0f;
+  if (used_staged_outputs_) return staged_wdl_[2 * sample + 1];
+  return io_->WdlSoftmaxData()[2 * sample + 1];
 }
 
 template <typename DataType>
@@ -1566,6 +1690,10 @@ float VulkanNetworkComputation<DataType>::GetPVal(int sample,
   if (move_id < 0 || move_id >= kNumOutputPolicy) {
     throw Exception("Vulkan GetPVal move index out of range.");
   }
+  if (used_staged_outputs_) {
+    return staged_policy_[static_cast<size_t>(sample) * kNumOutputPolicy +
+                          move_id];
+  }
   return io_->PolicyData()[sample * kNumOutputPolicy + move_id];
 }
 
@@ -1575,6 +1703,7 @@ float VulkanNetworkComputation<DataType>::GetMVal(int sample) const {
     throw Exception("Vulkan GetMVal sample index out of range.");
   }
   if (!moves_left_) return 0.0f;
+  if (used_staged_outputs_) return staged_moves_[sample];
   return io_->MovesData()[sample];
 }
 

@@ -58,9 +58,13 @@ constexpr int kNumOutputPolicy = 1858;
 constexpr uint32_t kMaxPushConstantBytes = 128;
 // Bounded default waits; Windows TDR is about 2 seconds.
 constexpr uint64_t kDefaultWaitTimeoutNs = 2'000'000'000ULL;
-// Conservative default arena range cap, kept strictly below 1 GiB (and 64-byte
-// aligned) so the Intel 4 GiB storage-range wrap guard is never reached.
+// Conservative default host-side bump-allocator cap (strictly below 1 GiB,
+// 64-byte aligned). VulkanContext::MaxArenaRange() derives the actual per-GPU
+// arena limit automatically from maxStorageBufferRange, maxMemoryAllocationSize,
+// and maxBufferSize, up to kMaxArenaRange (strictly below 2 GiB so 32-bit
+// signed/unsigned offset arithmetic can never overflow on any driver).
 constexpr uint64_t kDefaultArenaRange = (1ull << 30) - 64;
+constexpr uint64_t kMaxArenaRange = (2ull << 30) - 64;
 
 inline uint64_t DivUp(uint64_t dividend, uint64_t divisor) {
   if (divisor == 0) throw Exception("Division by zero in DivUp.");

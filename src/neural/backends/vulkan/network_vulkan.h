@@ -149,6 +149,7 @@ class VulkanNetwork final : public Network {
   uint64_t weights_bytes_ = 0;
   uint64_t activation_capacity_ = 0;
   int max_batch_size_ = 0;
+  int sub_batch_size_ = 0;
   int min_batch_size_ = 0;
   int opt_batch_size_ = 0;
   bool wdl_ = false;
@@ -193,11 +194,20 @@ class VulkanNetworkComputation final : public NetworkComputation {
   float GetMVal(int sample) const override;
 
  private:
+  void ComputeSubBatch(int valid_count);
+
   std::unique_ptr<InputsOutputs> io_;
   int batch_size_ = 0;
   bool wdl_ = false;
   bool moves_left_ = false;
   VulkanNetwork<DataType>* network_ = nullptr;
+  std::vector<uint64_t> overflow_masks_;
+  std::vector<float> overflow_values_;
+  std::vector<float> staged_policy_;
+  std::vector<float> staged_value_;
+  std::vector<float> staged_wdl_;
+  std::vector<float> staged_moves_;
+  bool used_staged_outputs_ = false;
 };
 
 template <typename DataType>

@@ -96,7 +96,11 @@ Supported networks (LINEAR16 / fp16 weights only):
 Options (all options are read unconditionally and type-checked; defaults):
 - `gpu` (int, 0): physical Vulkan device index.
 - `max_batch` (int, 256), `min_batch` (int, 1), `opt_batch`
-  (int, clamp(80, min_batch, max_batch)); validated positive/order.
+  (int, clamp(80, min_batch, max_batch)), `sub_batch` (int, 0 = auto);
+  validated positive/order. When a batch exceeds `sub_batch` (automatically
+  capped to 48/96 on very large nets so each GPU submission stays well under
+  the Windows 2 s TDR window), `ComputeBlocking()` transparently splits it into
+  sequential submissions while keeping `max_batch` inputs supported.
   The network advertises 2 host threads (`GetThreads()`); one batch is in
   flight per slot, two pooled slots allow host recording/submission of the
   next batch while the previous one is still on the GPU.
@@ -156,12 +160,15 @@ Subgroup auto-select and device limits:
   supported sizes and satisfy full-subgroup/required-size feature rules,
   active subgroup size * maxComputeWorkgroupSubgroups >= local_size_x.
 - All arena bindings are validated in 64-bit on the host against buffer size,
-  maxStorageBufferRange and the <1 GiB arena cap before recording each
-  dispatch. `kDefaultArenaRange = (1<<30)-64` (strictly below 1 GiB, 64-byte
-  aligned); maxArenaRange = min(maxStorageBufferRange, cap). The host-side
-  <1 GiB/buffer-range checks are mandatory on Intel because 4 GiB storage
-  range/buffer wrapping is a driver hazard; attention-body B=256 weights + activations +
-  io is ~205.2 MB (max_batch=256), validated by tests.
+  maxStorageBufferRange, and `maxArenaRange` before recording each dispatch.
+  `VulkanContext::MaxArenaRange()` is derived automatically per GPU as
+  `align_down(min(maxStorageBufferRange, maxMemoryAllocationSize, maxBufferSize, kMaxArenaRange), arena_alignment)`
+  where `kMaxArenaRange = (2<<30)-64` (strictly below 2 GiB, keeping 32-bit
+  signed/unsigned offsets safe on all drivers). On Intel Iris Xe
+  (`maxStorageBufferRange = 1 GiB - 4`) this resolves to `1 GiB - 64` and
+  large FP32 Winograd weight sets (e.g. `512x20`) automatically span multiple
+  `maxArenaRange`-capped `VkBuffer` chunks; discrete GPUs reporting `>= 2 GiB`
+  automatically use up to `2 GiB - 64` per buffer.
 
 Pipeline cache behavior:
 - `pipeline_cache=<path>` loads the file once per process-wide per-GPU context
