@@ -1795,6 +1795,93 @@ TEST(VulkanContextTest, SubgroupAndLimits) {
   EXPECT_THROW(ctx.GetPipeline(KernelId::kCount, 0), Exception);
 }
 
+TEST(VulkanNetworkTest, ClassicalHeadsAndNonSeResNet) {
+  const auto check_net = [](const WeightsFile& net) {
+    OptionsDict opts;
+    opts.Set<int>("max_batch", 8);
+    auto vk = NetworkFactory::Get()->Create(
+        "vulkan-fp16", std::optional<WeightsFile>(net), opts);
+    ASSERT_NE(vk.get(), nullptr);
+    auto comp = vk->NewComputation();
+    for (int sample = 0; sample < 2; ++sample) {
+      InputPlanes planes(kInputPlanes);
+      uint64_t state = 0x5101ULL + sample * 131ULL;
+      for (auto& plane : planes) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        plane.mask = (state >> 7) & 0x00000000000000ffULL;
+        plane.value = (sample == 0) ? 1.0f : 0.5f;
+      }
+      comp->AddInput(std::move(planes));
+    }
+    comp->ComputeBlocking();
+    for (int i = 0; i < 2; ++i) {
+      const float q = comp->GetQVal(i);
+      ASSERT_TRUE(std::isfinite(q));
+      EXPECT_GE(q, -1.0f);
+      EXPECT_LE(q, 1.0f);
+      EXPECT_EQ(comp->GetDVal(i), 0.0f);
+      EXPECT_EQ(comp->GetMVal(i), 0.0f);
+      for (int m = 0; m < kNumOutputPolicy; ++m) {
+        ASSERT_TRUE(std::isfinite(comp->GetPVal(i, m)));
+      }
+    }
+  };
+
+  // Case 1: Tiny SE ResNet (C=16, SE=16) + conv policy + classical value + no MLH.
+  {
+    WeightsFile net = MakeValidFormatNet();
+    auto* nf = net.mutable_format()->mutable_network_format();
+    nf->set_output(pblczero::NetworkFormat::OUTPUT_CLASSICAL);
+    nf->set_value(pblczero::NetworkFormat::VALUE_CLASSICAL);
+    nf->set_moves_left(pblczero::NetworkFormat::MOVES_LEFT_NONE);
+    auto* w = net.mutable_weights();
+    SetConvBlockPattern(w->mutable_input(), 16, 112, 9, 0x8101ULL);
+    for (int b = 0; b < 2; ++b) {
+      auto* res = w->add_residual();
+      SetConvBlockPattern(res->mutable_conv1(), 16, 16, 9, 0x8110ULL + b * 20);
+      SetConvBlockPattern(res->mutable_conv2(), 16, 16, 9, 0x8115ULL + b * 20);
+      SetSeUnitPattern(res->mutable_se(), 16, 16, 0x811aULL + b * 20);
+    }
+    SetConvBlockPattern(w->mutable_policy1(), 16, 16, 9, 0x8201ULL);
+    SetConvBlockPattern(w->mutable_policy(), 80, 16, 9, 0x8202ULL);
+    SetConvBlockPattern(w->mutable_value(), 32, 16, 1, 0x8301ULL);
+    SetLayerPattern(w->mutable_ip1_val_w(), 128 * 32 * 64, 0x8302ULL, 0.02f);
+    SetLayerPattern(w->mutable_ip1_val_b(), 128, 0x8303ULL, 0.02f);
+    SetLayerPattern(w->mutable_ip2_val_w(), 128, 0x8304ULL, 0.02f);
+    SetLayerPattern(w->mutable_ip2_val_b(), 1, 0x8305ULL, 0.02f);
+    check_net(net);
+  }
+
+  // Case 2: Non-SE classical ResNet (C=32) + dense FC policy + classical value.
+  {
+    WeightsFile net = MakeValidFormatNet();
+    auto* nf = net.mutable_format()->mutable_network_format();
+    nf->set_output(pblczero::NetworkFormat::OUTPUT_CLASSICAL);
+    nf->set_network(pblczero::NetworkFormat::NETWORK_CLASSICAL_WITH_HEADFORMAT);
+    nf->set_policy(pblczero::NetworkFormat::POLICY_CLASSICAL);
+    nf->set_value(pblczero::NetworkFormat::VALUE_CLASSICAL);
+    nf->set_moves_left(pblczero::NetworkFormat::MOVES_LEFT_NONE);
+    auto* w = net.mutable_weights();
+    SetConvBlockPattern(w->mutable_input(), 32, 112, 9, 0x8401ULL);
+    for (int b = 0; b < 2; ++b) {
+      auto* res = w->add_residual();
+      SetConvBlockPattern(res->mutable_conv1(), 32, 32, 9, 0x8410ULL + b * 20);
+      SetConvBlockPattern(res->mutable_conv2(), 32, 32, 9, 0x8415ULL + b * 20);
+    }
+    SetConvBlockPattern(w->mutable_policy(), 32, 32, 1, 0x8501ULL);
+    SetLayerPattern(w->mutable_ip_pol_w(),
+                    static_cast<size_t>(kNumOutputPolicy) * 32 * 64, 0x8502ULL,
+                    0.01f);
+    SetLayerPattern(w->mutable_ip_pol_b(), kNumOutputPolicy, 0x8503ULL, 0.02f);
+    SetConvBlockPattern(w->mutable_value(), 32, 32, 1, 0x8601ULL);
+    SetLayerPattern(w->mutable_ip1_val_w(), 128 * 32 * 64, 0x8602ULL, 0.02f);
+    SetLayerPattern(w->mutable_ip1_val_b(), 128, 0x8603ULL, 0.02f);
+    SetLayerPattern(w->mutable_ip2_val_w(), 128, 0x8604ULL, 0.02f);
+    SetLayerPattern(w->mutable_ip2_val_b(), 1, 0x8605ULL, 0.02f);
+    check_net(net);
+  }
+}
+
 }  // namespace
 }  // namespace vulkan_backend
 }  // namespace lczero

@@ -33,15 +33,26 @@ inline constexpr uint32_t kMaxSeHidden = 128;
 inline constexpr uint32_t kMaxWinogradFusedSeHidden = 64;
 inline constexpr uint32_t kMaxAttentionDepth = 1024;
 
+struct WeightFormatFlags {
+  bool wdl = true;
+  bool moves_left = true;
+  bool conv_policy = true;  // false selects POLICY_CLASSICAL (dense FC)
+  bool require_se = true;   // false permits residual blocks without SE units
+};
+
 // Strict A3/A4 weight validation on the raw protobuf message, before any
 // MultiHeadWeights folding or GPU allocation. Rejects INT8 (raw encoding 5),
 // unknown encodings, malformed dims/sizes, NaN/Inf weights/biases/scales,
 // zero/negative BN stddivs, and shapes incompatible with the requested network
 // family. Throws lczero::Exception with a specific message.
-void ValidateT74Weights(const pblczero::Weights& weights);
-void ValidateFoldedT74Weights(const MultiHeadWeights& weights);
-void ValidateT79Weights(const pblczero::Weights& weights);
-void ValidateFoldedT79Weights(const MultiHeadWeights& weights);
+void ValidateT74Weights(const pblczero::Weights& weights,
+                        const WeightFormatFlags& flags = {});
+void ValidateFoldedT74Weights(const MultiHeadWeights& weights,
+                              const WeightFormatFlags& flags = {});
+void ValidateT79Weights(const pblczero::Weights& weights,
+                        const WeightFormatFlags& flags = {});
+void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
+                              const WeightFormatFlags& flags = {});
 void ValidateT1Weights(const pblczero::Weights& weights);
 void ValidateFoldedT1Weights(const MultiHeadWeights& weights);
 void ValidateExpectedElements(const std::string& name, int64_t got,
@@ -57,6 +68,7 @@ struct ResidualWeightTensors {
   Tensor se_w2;
   Tensor se_b2;
   Tensor se_b1b2;
+  bool has_se = true;
 };
 
 struct T74WeightTensors {
@@ -67,6 +79,8 @@ struct T74WeightTensors {
   Tensor policy1_b;
   Tensor policy_w;
   Tensor policy_b;
+  Tensor policy_dense_w;
+  Tensor policy_dense_b;
   Tensor policy_idx;
   Tensor value_w;
   Tensor value_b;
@@ -87,6 +101,7 @@ struct T74WeightBlob {
   std::vector<std::byte> bytes;
   uint64_t bytes_used = 0;
   uint32_t policy_channels = 0;
+  uint32_t policy_dense_outputs = 0;
   uint32_t residual_channels = 0;
   uint32_t value_channels = 0;
   uint32_t moves_channels = 0;
@@ -244,11 +259,13 @@ struct T1WeightBlob {
 T74WeightBlob PrepareT74Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64,
                                 bool transpose_gemm = false,
-                                bool use_winograd = false);
+                                bool use_winograd = false,
+                                const WeightFormatFlags& flags = {});
 T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                                 uint64_t max_range, uint64_t alignment = 64,
                                 bool transpose_gemm = false,
-                                bool use_winograd = false);
+                                bool use_winograd = false,
+                                const WeightFormatFlags& flags = {});
 T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
                               uint64_t max_range, uint64_t alignment = 64,
                               bool transpose_gemm = false);

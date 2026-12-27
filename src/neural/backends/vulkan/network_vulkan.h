@@ -114,6 +114,8 @@ class VulkanNetwork final : public Network {
   Tensor t1_value_hidden_;
   Tensor t1_moves_hidden_;
   bool attn_policy_ = false;
+  bool conv_policy_ = false;
+  bool dense_policy_ = false;
   bool attention_body_ = false;
   bool use_winograd_ = false;
   std::unique_ptr<ExpandPlanesLayer> expand_;
@@ -127,6 +129,7 @@ class VulkanNetwork final : public Network {
   std::unique_ptr<InputGatingLayer> t1_gating_;
   std::vector<std::unique_ptr<EncoderBlockLayer>> t1_encoders_;
   std::unique_ptr<PolicyHeadLayer> policy_head_;
+  std::unique_ptr<DensePolicyHeadLayer> dense_policy_head_;
   std::unique_ptr<PolicyAttentionHeadLayer> attn_policy_head_;
   std::vector<std::unique_ptr<PolicyEncoderBlockLayer>> policy_encoders_;
   std::unique_ptr<FcHeadLayer> value_head_;

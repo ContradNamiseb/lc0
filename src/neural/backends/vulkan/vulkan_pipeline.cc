@@ -70,7 +70,7 @@ const ShaderInfo& GetShaderInfo(KernelId kernel) {
           {"winograd_input", kWinogradInputSpv, std::size(kWinogradInputSpv),
            64, 0, 2, true, true},
           {"winograd_out_in", kWinogradOutInSpv, std::size(kWinogradOutInSpv),
-           128, 4096, 4, true, true},
+           128, 4096, 5, true, true},
           {"winograd_out_gap", kWinogradOutGapSpv,
            std::size(kWinogradOutGapSpv), 128, 512, 4, true, true},
           {"se_fc", kSeFcSpv, std::size(kSeFcSpv), 128, 5632, 6, false, false},

@@ -175,7 +175,8 @@ void SeUnitLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
 
 GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
                      ActivationFunction activation, int output_pitch,
-                     int dst_col_offset, bool has_bias, bool use_slm)
+                     int dst_col_offset, bool has_bias, bool use_slm,
+                     bool output_f32)
     : weights_(weights),
       bias_(bias),
       k_dim_(k_dim),
@@ -184,7 +185,8 @@ GemmLayer::GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
       dst_col_offset_(dst_col_offset),
       activation_(ActivationId(activation)),
       has_bias_(has_bias),
-      use_slm_(use_slm) {
+      use_slm_(use_slm),
+      output_f32_(output_f32) {
   if (k_dim_ <= 0 || (k_dim_ % 8) != 0 || n_dim_ <= 0 || (n_dim_ % 8) != 0 ||
       output_pitch_ < n_dim_ || (output_pitch_ % 8) != 0 ||
       dst_col_offset_ < 0 || (dst_col_offset_ % 8) != 0 ||
@@ -204,8 +206,12 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   const uint64_t rows = static_cast<uint64_t>(m);
   RequireBytes(input, RowsBytes(rows, static_cast<uint64_t>(k_dim_)),
                "GEMM input");
-  RequireBytes(output, RowsBytes(rows, static_cast<uint64_t>(output_pitch_)),
-               "GEMM output");
+  const uint64_t out_bytes =
+      output_f32_
+          ? CheckedMul(CheckedMul(rows, static_cast<uint64_t>(output_pitch_)),
+                       sizeof(float))
+          : RowsBytes(rows, static_cast<uint64_t>(output_pitch_));
+  RequireBytes(output, out_bytes, "GEMM output");
   RequireBytes(
       weights_,
       RowsBytes(static_cast<uint64_t>(n_dim_), static_cast<uint64_t>(k_dim_)),
@@ -219,13 +225,14 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
       arenas.activations.Slice(input), arenas.weights.Slice(weights_),
       has_bias_ ? arenas.weights.Slice(bias_) : arenas.weights.Slice(weights_),
       arenas.activations.Slice(input), arenas.activations.Slice(output)};
+  const uint32_t flags = (has_bias_ ? 1u : 0u) | (output_f32_ ? 4u : 0u);
   if (use_slm_) {
     const GemmF16SlmPush push{static_cast<uint32_t>(m),
                               static_cast<uint32_t>(k_dim_),
                               static_cast<uint32_t>(n_dim_),
                               static_cast<uint32_t>(output_pitch_),
                               activation_,
-                              has_bias_ ? 1u : 0u,
+                              flags,
                               static_cast<uint32_t>(dst_col_offset_),
                               1u,
                               0u,
@@ -259,7 +266,7 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                               static_cast<uint32_t>(n_dim_),
                               static_cast<uint32_t>(output_pitch_),
                               activation_,
-                              has_bias_ ? 1u : 0u,
+                              flags,
                               0u,
                               static_cast<uint32_t>(dst_col_offset_),
                               1.0f};
@@ -790,17 +797,18 @@ void PolicyAttentionHeadLayer::Eval(CommandRecorder& recorder,
 }
 
 HeadsLayer::HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm,
-                       int hidden_value, int hidden_moves)
+                       int hidden_value, int hidden_moves, bool wdl)
     : wv_(wv),
       bv_(bv),
       wm_(wm),
       bm_(bm),
       hidden_value_(hidden_value),
-      hidden_moves_(hidden_moves) {
-  if (hidden_value_ <= 0 || (hidden_value_ % 8) != 0 || hidden_moves_ <= 0 ||
+      hidden_moves_(hidden_moves),
+      wdl_(wdl) {
+  if (hidden_value_ <= 0 || (hidden_value_ % 8) != 0 || hidden_moves_ < 0 ||
       (hidden_moves_ % 8) != 0) {
     throw Exception(
-        "Vulkan heads hidden sizes must be positive multiples of 8.");
+        "Vulkan heads hidden sizes must be non-negative multiples of 8.");
   }
 }
 
@@ -810,14 +818,20 @@ void HeadsLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const uint32_t nsub = 128u / subgroup_size;
   const uint32_t grid = BatchGrid(n, nsub);
+  const uint32_t flags = wdl_ ? 0u : 2u;
   const HeadsWdlMlhPush push{static_cast<uint32_t>(n),
                              static_cast<uint32_t>(hidden_value_),
-                             static_cast<uint32_t>(hidden_moves_), 0u};
+                             static_cast<uint32_t>(hidden_moves_), flags};
+  const bool has_mlh = hidden_moves_ > 0;
   const std::array<BufferSlice, 8> bindings = {
-      arenas.activations.Slice(hv), arenas.activations.Slice(hm),
-      arenas.weights.Slice(wv_),    arenas.weights.Slice(bv_),
-      arenas.weights.Slice(wm_),    arenas.weights.Slice(bm_),
-      arenas.io.Slice(wdl),         arenas.io.Slice(mlh)};
+      arenas.activations.Slice(hv),
+      arenas.activations.Slice(has_mlh ? hm : hv),
+      arenas.weights.Slice(wv_),
+      arenas.weights.Slice(bv_),
+      arenas.weights.Slice(has_mlh ? wm_ : wv_),
+      arenas.weights.Slice(has_mlh ? bm_ : bv_),
+      arenas.io.Slice(wdl),
+      arenas.io.Slice(mlh)};
   recorder.Dispatch(KernelId::kHeadsWdlMlh, grid, 1, 1, push, bindings,
                     emit_barrier);
 }
@@ -826,13 +840,38 @@ ResidualBlockLayer::ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2,
                                        SeUnitLayer se)
     : conv1_(conv1), conv2_(conv2), se_(se) {}
 
+ResidualBlockLayer::ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2,
+                                       int channels,
+                                       ActivationFunction activation)
+    : conv1_(conv1),
+      conv2_(conv2),
+      channels_(channels),
+      activation_(ActivationId(activation)) {
+  if (channels_ <= 0 || (channels_ % 8) != 0) {
+    throw Exception("Vulkan residual channels must be positive multiples of 8.");
+  }
+}
+
 void ResidualBlockLayer::Eval(CommandRecorder& recorder,
                               const LayerArenas& arenas, int n, Tensor residual,
                               Tensor conv_hidden, Tensor conv_out,
                               uint32_t subgroup_size) const {
   conv1_.Eval(recorder, arenas, n, residual, conv_hidden, subgroup_size);
   conv2_.Eval(recorder, arenas, n, conv_hidden, conv_out, subgroup_size);
-  se_.Eval(recorder, arenas, n, conv_out, residual, conv_hidden);
+  if (se_.has_value()) {
+    se_->Eval(recorder, arenas, n, conv_out, residual, conv_hidden);
+    return;
+  }
+  const uint64_t total = CheckedMul(CheckedMul(static_cast<uint64_t>(n), 64u),
+                                    static_cast<uint64_t>(channels_));
+  const uint32_t grid = static_cast<uint32_t>(DivUp(total, 8u * 256u));
+  const ResidualActPush push{static_cast<uint32_t>(total),
+                             static_cast<uint32_t>(channels_), activation_, 0u};
+  const std::array<BufferSlice, 4> bindings = {
+      arenas.activations.Slice(conv_out), arenas.activations.Slice(residual),
+      arenas.activations.Slice(conv_out),
+      arenas.activations.Slice(conv_hidden)};
+  recorder.Dispatch(KernelId::kResidualAct, grid, 1, 1, push, bindings);
 }
 
 PolicyHeadLayer::PolicyHeadLayer(Conv3x3Layer conv1, Conv3x3Layer conv2,
@@ -846,6 +885,21 @@ void PolicyHeadLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
   conv1_.Eval(recorder, arenas, n, input, scratch1, subgroup_size);
   conv2_.Eval(recorder, arenas, n, scratch1, scratch2, subgroup_size);
   map_.Eval(recorder, arenas, n, scratch2, output);
+}
+
+DensePolicyHeadLayer::DensePolicyHeadLayer(GemmLayer conv, GemmLayer fc,
+                                           PolicyMapLayer map)
+    : conv_(conv), fc_(fc), map_(map) {}
+
+void DensePolicyHeadLayer::Eval(CommandRecorder& recorder,
+                                const LayerArenas& arenas, int n, Tensor input,
+                                Tensor scratch, Tensor logits_f32,
+                                Tensor output, uint32_t subgroup_size,
+                                bool emit_barrier) const {
+  const int rows = static_cast<int>(CheckedMul(static_cast<uint64_t>(n), 64));
+  conv_.Eval(recorder, arenas, rows, input, scratch, subgroup_size);
+  fc_.Eval(recorder, arenas, n, scratch, logits_f32, subgroup_size);
+  map_.Eval(recorder, arenas, n, logits_f32, output, emit_barrier);
 }
 
 namespace {
@@ -935,9 +989,10 @@ void WinogradInputConvLayer::Eval(CommandRecorder& recorder,
   // FLAGS=3: write both NHWC skip (y_out) and block-0 conv1 V (v_buf).
   const WinogradOutInPush out_push{nb, static_cast<uint32_t>(output_channels_),
                                    activation_, 3u};
-  const std::array<BufferSlice, 4> out_bindings = {
+  const std::array<BufferSlice, 5> out_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(bias_),
-      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
+      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf),
+      arenas.activations.Slice(m_buf)};
   recorder.Dispatch(KernelId::kWinogradOutIn,
                     static_cast<uint32_t>(
                         DivUp(static_cast<uint64_t>(output_channels_), 32u)),
@@ -959,15 +1014,20 @@ WinogradResidualBlockLayer::WinogradResidualBlockLayer(
       channels_(channels),
       se_hidden_(se_hidden),
       activation_(ActivationId(activation)),
+      has_se_(weights.has_se),
       write_v_next_(write_v_next),
-      fused_se_((channels == 128 || channels == 192) && se_hidden > 0 &&
+      fused_se_(weights.has_se && (channels == 128 || channels == 192) &&
+                se_hidden > 0 &&
                 se_hidden <= static_cast<int>(kMaxWinogradFusedSeHidden) &&
-                (se_hidden % 8) == 0),
-      se_unit_(weights.se_w1, weights.se_b1, weights.se_w2, weights.se_b2,
-               channels, se_hidden, activation, /*transposed_weights=*/true) {
+                (se_hidden % 8) == 0) {
   if (channels_ <= 0 || channels_ > static_cast<int>(kMaxSeChannels) ||
       (channels_ % 8) != 0) {
     throw Exception("Unsupported Vulkan Winograd residual channels.");
+  }
+  if (has_se_) {
+    se_unit_.emplace(weights.se_w1, weights.se_b1, weights.se_w2,
+                     weights.se_b2, channels, se_hidden, activation,
+                     /*transposed_weights=*/true);
   }
 }
 
@@ -985,15 +1045,29 @@ void WinogradResidualBlockLayer::Eval(CommandRecorder& recorder,
 
   // FLAGS=2: fused conv1 OutputTransform + bias + act + conv2 InputTransform.
   const WinogradOutInPush out1_push{nb, c, activation_, 2u};
-  const std::array<BufferSlice, 4> out1_bindings = {
+  const std::array<BufferSlice, 5> out1_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(conv1_b_),
-      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf)};
+      arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf),
+      arenas.activations.Slice(m_buf)};
   recorder.Dispatch(KernelId::kWinogradOutIn,
                     static_cast<uint32_t>(DivUp(c, 32u)), nb, 1u, out1_push,
                     out1_bindings);
 
   DispatchWinogradGemm(recorder, arenas, n, channels_, channels_, conv2_w_,
                        v_buf, m_buf);
+
+  if (!has_se_) {
+    const uint32_t flags = 1u | (write_v_next_ ? 2u : 0u) | 4u;
+    const WinogradOutInPush out2_push{nb, c, activation_, flags};
+    const std::array<BufferSlice, 5> out2_bindings = {
+        arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),
+        arenas.activations.Slice(y_out), arenas.activations.Slice(v_buf),
+        arenas.activations.Slice(skip)};
+    recorder.Dispatch(KernelId::kWinogradOutIn,
+                      static_cast<uint32_t>(DivUp(c, 32u)), nb, 1u, out2_push,
+                      out2_bindings);
+    return;
+  }
 
   if (fused_se_) {
     const KernelId se_kernel = (channels_ == 128) ? KernelId::kWinogradOutSe128
@@ -1045,13 +1119,14 @@ void WinogradResidualBlockLayer::Eval(CommandRecorder& recorder,
 
   // Fallback generic Winograd residual path when se_gap/se_sb are omitted.
   const WinogradOutInPush out2_push{nb, c, 0u /*ACT_NONE*/, 1u};
-  const std::array<BufferSlice, 4> out2_bindings = {
+  const std::array<BufferSlice, 5> out2_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(conv2_b_),
-      arenas.activations.Slice(v_buf), arenas.activations.Slice(m_buf)};
+      arenas.activations.Slice(v_buf), arenas.activations.Slice(m_buf),
+      arenas.activations.Slice(m_buf)};
   recorder.Dispatch(KernelId::kWinogradOutIn,
                     static_cast<uint32_t>(DivUp(c, 32u)), nb, 1u, out2_push,
                     out2_bindings);
-  se_unit_.Eval(recorder, arenas, n, v_buf, skip, y_out);
+  se_unit_->Eval(recorder, arenas, n, v_buf, skip, y_out);
   if (write_v_next_) {
     DispatchWinogradInputTransform(recorder, arenas, n, channels_, y_out,
                                    v_buf);
@@ -1082,9 +1157,10 @@ void WinogradPolicyHeadLayer::Eval(CommandRecorder& recorder,
                        v_buf, m_buf);
   const WinogradOutInPush p1_push{nb, static_cast<uint32_t>(channels_),
                                   activation_, 2u};
-  const std::array<BufferSlice, 4> p1_bindings = {
+  const std::array<BufferSlice, 5> p1_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(policy1_b_),
-      arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf)};
+      arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf),
+      arenas.activations.Slice(m_buf)};
   recorder.Dispatch(
       KernelId::kWinogradOutIn,
       static_cast<uint32_t>(DivUp(static_cast<uint64_t>(channels_), 32u)), nb,
@@ -1094,9 +1170,10 @@ void WinogradPolicyHeadLayer::Eval(CommandRecorder& recorder,
                        policy2_w_, v_buf, m_buf);
   const WinogradOutInPush p2_push{nb, static_cast<uint32_t>(policy_channels_),
                                   0u, 1u};  // ACT_NONE, NHWC write only
-  const std::array<BufferSlice, 4> p2_bindings = {
+  const std::array<BufferSlice, 5> p2_bindings = {
       arenas.activations.Slice(m_buf), arenas.weights.Slice(policy2_b_),
-      arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf)};
+      arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf),
+      arenas.activations.Slice(m_buf)};
   recorder.Dispatch(KernelId::kWinogradOutIn,
                     static_cast<uint32_t>(
                         DivUp(static_cast<uint64_t>(policy_channels_), 32u)),

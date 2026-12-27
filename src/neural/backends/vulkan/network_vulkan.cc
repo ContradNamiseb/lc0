@@ -67,6 +67,10 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   const auto& network_format = file.format().network_format();
   attn_policy_ =
       network_format.policy() == pblczero::NetworkFormat::POLICY_ATTENTION;
+  conv_policy_ =
+      network_format.policy() == pblczero::NetworkFormat::POLICY_CONVOLUTION;
+  dense_policy_ =
+      network_format.policy() == pblczero::NetworkFormat::POLICY_CLASSICAL;
   attention_body_ =
       network_format.network() ==
       pblczero::NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT;
@@ -167,12 +171,22 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     throw Exception("Value head '" + value_head +
                     "' is not supported by the Vulkan backend yet.");
   }
+  const bool has_moves_left_weights =
+      file.format().network_format().moves_left() ==
+      pblczero::NetworkFormat::MOVES_LEFT_V1;
+  const bool require_se =
+      network_format.network() ==
+      pblczero::NetworkFormat::NETWORK_SE_WITH_HEADFORMAT;
+  const WeightFormatFlags validate_flags{wdl_, has_moves_left_weights,
+                                         conv_policy_, require_se};
+  const WeightFormatFlags prepare_flags{wdl_, moves_left_, conv_policy_,
+                                        require_se};
   if (attention_body_) {
     ValidateFoldedT1Weights(weights);
   } else if (attn_policy_) {
-    ValidateFoldedT79Weights(weights);
+    ValidateFoldedT79Weights(weights, validate_flags);
   } else {
-    ValidateFoldedT74Weights(weights);
+    ValidateFoldedT74Weights(weights, validate_flags);
   }
 
   const auto mish_net = file.format().network_format().default_activation() ==
@@ -236,6 +250,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
   int hidden_moves = 0;
   uint32_t se_hidden = 0;
   int policy_channels = 0;
+  int policy_dense_outputs = 0;
   int policy_embedding = 0;
   int policy_d_model = 0;
   int policy_encoder_heads = 0;
@@ -279,7 +294,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     }
   } else if (attn_policy_) {
     t79_blob = PrepareT79Weights(weights, max_range, context_->ArenaAlignment(),
-                                 use_slm_gemm, use_winograd_);
+                                 use_slm_gemm, use_winograd_, prepare_flags);
     t79_weights_ = t79_blob.tensors;
     weight_bytes = t79_blob.bytes_used;
     weight_data = &t79_blob.bytes;
@@ -296,8 +311,8 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     hidden_moves = static_cast<int>(t79_blob.hidden_moves_channels);
     se_hidden = t79_blob.se_hidden;
     if (channels <= 0 || policy_embedding <= 0 || policy_d_model <= 0 ||
-        value_channels <= 0 || moves_channels <= 0 || hidden_value <= 0 ||
-        hidden_moves <= 0) {
+        value_channels <= 0 || hidden_value <= 0 ||
+        (moves_left_ && (moves_channels <= 0 || hidden_moves <= 0))) {
       throw Exception("Unsupported Vulkan attention-policy dimensions.");
     }
     if (!t79_weights_.policy_encoder.empty() &&
@@ -307,7 +322,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     }
   } else {
     blob = PrepareT74Weights(weights, max_range, context_->ArenaAlignment(),
-                             use_slm_gemm, use_winograd_);
+                             use_slm_gemm, use_winograd_, prepare_flags);
     weights_ = blob.tensors;
     weight_bytes = blob.bytes_used;
     weight_data = &blob.bytes;
@@ -318,13 +333,28 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     hidden_moves = static_cast<int>(blob.hidden_moves_channels);
     se_hidden = blob.se_hidden;
     policy_channels = static_cast<int>(blob.policy_channels);
+    policy_dense_outputs = static_cast<int>(blob.policy_dense_outputs);
     if (channels <= 0 || policy_channels <= 0 || value_channels <= 0 ||
-        moves_channels <= 0 || hidden_value <= 0 || hidden_moves <= 0) {
-      throw Exception("Unsupported Vulkan convolution-policy dimensions.");
+        hidden_value <= 0 || (dense_policy_ && policy_dense_outputs <= 0) ||
+        (moves_left_ && (moves_channels <= 0 || hidden_moves <= 0))) {
+      throw Exception("Unsupported Vulkan convolution/classical dimensions.");
     }
   }
   const bool use_fused_attn = attention_body_ && use_slm_gemm &&
                               subgroup_size_ == 16u && encoder_depth == 32;
+  bool any_se_blocks = false;
+  bool any_non_se_blocks = false;
+  if (!attention_body_) {
+    const auto& residual_weights =
+        attn_policy_ ? t79_weights_.residual : weights_.residual;
+    for (const auto& rw : residual_weights) {
+      if (rw.has_se) {
+        any_se_blocks = true;
+      } else {
+        any_non_se_blocks = true;
+      }
+    }
+  }
 
   // Preflight every kernel used by the net before allocating buffers.
   std::vector<KernelId> kernels;
@@ -348,20 +378,22 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     kernels = {KernelId::kExpandPlanes, KernelId::kWinogradInput,
                KernelId::kWinogradOutIn, KernelId::kPolicyMap,
                KernelId::kHeadsWdlMlh};
-    const bool fused_se_128 =
-        channels == 128 && se_hidden > 0 &&
-        se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
-    const bool fused_se_192 =
-        channels == 192 && se_hidden > 0 &&
-        se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
-    if (fused_se_128) {
-      kernels.push_back(KernelId::kWinogradOutSe128);
-    } else if (fused_se_192) {
-      kernels.push_back(KernelId::kWinogradOutSe192);
-    } else {
-      kernels.push_back(KernelId::kWinogradOutGap);
-      kernels.push_back(KernelId::kSeFc);
-      kernels.push_back(KernelId::kSeApplyWinoIn);
+    if (any_se_blocks) {
+      const bool fused_se_128 =
+          channels == 128 && se_hidden > 0 &&
+          se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
+      const bool fused_se_192 =
+          channels == 192 && se_hidden > 0 &&
+          se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
+      if (fused_se_128) {
+        kernels.push_back(KernelId::kWinogradOutSe128);
+      } else if (fused_se_192) {
+        kernels.push_back(KernelId::kWinogradOutSe192);
+      } else {
+        kernels.push_back(KernelId::kWinogradOutGap);
+        kernels.push_back(KernelId::kSeFc);
+        kernels.push_back(KernelId::kSeApplyWinoIn);
+      }
     }
     if (attn_policy_) {
       kernels.push_back(use_slm_gemm ? KernelId::kPolicyAttnQkF16
@@ -376,7 +408,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     }
   } else {
     kernels = {KernelId::kExpandPlanes, KernelId::kConv3x3Direct,
-               KernelId::kSeUnit, KernelId::kPolicyMap, KernelId::kHeadsWdlMlh};
+               KernelId::kPolicyMap, KernelId::kHeadsWdlMlh};
+    if (any_se_blocks) kernels.push_back(KernelId::kSeUnit);
+    if (any_non_se_blocks) kernels.push_back(KernelId::kResidualAct);
     if (attn_policy_) {
       kernels.push_back(KernelId::kPolicyAttnQk);
       kernels.push_back(KernelId::kPromotionLogits);
@@ -498,7 +532,7 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       // (policy_channels can exceed the residual width).
       const uint64_t wino_channels =
           std::max({uint64_t{112}, static_cast<uint64_t>(channels),
-                    static_cast<uint64_t>(attn_policy_ ? 0 : policy_channels)});
+                    static_cast<uint64_t>(conv_policy_ ? policy_channels : 0)});
       const uint64_t wino_bytes =
           CheckedMul(CheckedMul(36u, CheckedMul(batch, 4u)),
                      CheckedMul(wino_channels, sizeof(uint16_t)));
@@ -507,13 +541,18 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
       const bool fused_se_block =
           (channels == 128 || channels == 192) && se_hidden > 0 &&
           se_hidden <= static_cast<uint32_t>(kMaxWinogradFusedSeHidden);
-      if (!fused_se_block) {
+      if (any_se_blocks && !fused_se_block) {
         se_gap_ = plan(CheckedMul(
             CheckedMul(batch, static_cast<uint64_t>(channels)), sizeof(float)));
         se_sb_ = plan(CheckedMul(
             CheckedMul(batch, CheckedMul(2u, static_cast<uint64_t>(channels))),
             sizeof(float)));
       }
+    }
+    if (dense_policy_) {
+      policy_logits_ = plan(CheckedMul(
+          CheckedMul(batch, static_cast<uint64_t>(policy_dense_outputs)),
+          sizeof(float)));
     }
     if (attn_policy_) {
       policy_embed_ =
@@ -576,9 +615,9 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
     wino_blocks_.reserve(residual_weights.size());
     for (size_t i = 0; i < residual_weights.size(); ++i) {
       const bool is_last = (i + 1 == residual_weights.size());
-      // T74 conv policy1 consumes V_next from the last block; T79 attention
-      // policy reads NHWC directly and does not need V_next.
-      const bool write_v_next = !is_last || !attn_policy_;
+      // Conv policy1 consumes V_next from the last block; attention and dense
+      // policy heads read NHWC directly and do not need V_next.
+      const bool write_v_next = !is_last || conv_policy_;
       wino_blocks_.emplace_back(residual_weights[i], channels,
                                 static_cast<int>(se_hidden), default_activation,
                                 write_v_next);
@@ -597,9 +636,15 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
                          default_activation);
       Conv3x3Layer conv2(rw.conv2_w, rw.conv2_b, channels, channels,
                          ACTIVATION_NONE);
-      SeUnitLayer se(rw.se_w1, rw.se_b1, rw.se_w2, rw.se_b2, channels,
-                     static_cast<int>(se_hidden), default_activation);
-      blocks_.push_back(std::make_unique<ResidualBlockLayer>(conv1, conv2, se));
+      if (rw.has_se) {
+        SeUnitLayer se(rw.se_w1, rw.se_b1, rw.se_w2, rw.se_b2, channels,
+                       static_cast<int>(se_hidden), default_activation);
+        blocks_.push_back(
+            std::make_unique<ResidualBlockLayer>(conv1, conv2, se));
+      } else {
+        blocks_.push_back(std::make_unique<ResidualBlockLayer>(
+            conv1, conv2, channels, default_activation));
+      }
     }
   }
 
@@ -655,6 +700,18 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
             1.0f, use_slm_gemm));
       }
     }
+  } else if (dense_policy_) {
+    GemmLayer pol_conv(weights_.policy_w, weights_.policy_b, channels,
+                       policy_channels, default_activation, 0, 0, true,
+                       use_slm_gemm);
+    GemmLayer pol_fc(weights_.policy_dense_w, weights_.policy_dense_b,
+                     policy_channels * 64, policy_dense_outputs,
+                     ACTIVATION_NONE, 0, 0, true, use_slm_gemm,
+                     /*output_f32=*/true);
+    PolicyMapLayer policy_map(weights_.policy_idx, policy_dense_outputs,
+                              /*input_f32=*/true);
+    dense_policy_head_ = std::make_unique<DensePolicyHeadLayer>(
+        pol_conv, pol_fc, policy_map);
   } else if (use_winograd_) {
     PolicyMapLayer policy_map(weights_.policy_idx, policy_channels * 64);
     wino_policy_head_ = std::make_unique<WinogradPolicyHeadLayer>(
@@ -708,15 +765,27 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
                      default_activation, 0, 0, true, use_slm_gemm);
   value_head_ = std::make_unique<FcHeadLayer>(value_conv, value_fc);
 
-  GemmLayer moves_conv(moves_w, moves_b, channels, moves_channels,
+  if (moves_left_) {
+    GemmLayer moves_conv(moves_w, moves_b, channels, moves_channels,
+                         default_activation, 0, 0, true, use_slm_gemm);
+    GemmLayer moves_fc(ip1_mov_w, ip1_mov_b, moves_channels * 64, hidden_moves,
                        default_activation, 0, 0, true, use_slm_gemm);
-  GemmLayer moves_fc(ip1_mov_w, ip1_mov_b, moves_channels * 64, hidden_moves,
-                     default_activation, 0, 0, true, use_slm_gemm);
-  moves_head_ = std::make_unique<FcHeadLayer>(moves_conv, moves_fc);
+    moves_head_ = std::make_unique<FcHeadLayer>(moves_conv, moves_fc);
+  }
 
   heads_ = std::make_unique<HeadsLayer>(ip2_val_w, ip2_val_b, ip2_mov_w,
-                                        ip2_mov_b, hidden_value, hidden_moves);
+                                        ip2_mov_b, hidden_value,
+                                        moves_left_ ? hidden_moves : 0, wdl_);
 
+  const uint32_t fc_head_dispatches =
+      (moves_left_ ? 2u : 1u) * FcHeadLayer::kDispatchCount;
+  const uint32_t policy_dispatches =
+      attn_policy_
+          ? PolicyAttentionHeadLayer::kDispatchCount
+          : (dense_policy_
+                 ? DensePolicyHeadLayer::kDispatchCount
+                 : (use_winograd_ ? WinogradPolicyHeadLayer::kDispatchCount
+                                  : PolicyHeadLayer::kDispatchCount));
   if (attention_body_) {
     dispatch_count_ =
         ExpandPlanesLayer::kDispatchCount +
@@ -724,29 +793,26 @@ VulkanNetwork::VulkanNetwork(const WeightsFile& file,
         InputGatingLayer::kDispatchCount +
         static_cast<uint32_t>(t1_encoders_.size()) *
             EncoderBlockLayer::kDispatchCount +
-        PolicyAttentionHeadLayer::kDispatchCount +
-        2 * FcHeadLayer::kDispatchCount + HeadsLayer::kDispatchCount;
+        PolicyAttentionHeadLayer::kDispatchCount + fc_head_dispatches +
+        HeadsLayer::kDispatchCount;
   } else if (use_winograd_) {
     dispatch_count_ = ExpandPlanesLayer::kDispatchCount +
                       WinogradInputConvLayer::kDispatchCount +
                       static_cast<uint32_t>(wino_blocks_.size()) *
                           WinogradResidualBlockLayer::kDispatchCount +
-                      (attn_policy_ ? PolicyAttentionHeadLayer::kDispatchCount
-                                    : WinogradPolicyHeadLayer::kDispatchCount) +
+                      policy_dispatches +
                       static_cast<uint32_t>(policy_encoders_.size()) *
                           PolicyEncoderBlockLayer::kDispatchCount +
-                      2 * FcHeadLayer::kDispatchCount +
-                      HeadsLayer::kDispatchCount;
+                      fc_head_dispatches + HeadsLayer::kDispatchCount;
   } else {
     dispatch_count_ =
         ExpandPlanesLayer::kDispatchCount + Conv3x3Layer::kDispatchCount +
         static_cast<uint32_t>(blocks_.size()) *
             ResidualBlockLayer::kDispatchCount +
-        (attn_policy_ ? PolicyAttentionHeadLayer::kDispatchCount
-                      : PolicyHeadLayer::kDispatchCount) +
+        policy_dispatches +
         static_cast<uint32_t>(policy_encoders_.size()) *
             PolicyEncoderBlockLayer::kDispatchCount +
-        2 * FcHeadLayer::kDispatchCount + HeadsLayer::kDispatchCount;
+        fc_head_dispatches + HeadsLayer::kDispatchCount;
   }
 
   for (uint32_t bindings = 1; bindings <= kMaxDescriptorBindings; ++bindings) {
@@ -886,9 +952,12 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
                             subgroup_size_, /*emit_barrier=*/false);
     value_head_->Eval(recorder, arenas, batch, t1_x1_, t1_work2_,
                       t1_value_hidden_, subgroup_size_);
-    moves_head_->Eval(recorder, arenas, batch, t1_x1_, t1_work2_,
-                      t1_moves_hidden_, subgroup_size_);
-    heads_->Eval(recorder, arenas, batch, t1_value_hidden_, t1_moves_hidden_,
+    if (moves_left_) {
+      moves_head_->Eval(recorder, arenas, batch, t1_x1_, t1_work2_,
+                        t1_moves_hidden_, subgroup_size_);
+    }
+    heads_->Eval(recorder, arenas, batch, t1_value_hidden_,
+                 moves_left_ ? t1_moves_hidden_ : t1_value_hidden_,
                  io->Value(), io->Moves(), subgroup_size_,
                  /*emit_barrier=*/false);
     return;
@@ -925,6 +994,10 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
     }
     if (attn_policy_) {
       eval_policy_attention(cur);
+    } else if (dense_policy_) {
+      dense_policy_head_->Eval(recorder, arenas, batch, cur, alt,
+                               policy_logits_, io->Policy(), subgroup_size_,
+                               /*emit_barrier=*/false);
     } else {
       wino_policy_head_->Eval(recorder, arenas, batch, wino_v_, wino_m_, alt,
                               io->Policy());
@@ -937,6 +1010,10 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
     }
     if (attn_policy_) {
       eval_policy_attention(cur);
+    } else if (dense_policy_) {
+      dense_policy_head_->Eval(recorder, arenas, batch, cur, alt,
+                               policy_logits_, io->Policy(), subgroup_size_,
+                               /*emit_barrier=*/false);
     } else {
       policy_head_->Eval(recorder, arenas, batch, cur, alt, third, io->Policy(),
                          subgroup_size_);
@@ -945,9 +1022,12 @@ void VulkanNetwork::ForwardEval(CommandRecorder& recorder, InputsOutputs* io,
   value_head_->Eval(recorder, arenas, batch, cur, alt, third, subgroup_size_);
   // Moves head: conv(cur -> alt), fc(alt -> cur). cur is no longer read by any
   // later dispatch except as HM input to heads.
-  moves_head_->Eval(recorder, arenas, batch, cur, alt, cur, subgroup_size_);
-  heads_->Eval(recorder, arenas, batch, third, cur, io->Value(), io->Moves(),
-               subgroup_size_, /*emit_barrier=*/false);
+  if (moves_left_) {
+    moves_head_->Eval(recorder, arenas, batch, cur, alt, cur, subgroup_size_);
+  }
+  heads_->Eval(recorder, arenas, batch, third, moves_left_ ? cur : third,
+               io->Value(), io->Moves(), subgroup_size_,
+               /*emit_barrier=*/false);
 }
 
 void VulkanNetwork::FinishEval(InputsOutputs* io, int batch) {
@@ -1211,7 +1291,8 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
                       NetworkFormat::InputFormat_Name(nf.input()) +
                       " is not supported by the vulkan backend.");
   }
-  if (nf.output() != NetworkFormat::OUTPUT_WDL) {
+  if (nf.output() != NetworkFormat::OUTPUT_WDL &&
+      nf.output() != NetworkFormat::OUTPUT_CLASSICAL) {
     throw Exception("Output format " +
                     NetworkFormat::OutputFormat_Name(nf.output()) +
                     " is not supported by the vulkan backend.");
@@ -1219,12 +1300,14 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
   const bool attention_body =
       nf.network() == NetworkFormat::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT;
   if (nf.network() != NetworkFormat::NETWORK_SE_WITH_HEADFORMAT &&
+      nf.network() != NetworkFormat::NETWORK_CLASSICAL_WITH_HEADFORMAT &&
       !attention_body) {
     throw Exception("Network format " +
                     NetworkFormat::NetworkStructure_Name(nf.network()) +
                     " is not supported by the vulkan backend yet.");
   }
   if (nf.policy() != NetworkFormat::POLICY_CONVOLUTION &&
+      nf.policy() != NetworkFormat::POLICY_CLASSICAL &&
       nf.policy() != NetworkFormat::POLICY_ATTENTION) {
     throw Exception("Policy format " +
                     NetworkFormat::PolicyFormat_Name(nf.policy()) +
@@ -1233,22 +1316,14 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
   if (attention_body && nf.policy() != NetworkFormat::POLICY_ATTENTION) {
     throw Exception("Attention-body networks require POLICY_ATTENTION.");
   }
-  if (nf.value() == NetworkFormat::VALUE_CLASSICAL) {
-    throw Exception(
-        "Value format VALUE_CLASSICAL is not supported by the vulkan backend "
-        "yet.");
-  }
-  if (nf.value() != NetworkFormat::VALUE_WDL) {
+  if (nf.value() != NetworkFormat::VALUE_WDL &&
+      nf.value() != NetworkFormat::VALUE_CLASSICAL) {
     throw Exception("Value format " +
                     NetworkFormat::ValueFormat_Name(nf.value()) +
                     " is not supported by the vulkan backend.");
   }
-  if (nf.moves_left() == NetworkFormat::MOVES_LEFT_NONE) {
-    throw Exception(
-        "Moves left head format MOVES_LEFT_NONE is not supported by the "
-        "vulkan backend yet.");
-  }
-  if (nf.moves_left() != NetworkFormat::MOVES_LEFT_V1) {
+  if (nf.moves_left() != NetworkFormat::MOVES_LEFT_V1 &&
+      nf.moves_left() != NetworkFormat::MOVES_LEFT_NONE) {
     throw Exception("Moves left head format " +
                     NetworkFormat::MovesLeftFormat_Name(nf.moves_left()) +
                     " is not supported by the vulkan backend.");
@@ -1294,12 +1369,17 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
         "Weight encoding is not supported by the vulkan backend yet (LINEAR16 "
         "networks only).");
   }
+  const WeightFormatFlags flags{
+      nf.value() == NetworkFormat::VALUE_WDL,
+      nf.moves_left() == NetworkFormat::MOVES_LEFT_V1,
+      nf.policy() == NetworkFormat::POLICY_CONVOLUTION,
+      nf.network() == NetworkFormat::NETWORK_SE_WITH_HEADFORMAT};
   if (attention_body) {
     ValidateT1Weights(file.weights());
   } else if (nf.policy() == NetworkFormat::POLICY_ATTENTION) {
-    ValidateT79Weights(file.weights());
+    ValidateT79Weights(file.weights(), flags);
   } else {
-    ValidateT74Weights(file.weights());
+    ValidateT74Weights(file.weights(), flags);
   }
   return std::make_unique<VulkanNetwork>(file, options);
 }

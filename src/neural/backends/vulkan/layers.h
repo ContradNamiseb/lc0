@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "kernels.h"
 #include "neural/network_legacy.h"
@@ -86,7 +87,8 @@ class GemmLayer {
  public:
   GemmLayer(Tensor weights, Tensor bias, int k_dim, int n_dim,
             ActivationFunction activation, int output_pitch = 0,
-            int dst_col_offset = 0, bool has_bias = true, bool use_slm = false);
+            int dst_col_offset = 0, bool has_bias = true, bool use_slm = false,
+            bool output_f32 = false);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int m,
             Tensor input, Tensor output, uint32_t subgroup_size,
@@ -102,6 +104,7 @@ class GemmLayer {
   uint32_t activation_ = 0;
   bool has_bias_ = true;
   bool use_slm_ = false;
+  bool output_f32_ = false;
 };
 
 class InputPreprocessAttnLayer {
@@ -320,7 +323,7 @@ class PolicyAttentionHeadLayer {
 class HeadsLayer {
  public:
   HeadsLayer(Tensor wv, Tensor bv, Tensor wm, Tensor bm, int hidden_value,
-             int hidden_moves);
+             int hidden_moves, bool wdl = true);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor hv, Tensor hm, Tensor wdl, Tensor mlh,
@@ -333,14 +336,18 @@ class HeadsLayer {
   Tensor bm_;
   int hidden_value_ = 0;
   int hidden_moves_ = 0;
+  bool wdl_ = true;
 };
 
 class ResidualBlockLayer {
  public:
   ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, SeUnitLayer se);
+  ResidualBlockLayer(Conv3x3Layer conv1, Conv3x3Layer conv2, int channels,
+                     ActivationFunction activation);
   static constexpr uint32_t kDispatchCount = 3;
   // conv1(residual) -> conv_hidden, conv2(conv_hidden) -> conv_out,
-  // se(conv_out, skip=residual) -> conv_hidden. Output ends up in conv_hidden.
+  // se(conv_out, skip=residual) or residual_act(conv_out + residual)
+  // -> conv_hidden. Output ends up in conv_hidden.
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor residual, Tensor conv_hidden, Tensor conv_out,
             uint32_t subgroup_size) const;
@@ -348,7 +355,9 @@ class ResidualBlockLayer {
  private:
   Conv3x3Layer conv1_;
   Conv3x3Layer conv2_;
-  SeUnitLayer se_;
+  std::optional<SeUnitLayer> se_;
+  int channels_ = 0;
+  uint32_t activation_ = 0;
 };
 
 class PolicyHeadLayer {
@@ -362,6 +371,22 @@ class PolicyHeadLayer {
  private:
   Conv3x3Layer conv1_;
   Conv3x3Layer conv2_;
+  PolicyMapLayer map_;
+};
+
+// Classical dense FC policy head: 1x1 conv (C -> P, act) -> FC (P*64 -> 1864
+// fp32) -> policy_map (1864 -> 1858).
+class DensePolicyHeadLayer {
+ public:
+  DensePolicyHeadLayer(GemmLayer conv, GemmLayer fc, PolicyMapLayer map);
+  static constexpr uint32_t kDispatchCount = 3;
+  void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
+            Tensor input, Tensor scratch, Tensor logits_f32, Tensor output,
+            uint32_t subgroup_size, bool emit_barrier = true) const;
+
+ private:
+  GemmLayer conv_;
+  GemmLayer fc_;
   PolicyMapLayer map_;
 };
 
@@ -411,9 +436,10 @@ class WinogradResidualBlockLayer {
   int channels_ = 0;
   int se_hidden_ = 0;
   uint32_t activation_ = 0;
+  bool has_se_ = true;
   bool write_v_next_ = false;
   bool fused_se_ = false;
-  SeUnitLayer se_unit_;
+  std::optional<SeUnitLayer> se_unit_;
 };
 
 // Winograd F(4x4, 3x3) convolution policy head (T74, 5 dispatches total;
