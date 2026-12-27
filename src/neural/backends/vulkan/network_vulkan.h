@@ -188,8 +188,6 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
     const std::optional<WeightsFile>& weights, const OptionsDict& options);
 std::unique_ptr<Network> MakeVulkanNetworkAuto(
     const std::optional<WeightsFile>& weights, const OptionsDict& options);
-std::unique_ptr<Network> MakeVulkanInt8Reject(
-    const std::optional<WeightsFile>& weights, const OptionsDict& options);
 
 }  // namespace vulkan_backend
 }  // namespace lczero

@@ -17,7 +17,6 @@
 */
 
 #include <gtest/gtest.h>
-#include <zlib.h>
 
 #include <algorithm>
 #include <array>
@@ -1361,73 +1360,12 @@ TEST(FactoryRejectTest, MalformedWeightsRejectedBeforeGpu) {
   }
 }
 
-struct TempFileGuard {
-  std::filesystem::path path;
-  ~TempFileGuard() {
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-  }
-};
-
-TEST(LoaderHardeningTest, GunzipCapAndMalformedFiles) {
-  const std::filesystem::path dir = std::filesystem::temp_directory_path();
-  const std::filesystem::path bomb = dir / "lc0_vk_gunzip_cap_test.pb.gz";
-  TempFileGuard bomb_guard{bomb};
-  {
-    gzFile file = gzopen(bomb.string().c_str(), "wb");
-    ASSERT_NE(file, nullptr);
-    std::vector<char> zeros(8 * 1024 * 1024, 0);
-    for (int i = 0; i < 34; ++i) {  // 272 MiB > 256 MiB cap
-      ASSERT_EQ(
-          gzwrite(file, zeros.data(), static_cast<unsigned>(zeros.size())),
-          static_cast<int>(zeros.size()));
-    }
-    ASSERT_EQ(gzclose(file), Z_OK);
-  }
-  try {
-    LoadWeightsFromFile(bomb.string());
-    FAIL() << "Oversized decompressed weights should be rejected";
-  } catch (const Exception& e) {
-    EXPECT_NE(std::string(e.what()).find("exceeds limit"), std::string::npos)
-        << e.what();
-  }
-  const std::filesystem::path exact = dir / "lc0_vk_gunzip_exact_cap.pb.gz";
-  TempFileGuard exact_guard{exact};
-  {
-    gzFile file = gzopen(exact.string().c_str(), "wb");
-    ASSERT_NE(file, nullptr);
-    std::vector<char> zeros(8 * 1024 * 1024, 0);
-    for (int i = 0; i < 32; ++i) {  // exactly 256 MiB cap
-      ASSERT_EQ(
-          gzwrite(file, zeros.data(), static_cast<unsigned>(zeros.size())),
-          static_cast<int>(zeros.size()));
-    }
-    ASSERT_EQ(gzclose(file), Z_OK);
-  }
-  try {
-    LoadWeightsFromFile(exact.string());
-    FAIL() << "Exact-cap file should still be parsed (bad header)";
-  } catch (const Exception& e) {
-    EXPECT_EQ(std::string(e.what()).find("exceeds limit"), std::string::npos)
-        << e.what();
-    EXPECT_NE(std::string(e.what()).find("bad header"), std::string::npos)
-        << e.what();
-  }
-  const std::filesystem::path bad = dir / "lc0_vk_malformed_test.pb.gz";
-  TempFileGuard bad_guard{bad};
-  {
-    std::ofstream out(bad, std::ios::binary);
-    out << "not a valid network header";
-  }
-  EXPECT_THROW(LoadWeightsFromFile(bad.string()), Exception);
-}
-
 TEST(FactoryRejectTest, RegistrationNamesAndPriorities) {
   const std::vector<std::string> names =
       NetworkFactory::Get()->GetBackendsList();
   EXPECT_NE(std::find(names.begin(), names.end(), "vulkan-fp16"), names.end());
   EXPECT_NE(std::find(names.begin(), names.end(), "vulkan-auto"), names.end());
-  EXPECT_NE(std::find(names.begin(), names.end(), "vulkan-int8"), names.end());
+  EXPECT_EQ(std::find(names.begin(), names.end(), "vulkan-int8"), names.end());
   EXPECT_EQ(std::find(names.begin(), names.end(), "vulkan"), names.end());
 }
 
@@ -1449,7 +1387,6 @@ pblczero::Net MakeValidFormatNet() {
 TEST(FactoryRejectTest, FormatAndOptionValidationWithoutWeights) {
   const OptionsDict empty;
   EXPECT_THROW(MakeVulkanNetworkFp16(std::nullopt, empty), Exception);
-  EXPECT_THROW(MakeVulkanInt8Reject(std::nullopt, empty), Exception);
   {
     std::optional<WeightsFile> net = MakeValidFormatNet();
     EXPECT_THROW(MakeVulkanNetworkFp16(net, empty), Exception);

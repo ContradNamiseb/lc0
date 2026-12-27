@@ -1197,10 +1197,19 @@ std::unique_ptr<Network> MakeVulkanNetworkFp16(
   const WeightsFile& file = *weights;
   const auto& nf = file.format().network_format();
   using NetworkFormat = pblczero::NetworkFormat;
-  if (nf.input() != NetworkFormat::INPUT_CLASSICAL_112_PLANE) {
-    throw Exception("Input format " +
-                    NetworkFormat::InputFormat_Name(nf.input()) +
-                    " is not supported by the vulkan backend.");
+  switch (nf.input()) {
+    case NetworkFormat::INPUT_CLASSICAL_112_PLANE:
+    case NetworkFormat::INPUT_112_WITH_CASTLING_PLANE:
+    case NetworkFormat::INPUT_112_WITH_CANONICALIZATION:
+    case NetworkFormat::INPUT_112_WITH_CANONICALIZATION_HECTOPLIES:
+    case NetworkFormat::INPUT_112_WITH_CANONICALIZATION_HECTOPLIES_ARMAGEDDON:
+    case NetworkFormat::INPUT_112_WITH_CANONICALIZATION_V2:
+    case NetworkFormat::INPUT_112_WITH_CANONICALIZATION_V2_ARMAGEDDON:
+      break;
+    default:
+      throw Exception("Input format " +
+                      NetworkFormat::InputFormat_Name(nf.input()) +
+                      " is not supported by the vulkan backend.");
   }
   if (nf.output() != NetworkFormat::OUTPUT_WDL) {
     throw Exception("Output format " +
@@ -1301,18 +1310,9 @@ std::unique_ptr<Network> MakeVulkanNetworkAuto(
   return MakeVulkanNetworkFp16(weights, options);
 }
 
-std::unique_ptr<Network> MakeVulkanInt8Reject(
-    const std::optional<WeightsFile>& /*weights*/,
-    const OptionsDict& /*options*/) {
-  throw Exception(
-      "The vulkan-int8 backend is not supported yet; use vulkan-fp16 for "
-      "LINEAR16 networks.");
-}
-
 }  // namespace vulkan_backend
 
 REGISTER_NETWORK("vulkan-auto", vulkan_backend::MakeVulkanNetworkAuto, 100)
 REGISTER_NETWORK("vulkan-fp16", vulkan_backend::MakeVulkanNetworkFp16, 99)
-REGISTER_NETWORK("vulkan-int8", vulkan_backend::MakeVulkanInt8Reject, 98)
 
 }  // namespace lczero
