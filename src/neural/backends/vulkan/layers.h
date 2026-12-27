@@ -109,13 +109,14 @@ class GemmLayer {
 
 class InputPreprocessAttnLayer {
  public:
-  explicit InputPreprocessAttnLayer(int channels = 176);
+  explicit InputPreprocessAttnLayer(int channels = 176, uint32_t mode = 0);
   static constexpr uint32_t kDispatchCount = 1;
   void Eval(CommandRecorder& recorder, const LayerArenas& arenas, int n,
             Tensor planes, Tensor pos_encoding, Tensor output) const;
 
  private:
   int channels_ = 0;
+  uint32_t mode_ = 0;
 };
 
 class InputGatingLayer {

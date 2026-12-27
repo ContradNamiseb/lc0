@@ -274,11 +274,26 @@ void GemmLayer::Eval(CommandRecorder& recorder, const LayerArenas& arenas,
                     emit_barrier);
 }
 
-InputPreprocessAttnLayer::InputPreprocessAttnLayer(int channels)
-    : channels_(channels) {
-  if (channels_ != 176) {
-    throw Exception(
-        "Vulkan input_preprocess_attn requires 176 channels (112+64).");
+InputPreprocessAttnLayer::InputPreprocessAttnLayer(int channels, uint32_t mode)
+    : channels_(channels), mode_(mode) {
+  if (mode_ == 0u) {
+    if (channels_ != 176) {
+      throw Exception(
+          "Vulkan input_preprocess_attn requires 176 channels (112+64).");
+    }
+  } else if (mode_ == 1u) {
+    if (channels_ != 12) {
+      throw Exception(
+          "Vulkan input_preprocess_attn mode 1 requires 12 channels.");
+    }
+  } else if (mode_ == 2u) {
+    if (channels_ <= 112 || (channels_ % 8) != 0) {
+      throw Exception(
+          "Vulkan input_preprocess_attn mode 2 requires >112 multiple-of-8 "
+          "channels.");
+    }
+  } else {
+    throw Exception("Invalid Vulkan input_preprocess_attn mode.");
   }
 }
 
@@ -291,16 +306,30 @@ void InputPreprocessAttnLayer::Eval(CommandRecorder& recorder,
   RequireBytes(
       planes, CheckedMul(CheckedMul(batch, 112), CheckedMul(64, sizeof(float))),
       "input_preprocess_attn planes");
-  RequireBytes(pos_encoding, CheckedMul(CheckedMul(64, 64), sizeof(float)),
-               "input_preprocess_attn pos_encoding");
+  if (mode_ == 0u) {
+    RequireBytes(pos_encoding, CheckedMul(CheckedMul(64, 64), sizeof(float)),
+                 "input_preprocess_attn pos_encoding");
+  } else if (mode_ == 2u) {
+    RequireBytes(
+        pos_encoding,
+        RowsBytes(CheckedMul(batch, 64),
+                  static_cast<uint64_t>(channels_ - 112)),
+        "input_preprocess_attn dense_pe");
+  }
   RequireBytes(
       output,
       RowsBytes(CheckedMul(batch, 64), static_cast<uint64_t>(channels_)),
       "input_preprocess_attn output");
-  const InputPreprocessAttnPush push{static_cast<uint32_t>(n),
-                                     static_cast<uint32_t>(channels_)};
+  const InputPreprocessAttnPush push{
+      static_cast<uint32_t>(n),
+      (mode_ << 30u) | static_cast<uint32_t>(channels_)};
+  const BufferSlice pe_slice =
+      (mode_ == 0u)
+          ? arenas.weights.Slice(pos_encoding)
+          : ((mode_ == 2u) ? arenas.activations.Slice(pos_encoding)
+                           : arenas.activations.Slice(planes));
   const std::array<BufferSlice, 3> bindings = {
-      arenas.activations.Slice(planes), arenas.weights.Slice(pos_encoding),
+      arenas.activations.Slice(planes), pe_slice,
       arenas.activations.Slice(output)};
   recorder.Dispatch(KernelId::kInputPreprocessAttn, 64,
                     static_cast<uint32_t>(n), 1, push, bindings);

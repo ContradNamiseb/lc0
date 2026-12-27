@@ -40,6 +40,15 @@ struct WeightFormatFlags {
   bool require_se = true;   // false permits residual blocks without SE units
 };
 
+struct T1FormatFlags {
+  bool pe_dense = false;
+  bool multihead = false;
+  bool wdl = true;
+  bool moves_left = true;
+  std::string policy_head = "vanilla";
+  std::string value_head = "winner";
+};
+
 // Strict A3/A4 weight validation on the raw protobuf message, before any
 // MultiHeadWeights folding or GPU allocation. Rejects INT8 (raw encoding 5),
 // unknown encodings, malformed dims/sizes, NaN/Inf weights/biases/scales,
@@ -53,8 +62,10 @@ void ValidateT79Weights(const pblczero::Weights& weights,
                         const WeightFormatFlags& flags = {});
 void ValidateFoldedT79Weights(const MultiHeadWeights& weights,
                               const WeightFormatFlags& flags = {});
-void ValidateT1Weights(const pblczero::Weights& weights);
-void ValidateFoldedT1Weights(const MultiHeadWeights& weights);
+void ValidateT1Weights(const pblczero::Weights& weights,
+                       const T1FormatFlags& flags = {});
+void ValidateFoldedT1Weights(const MultiHeadWeights& weights,
+                             const T1FormatFlags& flags = {});
 void ValidateExpectedElements(const std::string& name, int64_t got,
                               int64_t expected);
 
@@ -201,10 +212,20 @@ struct EncoderWeightTensors {
 };
 
 struct T1WeightTensors {
+  Tensor ip_emb_preproc_w;
+  Tensor ip_emb_preproc_b;
   Tensor ip_emb_w;
   Tensor ip_emb_b;
+  Tensor ip_emb_ln_gamma;
+  Tensor ip_emb_ln_beta;
   Tensor gate_mult;
   Tensor gate_add;
+  Tensor ip_emb_ffn1_w;
+  Tensor ip_emb_ffn1_b;
+  Tensor ip_emb_ffn2_w;
+  Tensor ip_emb_ffn2_b;
+  Tensor ip_emb_ffn_ln_gamma;
+  Tensor ip_emb_ffn_ln_beta;
   Tensor pos_encoding;
   std::vector<EncoderWeightTensors> encoder;
   Tensor smolgen_global_w;
@@ -218,6 +239,7 @@ struct T1WeightTensors {
   Tensor policy_qk_b;
   Tensor policy_ppo_w;
   Tensor policy_idx;
+  std::vector<PolicyEncoderWeightTensors> policy_encoder;
   Tensor value_w;
   Tensor value_b;
   Tensor ip1_val_w;
@@ -236,7 +258,10 @@ struct T1WeightBlob {
   T1WeightTensors tensors;
   std::vector<std::byte> bytes;
   uint64_t bytes_used = 0;
+  uint32_t preproc_channels = 64;
   uint32_t embedding_channels = 0;
+  uint32_t emb_ffn_dff = 0;
+  bool has_input_gating = true;
   uint32_t encoder_heads = 0;
   uint32_t encoder_depth = 0;
   uint32_t encoder_d_model = 0;
@@ -246,6 +271,10 @@ struct T1WeightBlob {
   uint32_t smolgen_outputs = 0;
   uint32_t policy_embedding_channels = 0;
   uint32_t policy_d_model = 0;
+  uint32_t policy_encoder_heads = 0;
+  uint32_t policy_encoder_depth = 0;
+  uint32_t policy_encoder_d_model = 0;
+  uint32_t policy_encoder_dff = 0;
   uint32_t value_channels = 0;
   uint32_t moves_channels = 0;
   uint32_t hidden_value_channels = 0;
@@ -268,7 +297,8 @@ T79WeightBlob PrepareT79Weights(const MultiHeadWeights& weights,
                                 const WeightFormatFlags& flags = {});
 T1WeightBlob PrepareT1Weights(const MultiHeadWeights& weights,
                               uint64_t max_range, uint64_t alignment = 64,
-                              bool transpose_gemm = false);
+                              bool transpose_gemm = false,
+                              const T1FormatFlags& flags = {});
 
 }  // namespace vulkan_backend
 }  // namespace lczero

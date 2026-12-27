@@ -101,6 +101,7 @@ class VulkanNetwork final : public Network {
   Tensor policy_encoder_qkv_;
   Tensor policy_encoder_prob_;
   Tensor t1_planes_;
+  Tensor t1_pe_dense_;
   Tensor t1_pre_;
   Tensor t1_x_;
   Tensor t1_x1_;
@@ -117,6 +118,7 @@ class VulkanNetwork final : public Network {
   bool conv_policy_ = false;
   bool dense_policy_ = false;
   bool attention_body_ = false;
+  bool pe_dense_ = false;
   bool use_winograd_ = false;
   std::unique_ptr<ExpandPlanesLayer> expand_;
   std::unique_ptr<Conv3x3Layer> input_conv_;
@@ -124,9 +126,15 @@ class VulkanNetwork final : public Network {
   std::unique_ptr<WinogradInputConvLayer> wino_input_conv_;
   std::vector<WinogradResidualBlockLayer> wino_blocks_;
   std::unique_ptr<WinogradPolicyHeadLayer> wino_policy_head_;
+  std::unique_ptr<InputPreprocessAttnLayer> t1_preproc_extract_;
+  std::unique_ptr<GemmLayer> t1_preproc_gemm_;
   std::unique_ptr<InputPreprocessAttnLayer> t1_preprocess_;
   std::unique_ptr<GemmLayer> t1_embed_;
+  std::unique_ptr<LayernormLayer> t1_emb_ln_;
   std::unique_ptr<InputGatingLayer> t1_gating_;
+  std::unique_ptr<GemmLayer> t1_emb_ffn1_;
+  std::unique_ptr<GemmLayer> t1_emb_ffn2_;
+  std::unique_ptr<LayernormLayer> t1_emb_ffn_ln_;
   std::vector<std::unique_ptr<EncoderBlockLayer>> t1_encoders_;
   std::unique_ptr<PolicyHeadLayer> policy_head_;
   std::unique_ptr<DensePolicyHeadLayer> dense_policy_head_;

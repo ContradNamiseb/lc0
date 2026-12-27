@@ -37,14 +37,15 @@
 layout(local_size_x = 64) in;  // one workgroup per (n, hw)
 layout(push_constant) uniform PC {
   uint N;     // positions
-  uint OPAD;  // output channel pitch (multiple of 8); 112 + 64 = 176
+  uint OPAD;  // bits 31..30: mode (0=PE_MAP, 1=PE_DENSE extract 12ch,
+              // 2=PE_DENSE concat); bits 29..0: output channels
 } pc;
 
 layout(std430, set = 0, binding = 0) readonly buffer Planes { uint planes_el[]; };  // fp32 bits, [N][112][64] NCHW
-layout(std430, set = 0, binding = 1) readonly buffer PE     { uint pe_el[]; };      // fp32 bits, [64][64]
-layout(std430, set = 0, binding = 2) writeonly buffer Out   { uint out_el[]; };     // fp16 pairs, [N][64][OPAD]
+layout(std430, set = 0, binding = 1) readonly buffer PE     { uint pe_el[]; };      // mode 0: fp32 [64][64]; mode 2: fp16 pairs [N][64][enc_ch]
+layout(std430, set = 0, binding = 2) writeonly buffer Out   { uint out_el[]; };     // fp16 pairs, [N][64][opad]
 
-float chan(const uint n, const uint hw, const uint c) {
+float chan_map(const uint n, const uint hw, const uint c) {
   float x = 0.0f;
   if (c < 112u) {
     x = uintBitsToFloat(planes_el[(n * 112u + c) * 64u + hw]);
@@ -54,19 +55,71 @@ float chan(const uint n, const uint hw, const uint c) {
   return x;
 }
 
+float plane_val(const uint n, const uint hw, const uint c) {
+  return uintBitsToFloat(planes_el[(n * 112u + c) * 64u + hw]);
+}
+
 void main() {
-  if ((pc.OPAD & 7u) != 0u) return;  // workgroup-uniform
+  const uint mode = pc.OPAD >> 30u;
+  const uint opad = pc.OPAD & 0x3fffffffu;
   const uint n = gl_WorkGroupID.y;
   const uint hw = gl_WorkGroupID.x;
   if (n >= pc.N || hw >= 64u) return;  // workgroup-uniform
-  const uint nvec = pc.OPAD >> 3;      // vec8 chunks per token
+
+  if (mode == 1u) {
+    // PE_DENSE step 1: extract first 12 planes [N][112][64] -> [N][64][12] fp16.
+    const uint pair = gl_LocalInvocationID.x;
+    if (pair < 6u) {
+      const uint c = pair * 2u;
+      out_el[(n * 64u + hw) * 6u + pair] = packHalf2x16Clamped(
+          vec2(plane_val(n, hw, c), plane_val(n, hw, c + 1u)));
+    }
+    return;
+  }
+
+  if ((opad & 7u) != 0u) return;  // workgroup-uniform
+  const uint nvec = opad >> 3;    // vec8 chunks per token
+
+  if (mode == 2u) {
+    // PE_DENSE step 2: concat 112 planes (fp32 NCHW) + dense PE (fp16 NHWC).
+    if (opad <= 112u) return;
+    const uint enc_ch = opad - 112u;
+    for (uint v = gl_LocalInvocationID.x; v < nvec; v += 64u) {
+      const uint c = v * 8u;
+      const uint base = ((n * 64u + hw) * opad) / 2u + v * 4u;
+      if (c < 112u) {
+        out_el[base + 0u] = packHalf2x16Clamped(
+            vec2(plane_val(n, hw, c), plane_val(n, hw, c + 1u)));
+        out_el[base + 1u] = packHalf2x16Clamped(
+            vec2(plane_val(n, hw, c + 2u), plane_val(n, hw, c + 3u)));
+        out_el[base + 2u] = packHalf2x16Clamped(
+            vec2(plane_val(n, hw, c + 4u), plane_val(n, hw, c + 5u)));
+        out_el[base + 3u] = packHalf2x16Clamped(
+            vec2(plane_val(n, hw, c + 6u), plane_val(n, hw, c + 7u)));
+      } else {
+        const uint ec = c - 112u;
+        const uint pbase = ((n * 64u + hw) * enc_ch + ec) >> 1u;
+        out_el[base + 0u] = pe_el[pbase + 0u];
+        out_el[base + 1u] = pe_el[pbase + 1u];
+        out_el[base + 2u] = pe_el[pbase + 2u];
+        out_el[base + 3u] = pe_el[pbase + 3u];
+      }
+    }
+    return;
+  }
+
+  // Mode 0: PE_MAP (112 planes + fixed 64-channel positional encoding).
   for (uint v = gl_LocalInvocationID.x; v < nvec; v += 64u) {
     const uint c = v * 8u;
-    const uint o0 = packHalf2x16Clamped(vec2(chan(n, hw, c),     chan(n, hw, c + 1u)));
-    const uint o1 = packHalf2x16Clamped(vec2(chan(n, hw, c + 2u), chan(n, hw, c + 3u)));
-    const uint o2 = packHalf2x16Clamped(vec2(chan(n, hw, c + 4u), chan(n, hw, c + 5u)));
-    const uint o3 = packHalf2x16Clamped(vec2(chan(n, hw, c + 6u), chan(n, hw, c + 7u)));
-    const uint base = ((n * 64u + hw) * pc.OPAD) / 2u + v * 4u;
+    const uint o0 = packHalf2x16Clamped(
+        vec2(chan_map(n, hw, c), chan_map(n, hw, c + 1u)));
+    const uint o1 = packHalf2x16Clamped(
+        vec2(chan_map(n, hw, c + 2u), chan_map(n, hw, c + 3u)));
+    const uint o2 = packHalf2x16Clamped(
+        vec2(chan_map(n, hw, c + 4u), chan_map(n, hw, c + 5u)));
+    const uint o3 = packHalf2x16Clamped(
+        vec2(chan_map(n, hw, c + 6u), chan_map(n, hw, c + 7u)));
+    const uint base = ((n * 64u + hw) * opad) / 2u + v * 4u;
     out_el[base + 0u] = o0;
     out_el[base + 1u] = o1;
     out_el[base + 2u] = o2;

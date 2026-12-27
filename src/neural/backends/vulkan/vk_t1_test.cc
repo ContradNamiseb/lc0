@@ -2154,22 +2154,22 @@ TEST(T1FormatTest, RejectsUnsupportedFormats) {
     WeightsFile net = MakeValidT1FormatNet();
     *net.mutable_weights() = MakeMinimalT1Weights();
     net.mutable_format()->mutable_network_format()->set_input_embedding(
-        pblczero::NetworkFormat::INPUT_EMBEDDING_PE_DENSE);
+        pblczero::NetworkFormat::INPUT_EMBEDDING_NONE);
     expect_format_error(net, "INPUT_EMBEDDING_PE_MAP");
   }
   {
     WeightsFile net = MakeValidT1FormatNet();
     *net.mutable_weights() = MakeMinimalT1Weights();
     net.mutable_format()->mutable_network_format()->set_ffn_activation(
-        pblczero::NetworkFormat::ACTIVATION_DEFAULT);
-    expect_format_error(net, "ACTIVATION_RELU_2");
+        static_cast<pblczero::NetworkFormat::ActivationFunction>(99));
+    expect_format_error(net, "not supported");
   }
   {
     WeightsFile net = MakeValidT1FormatNet();
     *net.mutable_weights() = MakeMinimalT1Weights();
     net.mutable_format()->mutable_network_format()->set_smolgen_activation(
-        pblczero::NetworkFormat::ACTIVATION_RELU);
-    expect_format_error(net, "ACTIVATION_SWISH");
+        static_cast<pblczero::NetworkFormat::ActivationFunction>(99));
+    expect_format_error(net, "not supported");
   }
   {
     WeightsFile net = MakeValidT1FormatNet();
@@ -2188,7 +2188,7 @@ TEST(T1FormatTest, RejectsUnsupportedFormats) {
     WeightsFile net = MakeValidT1FormatNet();
     *net.mutable_weights() = MakeMinimalT1Weights();
     net.mutable_format()->mutable_network_format()->set_network(
-        pblczero::NetworkFormat::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT);
+        pblczero::NetworkFormat::NETWORK_SE);
     expect_format_error(net, "not supported");
   }
 }
