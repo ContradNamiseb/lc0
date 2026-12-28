@@ -23,7 +23,6 @@
 // spilling at SG=16), 100% coalesced across consecutive channels, 0 SLM.
 // Grid: x = ceil(C / 64), y = 4 * NB, z = 1. local_size_x = 64.
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 #include "winograd_common.glsl"
 

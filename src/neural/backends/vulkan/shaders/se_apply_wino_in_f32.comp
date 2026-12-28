@@ -25,7 +25,6 @@
 // board_s[64][32] when FLAGS bit0 is set. Shared memory: 4096 B, 1 barrier
 // when FLAGS bit0. Grid: x = ceil(C / 32), y = NB, z = 1.
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 #include "winograd_common.glsl"
 

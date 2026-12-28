@@ -411,12 +411,28 @@ VkPipeline VulkanContext::GetPipeline(KernelId kernel,
   }
   const VkPipelineLayout layout = GetPipelineLayoutLocked(info.binding_count);
   ShaderModule module(device_, info.spirv, info.word_count);
-  // Non-subgroup kernels must not be pinned to the requested subgroup size
-  // (VUID-02756: a 256-invocation kernel cannot be pinned to SG=8 on devices
-  // with maxComputeWorkgroupSubgroups=16). Subgroup kernels pin the resolved
-  // size when explicit; fixed-SG devices use REQUIRE_FULL_SUBGROUPS_BIT alone.
+  // Subgroup kernels strictly require pinning the resolved subgroup size when
+  // explicit (and REQUIRE_FULL_SUBGROUPS_BIT). Non-subgroup fast-path kernels
+  // with pin_subgroup_size=true opportunistically pin requiredSubgroupSize as
+  // a SIMD-width hint (e.g. SG=16 on Intel) whenever device subgroup-size
+  // control and VUID-02756 bounds allow it, degrading cleanly to 0 otherwise
+  // without requiring computeFullSubgroups.
+  const bool can_pin_subgroup_size =
+      required_subgroup_size != 0 && limits_.has_subgroup_size_control &&
+      (limits_.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) !=
+          0 &&
+      required_subgroup_size >= device_.MinSubgroupSize() &&
+      required_subgroup_size <= device_.MaxSubgroupSize() &&
+      required_subgroup_size <= info.local_size_x &&
+      (limits_.max_compute_workgroup_subgroups == 0 ||
+       static_cast<uint64_t>(info.local_size_x) <=
+           static_cast<uint64_t>(required_subgroup_size) *
+               limits_.max_compute_workgroup_subgroups);
   const uint32_t pipeline_required_subgroup_size =
-      info.uses_subgroups ? required_subgroup_size : 0u;
+      info.uses_subgroups ? required_subgroup_size
+                          : ((info.pin_subgroup_size && can_pin_subgroup_size)
+                                 ? required_subgroup_size
+                                 : 0u);
   const uint32_t active_subgroup_size = pipeline_required_subgroup_size != 0
                                             ? pipeline_required_subgroup_size
                                             : limits_.subgroup_size;

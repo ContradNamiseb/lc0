@@ -21,20 +21,19 @@
 // Activation + optional Next-Block Winograd Input Transform.
 //
 // Key optimizations:
-//   - TILES_PAR = 2 (local_size_x = 2 * WG_C):
-//       WG_C=128 -> 256 threads (16 SG16, 18,944 B SLM)
-//       WG_C=192 -> 384 threads (24 SG16, 28,160 B SLM)
-//   - Runtime SEK (positive multiple of 8, <= MAXK) with runtime C == WG_C;
-//     pre-transposed SE weights W1[C][SEK] and W2[SEK][2*C] are fully
-//     coalesced across lanes.
-//   - Pre-scaled gap_s fused directly into 4-way parallel SE FC1 (eliminates
-//     GAP reduction barrier -> 5 barriers total) and full parallel SE FC2.
-//   - Scalar FP32 Winograd transforms (36 regs -> zero GRF spilling at SG=16).
+//   - 2x tile-parallel (local_size_x = 2 * WG_C):
+//       WG_C=32  ->  64 threads ( 4 SG16,  4,864 B SLM), covers C <= 32
+//       WG_C=128 -> 256 threads (16 SG16, 19,456 B SLM), covers 32 < C <= 128
+//       WG_C=192 -> 384 threads (24 SG16, 28,672 B SLM), covers 128 < C <= 192
+//   - Runtime C (positive multiple of 8, <= WG_C) and runtime SEK (positive
+//     multiple of 8, <= MAXK); pre-transposed SE weights W1[C][SEK] and
+//     W2[SEK][2*C] are fully coalesced across lanes.
+//   - Scalar FP32 Winograd transforms (<= 36 regs -> zero GRF spilling at SG=16
+//     and full EU occupancy; board_s holds intermediate tile values across SE).
 // Grid: x = NB, y = 1, z = 1 (one workgroup per board).
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 #include "winograd_f16_common.glsl"
 
@@ -44,26 +43,35 @@
 #ifndef MAXK
 #define MAXK 64
 #endif
+#if (WG_C % 8) != 0 || WG_C < 32 || WG_C > 192
+#error "WG_C must be a multiple of 8 in [32, 192]"
+#endif
 #if (MAXK % 8) != 0 || MAXK > 64
 #error "MAXK must be a multiple of 8 no larger than 64"
 #endif
 
-#define TILES_PAR 2
 #define WG_THREADS (WG_C * 2)
+#if WG_C <= 32
+#define SP_PAR 1
+#else
+#define SP_PAR 4
+#endif
 
 layout(local_size_x = WG_THREADS) in;
 
 layout(push_constant) uniform PC {
   uint NB;
-  uint C;      // == WG_C
-  uint SEK;    // 32 (== MAXK)
-  uint ACT;    // RELU / MISH
+  uint C;      // positive multiple of 8, <= WG_C
+  uint SEK;    // positive multiple of 8, <= MAXK
+  uint ACT;    // RELU / MISH / etc.
   uint FLAGS;  // bit0: also write VNext for next block/policy1
 } pc;
 
 layout(std430, set = 0, binding = 0) readonly buffer M { float16_t m_el[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Bias2 { float b2c_el[]; };
-layout(std430, set = 0, binding = 2) readonly buffer Skip { float16_t skip_el[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Skip {
+  float16_t skip_el[];
+};
 layout(std430, set = 0, binding = 3) readonly buffer W1 { float16_t w1_el[]; };
 layout(std430, set = 0, binding = 4) readonly buffer B1B2 { float b1b2_el[]; };
 layout(std430, set = 0, binding = 5) readonly buffer W2 { float16_t w2_el[]; };
@@ -75,7 +83,7 @@ layout(std430, set = 0, binding = 7) writeonly buffer VNext {
 shared float16_t board_s[64][WG_C];
 shared float gap_s[2][WG_C];
 shared float sc_sh_s[WG_THREADS];
-shared float hid_part[4][MAXK];
+shared float hid_part[SP_PAR][MAXK];
 
 void main() {
   const uint n = gl_WorkGroupID.x;
@@ -83,52 +91,66 @@ void main() {
   const uint tid = gl_LocalInvocationIndex;
   const uint tp = (tid >= uint(WG_C)) ? 1u : 0u;
   const uint c = tid - tp * uint(WG_C);  // 0..WG_C-1
+  const bool active_c = c < pc.C;
   const uint total_nt = pc.NB * 4u;
-  const uint slice_stride = total_nt * uint(WG_C);
-  const float conv2_bias = b2c_el[c];
+  const uint slice_stride = total_nt * pc.C;
 
   // Phase 1: 2x tile-parallel OutputTransform -> board_s + pre-scaled GAP.
-  float gap_sum = 0.0f;
-  for (uint dt = 0u; dt < 2u; ++dt) {
-    const uint t = tp * 2u + dt;
-    const uint tile_off = (n * 4u + t) * uint(WG_C) + c;
-    float tmp[4][6];
-    for (uint col = 0u; col < 6u; ++col) {
-      const float m0 = float(m_el[(0u * 6u + col) * slice_stride + tile_off]);
-      const float m1 = float(m_el[(1u * 6u + col) * slice_stride + tile_off]);
-      const float m2 = float(m_el[(2u * 6u + col) * slice_stride + tile_off]);
-      const float m3 = float(m_el[(3u * 6u + col) * slice_stride + tile_off]);
-      const float m4 = float(m_el[(4u * 6u + col) * slice_stride + tile_off]);
-      const float m5 = float(m_el[(5u * 6u + col) * slice_stride + tile_off]);
-      wino_at_6(m0, m1, m2, m3, m4, m5, tmp[0][col], tmp[1][col], tmp[2][col],
-                tmp[3][col]);
+  if (active_c) {
+    const float conv2_bias = b2c_el[c];
+    float gap_sum = 0.0f;
+    for (uint dt = 0u; dt < 2u; ++dt) {
+      const uint t = tp * 2u + dt;
+      const uint tile_off = (n * 4u + t) * pc.C + c;
+      float tmp[4][6];
+      for (uint col = 0u; col < 6u; ++col) {
+        const float m0 = float(m_el[(0u * 6u + col) * slice_stride + tile_off]);
+        const float m1 = float(m_el[(1u * 6u + col) * slice_stride + tile_off]);
+        const float m2 = float(m_el[(2u * 6u + col) * slice_stride + tile_off]);
+        const float m3 = float(m_el[(3u * 6u + col) * slice_stride + tile_off]);
+        const float m4 = float(m_el[(4u * 6u + col) * slice_stride + tile_off]);
+        const float m5 = float(m_el[(5u * 6u + col) * slice_stride + tile_off]);
+        wino_at_6(m0, m1, m2, m3, m4, m5, tmp[0][col], tmp[1][col], tmp[2][col],
+                  tmp[3][col]);
+      }
+      const uint ty_base = (t >> 1u) * 4u;
+      const uint tx_base = (t & 1u) * 4u;
+      for (uint r = 0u; r < 4u; ++r) {
+        float o0, o1, o2, o3;
+        wino_at_6(tmp[r][0], tmp[r][1], tmp[r][2], tmp[r][3], tmp[r][4],
+                  tmp[r][5], o0, o1, o2, o3);
+        const float v0 = o0 + conv2_bias;
+        const float v1 = o1 + conv2_bias;
+        const float v2 = o2 + conv2_bias;
+        const float v3 = o3 + conv2_bias;
+        gap_sum += v0 + v1 + v2 + v3;
+        const uint hw0 = (ty_base + r) * 8u + tx_base;
+        board_s[hw0 + 0u][c] = to_f16_clamped(v0);
+        board_s[hw0 + 1u][c] = to_f16_clamped(v1);
+        board_s[hw0 + 2u][c] = to_f16_clamped(v2);
+        board_s[hw0 + 3u][c] = to_f16_clamped(v3);
+      }
     }
-    const uint ty_base = (t >> 1u) * 4u;
-    const uint tx_base = (t & 1u) * 4u;
-    for (uint r = 0u; r < 4u; ++r) {
-      float o0, o1, o2, o3;
-      wino_at_6(tmp[r][0], tmp[r][1], tmp[r][2], tmp[r][3], tmp[r][4],
-                tmp[r][5], o0, o1, o2, o3);
-      const float v0 = o0 + conv2_bias;
-      const float v1 = o1 + conv2_bias;
-      const float v2 = o2 + conv2_bias;
-      const float v3 = o3 + conv2_bias;
-      gap_sum += v0 + v1 + v2 + v3;
-      const uint hw0 = (ty_base + r) * 8u + tx_base;
-      board_s[hw0 + 0u][c] = to_f16_clamped(v0);
-      board_s[hw0 + 1u][c] = to_f16_clamped(v1);
-      board_s[hw0 + 2u][c] = to_f16_clamped(v2);
-      board_s[hw0 + 3u][c] = to_f16_clamped(v3);
-    }
+    gap_s[tp][c] = gap_sum * (1.0f / 64.0f);
   }
-  gap_s[tp][c] = gap_sum * (1.0f / 64.0f);
   barrier();
 
-  // Phase 2: Fused GAP sum + 4-way parallel coalesced SE FC1 using W1[C][SEK].
+  // Phase 2: Fused GAP sum + SP_PAR-way parallel coalesced SE FC1 using W1[C][SEK].
+#if SP_PAR == 1
+  if (tid < pc.SEK) {
+    float h = b1b2_el[tid];
+    for (uint cc = 0u; cc < pc.C; ++cc) {
+      const float g = gap_s[0][cc] + gap_s[1][cc];
+      h = fma(g, float(w1_el[cc * pc.SEK + tid]), h);
+    }
+    hid_part[0][tid] = activate(h, pc.ACT);
+  }
+  barrier();
+#else
   if (tid < 4u * pc.SEK) {
     const uint sk = tid % pc.SEK;
     const uint sp = tid / pc.SEK;  // 0..3
-    const uint chunk = uint(WG_C) >> 2u;
+    const uint chunk = pc.C >> 2u;
     const uint c_beg = sp * chunk;
     const uint c_end = c_beg + chunk;
     float h = 0.0f;
@@ -146,42 +168,46 @@ void main() {
     hid_part[0][tid] = activate(h, pc.ACT);
   }
   barrier();
+#endif
 
-  // Phase 3: Full-parallel coalesced SE FC2 using W2[SEK][2*C] (ALL threads!).
-  {
+  // Phase 3: Full-parallel coalesced SE FC2 using W2[SEK][2*C].
+  const uint two_c = pc.C * 2u;
+  if (tid < two_c) {
     float s = b1b2_el[pc.SEK + tid];
     for (uint k = 0u; k < pc.SEK; ++k) {
-      s = fma(hid_part[0][k], float(w2_el[k * uint(WG_THREADS) + tid]), s);
+      s = fma(hid_part[0][k], float(w2_el[k * two_c + tid]), s);
     }
-    sc_sh_s[tid] = (tid < uint(WG_C)) ? (1.0f / (1.0f + exp(-s))) : s;
+    sc_sh_s[tid] = (tid < pc.C) ? (1.0f / (1.0f + exp(-s))) : s;
   }
   barrier();
 
   // Phase 4: 2x tile-parallel Scale/Bias + Skip + Act + Y store.
-  const float sc = sc_sh_s[c];
-  const float sh = sc_sh_s[uint(WG_C) + c];
-  const uint board_base = n * 64u * uint(WG_C) + c;
   const bool write_v = (pc.FLAGS & 1u) != 0u;
-
-  for (uint dt = 0u; dt < 2u; ++dt) {
-    const uint t = tp * 2u + dt;
-    const uint ty_base = (t >> 1u) * 4u;
-    const uint tx_base = (t & 1u) * 4u;
-    for (uint r = 0u; r < 4u; ++r) {
-      const uint hw0 = (ty_base + r) * 8u + tx_base;
-      for (uint dc = 0u; dc < 4u; ++dc) {
-        const uint hw = hw0 + dc;
-        const float x = float(board_s[hw][c]);
-        const float sk = float(skip_el[board_base + hw * uint(WG_C)]);
-        const float16_t y = to_f16_clamped(activate(x * sc + sh + sk, pc.ACT));
-        y_el[board_base + hw * uint(WG_C)] = y;
-        if (write_v) board_s[hw][c] = y;
+  if (active_c) {
+    const float sc = sc_sh_s[c];
+    const float sh = sc_sh_s[pc.C + c];
+    const uint board_base = n * 64u * pc.C + c;
+    for (uint dt = 0u; dt < 2u; ++dt) {
+      const uint t = tp * 2u + dt;
+      const uint ty_base = (t >> 1u) * 4u;
+      const uint tx_base = (t & 1u) * 4u;
+      for (uint r = 0u; r < 4u; ++r) {
+        const uint hw0 = (ty_base + r) * 8u + tx_base;
+        for (uint dc = 0u; dc < 4u; ++dc) {
+          const uint hw = hw0 + dc;
+          const float x = float(board_s[hw][c]);
+          const float sk = float(skip_el[board_base + hw * pc.C]);
+          const float16_t y = to_f16_clamped(activate(x * sc + sh + sk, pc.ACT));
+          y_el[board_base + hw * pc.C] = y;
+          if (write_v) board_s[hw][c] = y;
+        }
       }
     }
   }
 
   if (!write_v) return;  // workgroup-uniform
   barrier();
+  if (!active_c) return;
 
   // Phase 5 (fused): 2x tile-parallel Next-Block Winograd InputTransform.
   for (uint dt = 0u; dt < 2u; ++dt) {
@@ -210,7 +236,7 @@ void main() {
       wino_bt_6(d0, d1, d2, d3, d4, d5, itmp[0][col], itmp[1][col],
                 itmp[2][col], itmp[3][col], itmp[4][col], itmp[5][col]);
     }
-    const uint tile_off = (n * 4u + t) * uint(WG_C) + c;
+    const uint tile_off = (n * 4u + t) * pc.C + c;
     for (uint row = 0u; row < 6u; ++row) {
       float v0, v1, v2, v3, v4, v5;
       wino_bt_6(itmp[row][0], itmp[row][1], itmp[row][2], itmp[row][3],

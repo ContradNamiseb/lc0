@@ -27,7 +27,6 @@
 // Shared memory: gap_t[4][32] float = 512 B, 1 barrier.
 // Grid: x = ceil(C / 32), y = NB, z = 1.
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 #include "winograd_common.glsl"
 

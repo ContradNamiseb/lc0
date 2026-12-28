@@ -435,7 +435,8 @@ class WinogradInputConvLayer {
 //   1) batched_gemm36(conv1_w, v_buf -> m_buf)
 //   2) winograd_out_in(conv1_b, act, m_buf -> v_buf)
 //   3) batched_gemm36(conv2_w, v_buf -> m_buf)
-//   4) fused SE (FP16 C=128/192) or pipelined out_gap + se_fc + apply_wino_in
+//   4) fused SE (FP16 C<=192, SE K<=64) or pipelined out_gap + se_fc +
+//      apply_wino_in
 template <typename DataType>
 class WinogradResidualBlockLayer {
  public:

@@ -16,16 +16,17 @@
   along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Tiny-M (M <= 8) High-Occupancy Split-K Vectorized FP16 Batched GEMM.
+// Low-M / Large-K High-Occupancy Split-K Vectorized FP16 Batched GEMM.
 //
+// Tiles M in blocks of 8 rows (gl_WorkGroupID.x * 8) and N in blocks of 16 cols
+// (gl_WorkGroupID.y * 16), splitting K across 16 slices per workgroup.
 // Decomposition: local_size_x = 128 = 16 K-slices (ky=0..15) x 8 N-pairs
 // (tx=0..7 -> 16 contiguous N cols/WG). Supports batched Winograd (z=batch).
 // Shared memory: red[16][8][8] vec2 = 8192 B.
-// Grid: x=1, y=ceil(N/16), z=BATCH_COUNT.
+// Grid: x=ceil(M/8), y=ceil(N/16), z=BATCH_COUNT.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 
 layout(local_size_x = 128) in;
@@ -58,9 +59,11 @@ void main() {
   const uint K = pc.K;
   const uint nlog = pc.NLOG;
   const uint batch = gl_WorkGroupID.z;
-  if (M == 0u || M > 8u || K == 0u || nlog == 0u || batch >= pc.BATCH_COUNT) {
+  const uint m0 = gl_WorkGroupID.x * 8u;
+  if (M == 0u || m0 >= M || K == 0u || nlog == 0u || batch >= pc.BATCH_COUNT) {
     return;
   }
+  const uint m_cnt = min(8u, M - m0);
   const uint tid = gl_LocalInvocationIndex;
   const uint tx = tid & 7u;   // 0..7  -> 2 N cols
   const uint ky = tid >> 3u;  // 0..15 -> K slice
@@ -76,8 +79,20 @@ void main() {
       ((pc.FLAGS & 2u) != 0u) ? (batch * M * (pc.NPAD >> 1u)) : 0u;
   const bool n_ok = col < nlog;
 
-  vec2 acc[8];
-  for (uint m = 0u; m < 8u; ++m) acc[m] = vec2(0.0f);
+  // Explicit scalar register accumulators avoid private-memory spilling.
+  vec2 acc0 = vec2(0.0f), acc1 = vec2(0.0f);
+  vec2 acc2 = vec2(0.0f), acc3 = vec2(0.0f);
+  vec2 acc4 = vec2(0.0f), acc5 = vec2(0.0f);
+  vec2 acc6 = vec2(0.0f), acc7 = vec2(0.0f);
+
+#define ACC_ROW(R, ACC)                                                    \
+  if ((R) < m_cnt) {                                                       \
+    const vec4 av_ = vec4(a_el[a_batch_off + (m0 + (R)) * k_v4 + k4]);     \
+    ACC = fma(vec2(av_.x), w0, ACC);                                       \
+    ACC = fma(vec2(av_.y), w1, ACC);                                       \
+    ACC = fma(vec2(av_.z), w2, ACC);                                       \
+    ACC = fma(vec2(av_.w), w3, ACC);                                       \
+  }
 
   if (n_ok) {
     for (uint k4 = ky; k4 < k_v4; k4 += 16u) {
@@ -86,41 +101,54 @@ void main() {
       const vec2 w1 = vec2(w_el[w_batch_off + (k + 1u) * n_pairs + n_pair]);
       const vec2 w2 = vec2(w_el[w_batch_off + (k + 2u) * n_pairs + n_pair]);
       const vec2 w3 = vec2(w_el[w_batch_off + (k + 3u) * n_pairs + n_pair]);
-      for (uint m = 0u; m < M; ++m) {
-        const vec4 av = vec4(a_el[a_batch_off + m * k_v4 + k4]);
-        acc[m] = fma(vec2(av.x), w0, acc[m]);
-        acc[m] = fma(vec2(av.y), w1, acc[m]);
-        acc[m] = fma(vec2(av.z), w2, acc[m]);
-        acc[m] = fma(vec2(av.w), w3, acc[m]);
-      }
+      ACC_ROW(0u, acc0)
+      ACC_ROW(1u, acc1)
+      ACC_ROW(2u, acc2)
+      ACC_ROW(3u, acc3)
+      ACC_ROW(4u, acc4)
+      ACC_ROW(5u, acc5)
+      ACC_ROW(6u, acc6)
+      ACC_ROW(7u, acc7)
     }
   }
-  for (uint m = 0u; m < M; ++m) {
-    red[ky][m][tx] = acc[m];
-  }
+#undef ACC_ROW
+
+  red[ky][0][tx] = acc0;
+  red[ky][1][tx] = acc1;
+  red[ky][2][tx] = acc2;
+  red[ky][3][tx] = acc3;
+  red[ky][4][tx] = acc4;
+  red[ky][5][tx] = acc5;
+  red[ky][6][tx] = acc6;
+  red[ky][7][tx] = acc7;
   barrier();
 
-  if (!n_ok || ky >= M) return;
-  vec2 s = vec2(0.0f);
-  for (uint i = 0u; i < 16u; ++i) {
-    s += red[i][ky][tx];
-  }
+  if (!n_ok || ky >= m_cnt) return;
+  const uint row = m0 + ky;
+  vec2 s = ((red[0][ky][tx] + red[1][ky][tx]) +
+            (red[2][ky][tx] + red[3][ky][tx])) +
+           ((red[4][ky][tx] + red[5][ky][tx]) +
+            (red[6][ky][tx] + red[7][ky][tx])) +
+           ((red[8][ky][tx] + red[9][ky][tx]) +
+            (red[10][ky][tx] + red[11][ky][tx])) +
+           ((red[12][ky][tx] + red[13][ky][tx]) +
+            (red[14][ky][tx] + red[15][ky][tx]));
   s *= pc.OUT_SCALE;
   if ((pc.FLAGS & 1u) != 0u) {
     s += vec2(bias_el[col], bias_el[col + 1u]);
   }
   const uint dst_col = pc.DST_COL_OFFSET + col;
   if ((pc.FLAGS & 2u) != 0u) {
-    s += vec2(skip_el[skip_batch_off + ky * (pc.NPAD >> 1u) + (dst_col >> 1u)]);
+    s += vec2(skip_el[skip_batch_off + row * (pc.NPAD >> 1u) + (dst_col >> 1u)]);
   }
   s.x = activate(s.x, pc.ACT);
   s.y = activate(s.y, pc.ACT);
   if ((pc.FLAGS & 4u) != 0u) {
-    const uint dst = c_batch_off + ky * pc.NPAD + dst_col;
+    const uint dst = c_batch_off + row * pc.NPAD + dst_col;
     c_el[dst + 0u] = floatBitsToUint(s.x);
     c_el[dst + 1u] = floatBitsToUint(s.y);
   } else {
-    const uint dst = c_batch_off + ky * (pc.NPAD >> 1u) + (dst_col >> 1u);
+    const uint dst = c_batch_off + row * (pc.NPAD >> 1u) + (dst_col >> 1u);
     c_el[dst] = packHalf2x16Clamped(s);
   }
 }

@@ -140,8 +140,8 @@ void Conv3x3Layer<DataType>::Eval(CommandRecorder& recorder,
       arenas.activations.Slice(input), arenas.weights.Slice(weights_),
       arenas.weights.Slice(bias_), arenas.activations.Slice(input),
       arenas.activations.Slice(output)};
-  constexpr KernelId kernel =
-      kIsFp32<DataType> ? KernelId::kConv3x3DirectF32 : KernelId::kConv3x3Direct;
+  constexpr KernelId kernel = kIsFp32<DataType> ? KernelId::kConv3x3DirectF32
+                                                : KernelId::kConv3x3Direct;
   recorder.Dispatch(kernel, grid_x, grid_y, 1, push, bindings);
 }
 
@@ -221,9 +221,9 @@ void GemmLayer<DataType>::Eval(CommandRecorder& recorder,
   RequireBytes(input, RowsBytes<DataType>(rows, static_cast<uint64_t>(k_dim_)),
                "GEMM input");
   const uint64_t out_bytes =
-      output_f32_ ? RowsBytes<float>(rows, static_cast<uint64_t>(output_pitch_))
-                  : RowsBytes<DataType>(rows,
-                                        static_cast<uint64_t>(output_pitch_));
+      output_f32_
+          ? RowsBytes<float>(rows, static_cast<uint64_t>(output_pitch_))
+          : RowsBytes<DataType>(rows, static_cast<uint64_t>(output_pitch_));
   RequireBytes(output, out_bytes, "GEMM output");
   RequireBytes(weights_,
                RowsBytes<DataType>(static_cast<uint64_t>(n_dim_),
@@ -252,17 +252,23 @@ void GemmLayer<DataType>::Eval(CommandRecorder& recorder,
                               0u,
                               0u,
                               1.0f};
-    if (m <= 8) {
+    const uint64_t large_tiles =
+        DivUp(rows, 64u) * DivUp(static_cast<uint64_t>(n_dim_), 64u);
+    // Low-M, large-K FC heads (e.g. value/moves head FC1: M<=128, K=512..2048,
+    // N=128) under-utilize the GPU with BM=16, BN=64 (only 2-8 WGs). Use the
+    // tiled 16-way Split-K kernel (8x16 output tiles) for full occupancy.
+    if (m <= 8 ||
+        (kIsFp16<DataType> && m <= 128 && k_dim_ >= 512 && large_tiles < 24)) {
+      const uint32_t grid_x =
+          kIsFp32<DataType> ? 1u : static_cast<uint32_t>(DivUp(rows, 8u));
       const uint32_t grid_y =
           static_cast<uint32_t>(DivUp(static_cast<uint64_t>(n_dim_), 16u));
       constexpr KernelId tiny_kernel =
           kIsFp32<DataType> ? KernelId::kGemmF32TinyM : KernelId::kGemmF16TinyM;
-      recorder.Dispatch(tiny_kernel, 1, grid_y, 1, push, bindings,
+      recorder.Dispatch(tiny_kernel, grid_x, grid_y, 1, push, bindings,
                         emit_barrier);
       return;
     }
-    const uint64_t large_tiles =
-        DivUp(rows, 64u) * DivUp(static_cast<uint64_t>(n_dim_), 64u);
     const bool use_small = (m <= 32) || (large_tiles < 24);
     const uint32_t bm = use_small ? 16u : 64u;
     const uint32_t grid_x = static_cast<uint32_t>(DivUp(rows, bm));
@@ -334,25 +340,22 @@ void InputPreprocessAttnLayer<DataType>::Eval(CommandRecorder& recorder,
     RequireBytes(pos_encoding, CheckedMul(CheckedMul(64, 64), sizeof(float)),
                  "input_preprocess_attn pos_encoding");
   } else if (mode_ == 2u) {
-    RequireBytes(
-        pos_encoding,
-        RowsBytes<DataType>(CheckedMul(batch, 64),
-                            static_cast<uint64_t>(channels_ - 112)),
-        "input_preprocess_attn dense_pe");
+    RequireBytes(pos_encoding,
+                 RowsBytes<DataType>(CheckedMul(batch, 64),
+                                     static_cast<uint64_t>(channels_ - 112)),
+                 "input_preprocess_attn dense_pe");
   }
-  RequireBytes(
-      output,
-      RowsBytes<DataType>(CheckedMul(batch, 64),
-                          static_cast<uint64_t>(channels_)),
-      "input_preprocess_attn output");
+  RequireBytes(output,
+               RowsBytes<DataType>(CheckedMul(batch, 64),
+                                   static_cast<uint64_t>(channels_)),
+               "input_preprocess_attn output");
   const InputPreprocessAttnPush push{
       static_cast<uint32_t>(n),
       (mode_ << 30u) | static_cast<uint32_t>(channels_)};
   const BufferSlice pe_slice =
-      (mode_ == 0u)
-          ? arenas.weights.Slice(pos_encoding)
-          : ((mode_ == 2u) ? arenas.activations.Slice(pos_encoding)
-                           : arenas.activations.Slice(planes));
+      (mode_ == 0u) ? arenas.weights.Slice(pos_encoding)
+                    : ((mode_ == 2u) ? arenas.activations.Slice(pos_encoding)
+                                     : arenas.activations.Slice(planes));
   const std::array<BufferSlice, 3> bindings = {
       arenas.activations.Slice(planes), pe_slice,
       arenas.activations.Slice(output)};
@@ -488,10 +491,7 @@ void LayernormLayer<DataType>::Eval(CommandRecorder& recorder,
 template <typename DataType>
 AttnQkSoftmaxLayer<DataType>::AttnQkSoftmaxLayer(int heads, int depth,
                                                  int channels, bool has_bias)
-    : heads_(heads),
-      depth_(depth),
-      channels_(channels),
-      has_bias_(has_bias) {
+    : heads_(heads), depth_(depth), channels_(channels), has_bias_(has_bias) {
   if (heads_ <= 0 || depth_ <= 0 ||
       depth_ > static_cast<int>(kMaxAttentionDepth) || (depth_ % 8) != 0 ||
       channels_ != heads_ * depth_ || channels_ <= 0 || (channels_ % 8) != 0) {
@@ -533,9 +533,8 @@ void AttnQkSoftmaxLayer<DataType>::Eval(CommandRecorder& recorder,
       has_bias_ ? arenas.activations.Slice(bias)
                 : arenas.activations.Slice(qkv),
       arenas.activations.Slice(output)};
-  constexpr KernelId kernel = kIsFp32<DataType>
-                                  ? KernelId::kAttnQkSoftmaxF32
-                                  : KernelId::kAttnQkSoftmax;
+  constexpr KernelId kernel = kIsFp32<DataType> ? KernelId::kAttnQkSoftmaxF32
+                                                : KernelId::kAttnQkSoftmax;
   recorder.Dispatch(kernel, static_cast<uint32_t>(bhn), grid_y, 1, push,
                     bindings);
 }
@@ -762,9 +761,8 @@ void PolicyAttnQkLayer<DataType>::Eval(CommandRecorder& recorder,
                       bindings);
     return;
   }
-  constexpr KernelId base_kernel = kIsFp32<DataType>
-                                       ? KernelId::kPolicyAttnQkF32
-                                       : KernelId::kPolicyAttnQk;
+  constexpr KernelId base_kernel =
+      kIsFp32<DataType> ? KernelId::kPolicyAttnQkF32 : KernelId::kPolicyAttnQk;
   recorder.Dispatch(base_kernel, static_cast<uint32_t>(n), 64, 1, push,
                     bindings);
 }
@@ -788,9 +786,8 @@ void PromotionLogitsLayer<DataType>::Eval(CommandRecorder& recorder,
                                                arenas.weights.Slice(promo_w)};
   const PromotionLogitsPush push{static_cast<uint32_t>(n),
                                  static_cast<uint32_t>(d_model_)};
-  constexpr KernelId kernel = kIsFp32<DataType>
-                                  ? KernelId::kPromotionLogitsF32
-                                  : KernelId::kPromotionLogits;
+  constexpr KernelId kernel = kIsFp32<DataType> ? KernelId::kPromotionLogitsF32
+                                                : KernelId::kPromotionLogits;
   recorder.Dispatch(kernel, static_cast<uint32_t>(n), 1, 1, push, bindings);
 }
 
@@ -827,10 +824,12 @@ PolicyEncoderBlockLayer<DataType>::PolicyEncoderBlockLayer(
 }
 
 template <typename DataType>
-void PolicyEncoderBlockLayer<DataType>::Eval(
-    CommandRecorder& recorder, const LayerArenas& arenas, int n, Tensor state,
-    Tensor residual, Tensor scratch, Tensor scratch2, Tensor qkv, Tensor probs,
-    uint32_t subgroup_size) const {
+void PolicyEncoderBlockLayer<DataType>::Eval(CommandRecorder& recorder,
+                                             const LayerArenas& arenas, int n,
+                                             Tensor state, Tensor residual,
+                                             Tensor scratch, Tensor scratch2,
+                                             Tensor qkv, Tensor probs,
+                                             uint32_t subgroup_size) const {
   if (n <= 0) throw Exception("Vulkan batch size must be positive.");
   const int tokens = static_cast<int>(CheckedMul(static_cast<uint64_t>(n), 64));
   qkv_.Eval(recorder, arenas, tokens, state, qkv, subgroup_size);
@@ -966,7 +965,8 @@ ResidualBlockLayer<DataType>::ResidualBlockLayer(Conv3x3Layer<DataType> conv1,
       channels_(channels),
       activation_(ActivationId(activation)) {
   if (channels_ <= 0 || (channels_ % 8) != 0) {
-    throw Exception("Vulkan residual channels must be positive multiples of 8.");
+    throw Exception(
+        "Vulkan residual channels must be positive multiples of 8.");
   }
 }
 
@@ -1038,16 +1038,28 @@ template <typename DataType>
 void DispatchWinogradGemm(CommandRecorder& recorder, const LayerArenas& arenas,
                           int n, int in_channels, int out_channels,
                           Tensor weights, Tensor v_in, Tensor m_out) {
+  if (n <= 0) throw Exception("Vulkan batch size must be positive.");
+  if (in_channels <= 0 || (in_channels % 8) != 0 || out_channels <= 0 ||
+      (out_channels % 8) != 0) {
+    throw Exception(
+        "Vulkan Winograd GEMM channels must be positive multiples of 8.");
+  }
   const uint32_t m_rows =
       static_cast<uint32_t>(CheckedMul(static_cast<uint64_t>(n), 4));
   const uint32_t k = static_cast<uint32_t>(in_channels);
   const uint32_t out_c = static_cast<uint32_t>(out_channels);
+  RequireBytes(weights, CheckedMul(36u, RowsBytes<DataType>(k, out_c)),
+               "Winograd GEMM weight");
+  RequireBytes(v_in, CheckedMul(36u, RowsBytes<DataType>(m_rows, k)),
+               "Winograd GEMM input");
+  RequireBytes(m_out, CheckedMul(36u, RowsBytes<DataType>(m_rows, out_c)),
+               "Winograd GEMM output");
   const bool use_small = m_rows <= 32u;
   const uint32_t bm = use_small ? 16u : 64u;
   const uint32_t grid_x = static_cast<uint32_t>(DivUp(m_rows, bm));
   const uint32_t grid_y = static_cast<uint32_t>(DivUp(out_c, 64u));
-  // For FP16: A/W strides are f16vec4 units, C_STRIDE is uint (fp16-pair) units.
-  // For FP32: A/W/C strides are all vec4 units.
+  // For FP16: A/W strides are f16vec4 units, C_STRIDE is uint (fp16-pair)
+  // units. For FP32: A/W/C strides are all vec4 units.
   const uint32_t c_stride =
       kIsFp32<DataType> ? (m_rows * (out_c >> 2u)) : (m_rows * (out_c >> 1u));
   const GemmF16SlmPush push{
@@ -1079,13 +1091,17 @@ void DispatchWinogradGemm(CommandRecorder& recorder, const LayerArenas& arenas,
         use_small ? KernelId::kGemmF32SlmSmall : KernelId::kGemmF32Slm, grid_x,
         grid_y, 36u, push, bindings);
   } else {
-    // Large-K Winograd convolutions (e.g. C=512 ResNets) use the faster
-    // 32-step flush kernel; smaller-K ResNets keep FLUSH16 for strict
-    // top-1 tie stability.
+    // Small-channel Winograd convolutions (e.g. C=16/32 ResNets) waste
+    // 75-87.5% of lanes/K-steps in BN=64, BK=32; use BN=16, BK=16.
+    if (k <= 32u || out_c <= 32u) {
+      const uint32_t c16_gx = static_cast<uint32_t>(DivUp(m_rows, 64u));
+      const uint32_t c16_gy = static_cast<uint32_t>(DivUp(out_c, 16u));
+      recorder.Dispatch(KernelId::kGemmF16SlmWinoC16, c16_gx, c16_gy, 36u, push,
+                        bindings);
+      return;
+    }
     const KernelId gemm_kernel =
-        use_small
-            ? KernelId::kGemmF16SlmSmall
-            : (k >= 256u ? KernelId::kGemmF16Slm : KernelId::kGemmF16SlmWino);
+        use_small ? KernelId::kGemmF16SlmSmall : KernelId::kGemmF16Slm;
     recorder.Dispatch(gemm_kernel, grid_x, grid_y, 36u, push, bindings);
   }
 }
@@ -1102,7 +1118,8 @@ void DispatchWinogradInputTransform(CommandRecorder& recorder,
   constexpr KernelId kernel = kIsFp32<DataType> ? KernelId::kWinogradInputF32
                                                 : KernelId::kWinogradInput;
   recorder.Dispatch(
-      kernel, static_cast<uint32_t>(DivUp(static_cast<uint64_t>(channels), 64u)),
+      kernel,
+      static_cast<uint32_t>(DivUp(static_cast<uint64_t>(channels), 64u)),
       nb * 4u, 1u, in_push, in_bindings);
 }
 
@@ -1116,7 +1133,21 @@ WinogradInputConvLayer<DataType>::WinogradInputConvLayer(
       bias_(bias),
       input_channels_(input_channels),
       output_channels_(output_channels),
-      activation_(ActivationId(activation)) {}
+      activation_(ActivationId(activation)) {
+  if (input_channels_ <= 0 || (input_channels_ % 8) != 0 ||
+      output_channels_ <= 0 || (output_channels_ % 8) != 0) {
+    throw Exception(
+        "Vulkan Winograd input conv channels must be positive multiples of 8.");
+  }
+  RequireBytes(weights_,
+               CheckedMul(36u, RowsBytes<DataType>(
+                                   static_cast<uint64_t>(input_channels_),
+                                   static_cast<uint64_t>(output_channels_))),
+               "Winograd input weight");
+  RequireBytes(
+      bias_, CheckedMul(static_cast<uint64_t>(output_channels_), sizeof(float)),
+      "Winograd input bias");
+}
 
 template <typename DataType>
 void WinogradInputConvLayer<DataType>::Eval(CommandRecorder& recorder,
@@ -1141,11 +1172,10 @@ void WinogradInputConvLayer<DataType>::Eval(CommandRecorder& recorder,
   constexpr KernelId out_in_kernel = kIsFp32<DataType>
                                          ? KernelId::kWinogradOutInF32
                                          : KernelId::kWinogradOutIn;
-  recorder.Dispatch(
-      out_in_kernel,
-      static_cast<uint32_t>(
-          DivUp(static_cast<uint64_t>(output_channels_), 32u)),
-      nb, 1u, out_push, out_bindings);
+  recorder.Dispatch(out_in_kernel,
+                    static_cast<uint32_t>(
+                        DivUp(static_cast<uint64_t>(output_channels_), 32u)),
+                    nb, 1u, out_push, out_bindings);
 }
 
 template <typename DataType>
@@ -1166,15 +1196,15 @@ WinogradResidualBlockLayer<DataType>::WinogradResidualBlockLayer(
       activation_(ActivationId(activation)),
       has_se_(weights.has_se),
       write_v_next_(write_v_next),
-      fused_se_(kIsFp16<DataType> && weights.has_se &&
-                (channels == 128 || channels == 192) && se_hidden > 0 &&
-                se_hidden <= static_cast<int>(kMaxWinogradFusedSeHidden) &&
-                (se_hidden % 8) == 0) {
+      fused_se_(kIsFp16<DataType> && weights.has_se && channels > 0 &&
+                channels <= 192 && (channels % 8) == 0 && se_hidden > 0 &&
+                (se_hidden % 8) == 0 &&
+                se_hidden <= static_cast<int>(kMaxWinogradFusedSeHidden)) {
   if (channels_ <= 0 || channels_ > static_cast<int>(kMaxSeChannels) ||
       (channels_ % 8) != 0) {
     throw Exception("Unsupported Vulkan Winograd residual channels.");
   }
-  if (has_se_) {
+  if (has_se_ && !fused_se_) {
     se_unit_.emplace(weights.se_w1, weights.se_b1, weights.se_w2, weights.se_b2,
                      channels, se_hidden, activation,
                      /*transposed_weights=*/true);
@@ -1222,9 +1252,11 @@ void WinogradResidualBlockLayer<DataType>::Eval(
 
   if constexpr (kIsFp16<DataType>) {
     if (fused_se_) {
-      const KernelId se_kernel = (channels_ == 128)
-                                     ? KernelId::kWinogradOutSe128
-                                     : KernelId::kWinogradOutSe192;
+      const KernelId se_kernel =
+          (channels_ <= 32)
+              ? KernelId::kWinogradOutSe32
+              : ((channels_ <= 128) ? KernelId::kWinogradOutSe128
+                                    : KernelId::kWinogradOutSe192);
       const WinogradOutSePush se_push{nb, c, static_cast<uint32_t>(se_hidden_),
                                       activation_, write_v_next_ ? 1u : 0u};
       const std::array<BufferSlice, 8> se_bindings = {
@@ -1304,7 +1336,31 @@ WinogradPolicyHeadLayer<DataType>::WinogradPolicyHeadLayer(
       channels_(channels),
       policy_channels_(policy_channels),
       activation_(ActivationId(activation)),
-      map_(map) {}
+      map_(map) {
+  if (channels_ <= 0 || (channels_ % 8) != 0 || policy_channels_ <= 0 ||
+      (policy_channels_ % 8) != 0) {
+    throw Exception(
+        "Vulkan Winograd policy head channels must be positive multiples of "
+        "8.");
+  }
+  RequireBytes(
+      policy1_w_,
+      CheckedMul(36u, RowsBytes<DataType>(static_cast<uint64_t>(channels_),
+                                          static_cast<uint64_t>(channels_))),
+      "Winograd policy1 weight");
+  RequireBytes(policy1_b_,
+               CheckedMul(static_cast<uint64_t>(channels_), sizeof(float)),
+               "Winograd policy1 bias");
+  RequireBytes(policy2_w_,
+               CheckedMul(36u, RowsBytes<DataType>(
+                                   static_cast<uint64_t>(channels_),
+                                   static_cast<uint64_t>(policy_channels_))),
+               "Winograd policy2 weight");
+  RequireBytes(
+      policy2_b_,
+      CheckedMul(static_cast<uint64_t>(policy_channels_), sizeof(float)),
+      "Winograd policy2 bias");
+}
 
 template <typename DataType>
 void WinogradPolicyHeadLayer<DataType>::Eval(CommandRecorder& recorder,
@@ -1339,11 +1395,10 @@ void WinogradPolicyHeadLayer<DataType>::Eval(CommandRecorder& recorder,
       arenas.activations.Slice(m_buf), arenas.weights.Slice(policy2_b_),
       arenas.activations.Slice(nhwc_scratch), arenas.activations.Slice(v_buf),
       arenas.activations.Slice(m_buf)};
-  recorder.Dispatch(
-      out_in_kernel,
-      static_cast<uint32_t>(
-          DivUp(static_cast<uint64_t>(policy_channels_), 32u)),
-      nb, 1u, p2_push, p2_bindings);
+  recorder.Dispatch(out_in_kernel,
+                    static_cast<uint32_t>(
+                        DivUp(static_cast<uint64_t>(policy_channels_), 32u)),
+                    nb, 1u, p2_push, p2_bindings);
 
   map_.Eval(recorder, arenas, n, nhwc_scratch, output);
 }

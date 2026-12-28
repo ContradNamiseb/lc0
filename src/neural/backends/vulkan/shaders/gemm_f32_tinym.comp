@@ -23,7 +23,6 @@
 // Shared memory: red[16][8][8] vec2 = 8192 B.
 // Grid: x=1, y=ceil(N/16), z=BATCH_COUNT.
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 
 layout(local_size_x = 128) in;

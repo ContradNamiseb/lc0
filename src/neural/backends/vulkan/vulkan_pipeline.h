@@ -44,7 +44,7 @@ enum class KernelId : uint32_t {
   kAttnAv,
   kSoftmax64,
   kGemmF16Slm,
-  kGemmF16SlmWino,
+  kGemmF16SlmWinoC16,
   kGemmF16SlmSmall,
   kGemmF16TinyM,
   kWinogradInput,
@@ -52,6 +52,7 @@ enum class KernelId : uint32_t {
   kWinogradOutGap,
   kSeFc,
   kSeApplyWinoIn,
+  kWinogradOutSe32,
   kWinogradOutSe128,
   kWinogradOutSe192,
   kAttnFused,
@@ -92,6 +93,7 @@ struct ShaderInfo {
   uint32_t binding_count = 0;
   bool uses_subgroups = false;
   bool requires_fp16 = false;
+  bool pin_subgroup_size = false;
 };
 
 const ShaderInfo& GetShaderInfo(KernelId kernel);

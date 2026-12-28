@@ -27,7 +27,6 @@
 //   - BM=64, BN=64, BK=16, TM=4, TN=4, local_size_x=256 (8192 B SLM)
 //   - BM=16, BN=64, BK=16, TM=4, TN=4, local_size_x=64  (5120 B SLM): small M.
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 
 #ifndef BM

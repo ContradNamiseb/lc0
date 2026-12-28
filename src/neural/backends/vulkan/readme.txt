@@ -33,8 +33,8 @@ vulkan backend for lc0 (`vulkan-auto`, `vulkan-fp16`, `vulkan-fp32`). File map:
 10. vulkan_common.h / vulkan_loader.h/.cc -> RAII Vulkan handles, dynamic
     loader (`VK_NO_PROTOTYPES`, no SDK link dependency), Device/Instance and
     pipeline/pipeline-cache wrappers.
-11. shaders/ -> 52 compiled SPIR-V compute shaders (16 baseline FP16 +
-    13 native-FP16 fast paths + 23 standalone native-FP32 `*_f32.comp`
+11. shaders/ -> 53 compiled SPIR-V compute shaders (16 baseline FP16 +
+    14 native-FP16 fast paths + 23 standalone native-FP32 `*_f32.comp`
     shaders covering baseline, SLM GEMM, Winograd F(4x4,3x3), fused
     attention, fast LayerNorm, and fast policy QK), lc0_common.glsl /
     winograd_common.glsl / winograd_f16_common.glsl shared helpers and meson
@@ -196,28 +196,33 @@ Precision/layout notes:
 - fp16 storage is packed in `uint` words (two halves, low half first) or
   native `f16vec2/4` in native-FP16 shaders. Baseline kernels accumulate in
   FP32; native-FP16 fast paths use FP16 register accumulation flushed into
-  FP32 accumulators (every 16/32 K steps for SLM GEMM, Winograd kernels,
-  attention QK/PV), with finite-sanitizing clamps before every store/flush so
-  extreme inputs saturate finitely instead of producing Inf/NaN. Softmax,
-  bias/scale, WDL and moves-left math stay FP32.
+  FP32 accumulators (every 32 K steps for SLM GEMM, 16 K steps for small-C
+  Winograd GEMM, and per-tile for attention QK/PV). SLM GEMM flushes are not
+  per-step sanitized; FP16 stores use `packHalf2x16Clamped` (finite clamp,
+  NaN -> 0) and FP32 GEMM stores apply `sanitize_finite` once per output
+  element so extreme inputs saturate finitely instead of producing Inf/NaN.
+  Softmax, bias/scale, WDL and moves-left math stay FP32.
 - Tensors are NHWC fp16 tokens `[N][64][C]` with `C` a multiple of 8
   (input planes 112; residual width, policy channels, value/moves channels,
   and attention/embedding/hidden widths derived from the network).
 - 3x3 convolutions and the convolution policy head use diagonally-rescaled
   Winograd F(4x4,3x3) (36-slice batched SLM GEMM + fused input/output/SE
   transforms) for ResNet towers when native FP16 is available; otherwise the direct
-  implicit-GEMM `conv3x3_direct` kernel is used. C=128/192 with SE K<=64 uses
-  the fused output+SE transform; other widths use the generic Winograd output
-  transform + dynamic SE unit (`se_unit.comp`, transposed packed weights) and
-  Winograd input transform. Winograd buffers are sized for the widest of the
-  112-channel input transform, residual width, and conv-policy width.
-  fp16 stores use `packHalf2x16Clamped`
-  (finite clamp, NaN -> 0); `sanitize_finite` guards FP16 accumulator flushes.
+  implicit-GEMM `conv3x3_direct` kernel is used. In FP16 mode, C<=192
+  (`winograd_out_se_32`/`128`/`192`) with SE K<=64 (multiple of 8) uses the
+  single-dispatch fused output+SE transform; wider/FP32 SE blocks use the
+  pipelined `winograd_out_gap` + `se_fc` + `se_apply_wino_in` path (with
+  `se_unit.comp` fallback when scratch tensors are omitted). Winograd buffers
+  are sized for the widest of the 112-channel input transform, residual width,
+  and conv-policy width. fp16 stores use `packHalf2x16Clamped` /
+  `to_f16_clamped` (finite clamp, NaN -> 0).
   Attention QK clamps logits (+/-131008) and maps NaN to the masked value
   before clamp; softmax64 and layernorm include NaN/Inf guards. Subgroup
-  kernels (23 of 29 shaders, including SLM GEMM, Winograd, fused attention,
-  FP16 layernorm/policy QK, and the dynamic SE unit) require supported
-  subgroup sizes (8/16/32).
+  kernels (17 of 53 shaders using `GroupNonUniform` operations) require
+  supported subgroup sizes (8/16/32) and full subgroups; 20 additional
+  SLM/Winograd fast-path kernels opportunistically pin the resolved subgroup
+  size (`pin_subgroup_size`) when `VK_EXT_subgroup_size_control` and
+  VUID-02756 bounds allow it, degrading cleanly to unpinned otherwise.
 - Performance: native-FP16 paths select SLM GEMMs (`gemm_f16_slm`,
   `_small`, `gemm_f16_tinym`), fused Q+K policy projection,
   `policy_attn_qk_f16`, single-pass `layernorm_f16`, fused `attn_fused` when
@@ -249,7 +254,7 @@ Build and tests:
   --no-rebuild --print-errorlogs` runs the four gtest suites.
 - Validation status: local Windows development ran on Intel Iris Xe with 0
   instance validation layers available; local gates are `spirv-val
-  --target-env vulkan1.3` on all 52 compiled shaders, 0 `OpSpecConstant`,
+  --target-env vulkan1.3` on all 53 compiled shaders, 0 `OpSpecConstant`,
   unit/parity tests (`VkCommon`, `VkConv`, `VkConvAttention`, `VkAttentionBody`), 13-net parity
   against `blas` FP32 across both `vulkan-fp16` and `vulkan-fp32`, and
   bounded waits. `vk_extended_check` runs eigen vs Vulkan parity on 14 FENs

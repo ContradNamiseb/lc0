@@ -18,6 +18,8 @@
 # custom_target producing a SPIR-V header included by shaders.h. `glslc` must
 # be on PATH (or found by Meson). Every target uses glslc's depfile so edits to
 # lc0_common.glsl rebuild all dependent modules.
+
+
 python = import('python').find_installation('python3')
 glslc = find_program('glslc', 'glslc.exe', required: true)
 spv_header_script = meson.project_source_root() / 'scripts' / 'spv_header.py'
@@ -37,7 +39,7 @@ vulkan_shaders = [
   ['se_unit', 'se_unit', ['-DMAXC=1024', '-DMAXK=128'], 'kSeUnitSpv'],
   ['gemm_f16_tiled', 'gemm_f16_tiled', ['-DTM=2', '-DTN=8', '-DREDUCE_MODE=0'], 'kGemmF16TiledSpv'],
   ['gemm_f16_slm', 'gemm_f16_slm', ['-DBM=64', '-DBN=64', '-DBK=32', '-DTM=4', '-DFLUSH16=0'], 'kGemmF16SlmSpv'],
-  ['gemm_f16_slm_wino', 'gemm_f16_slm', ['-DBM=64', '-DBN=64', '-DBK=32', '-DTM=4', '-DFLUSH16=1'], 'kGemmF16SlmWinoSpv'],
+  ['gemm_f16_slm_wino_c16', 'gemm_f16_slm', ['-DBM=64', '-DBN=16', '-DBK=16', '-DTM=4', '-DFLUSH16=0'], 'kGemmF16SlmWinoC16Spv'],
   ['gemm_f16_slm_small', 'gemm_f16_slm', ['-DBM=16', '-DBN=64', '-DBK=32', '-DTM=4', '-DFLUSH16=1'], 'kGemmF16SlmSmallSpv'],
   ['gemm_f16_tinym', 'gemm_f16_tinym', [], 'kGemmF16TinyMSpv'],
   ['winograd_input', 'winograd_input', [], 'kWinogradInputSpv'],
@@ -45,6 +47,7 @@ vulkan_shaders = [
   ['winograd_out_gap', 'winograd_out_gap', [], 'kWinogradOutGapSpv'],
   ['se_fc', 'se_fc', ['-DMAXC=1024', '-DMAXK=128'], 'kSeFcSpv'],
   ['se_apply_wino_in', 'se_apply_wino_in', [], 'kSeApplyWinoInSpv'],
+  ['winograd_out_se_32', 'winograd_out_se', ['-DWG_C=32', '-DMAXK=64'], 'kWinogradOutSe32Spv'],
   ['winograd_out_se_128', 'winograd_out_se', ['-DWG_C=128', '-DMAXK=64'], 'kWinogradOutSe128Spv'],
   ['winograd_out_se_192', 'winograd_out_se', ['-DWG_C=192', '-DMAXK=64'], 'kWinogradOutSe192Spv'],
   ['residual_act', 'residual_act', [], 'kResidualActSpv'],

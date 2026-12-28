@@ -1797,6 +1797,14 @@ TEST(VulkanContextTest, SubgroupAndLimits) {
   EXPECT_EQ(ctx.MaxArenaRange() % ctx.ArenaAlignment(), 0u);
   EXPECT_EQ(ctx.ArenaAlignment() >= 64, true);
   EXPECT_THROW(ctx.GetPipeline(KernelId::kCount, 0), Exception);
+  EXPECT_TRUE(GetShaderInfo(KernelId::kGemmF16Tiled).uses_subgroups);
+  EXPECT_FALSE(GetShaderInfo(KernelId::kGemmF16Tiled).pin_subgroup_size);
+  EXPECT_FALSE(GetShaderInfo(KernelId::kGemmF16Slm).uses_subgroups);
+  EXPECT_TRUE(GetShaderInfo(KernelId::kGemmF16Slm).pin_subgroup_size);
+  EXPECT_FALSE(GetShaderInfo(KernelId::kGemmF16SlmWinoC16).uses_subgroups);
+  EXPECT_TRUE(GetShaderInfo(KernelId::kGemmF16SlmWinoC16).pin_subgroup_size);
+  EXPECT_FALSE(GetShaderInfo(KernelId::kWinogradOutSe32).uses_subgroups);
+  EXPECT_TRUE(GetShaderInfo(KernelId::kWinogradOutSe32).pin_subgroup_size);
 }
 
 TEST(VulkanNetworkTest, ClassicalHeadsAndNonSeResNet) {
@@ -1833,7 +1841,8 @@ TEST(VulkanNetworkTest, ClassicalHeadsAndNonSeResNet) {
     }
   };
 
-  // Case 1: Tiny SE ResNet (C=16, SE=16) + conv policy + classical value + no MLH.
+  // Case 1: Tiny SE ResNet (C=16, SE=16) + conv policy + classical value + no
+  // MLH.
   {
     WeightsFile net = MakeValidFormatNet();
     auto* nf = net.mutable_format()->mutable_network_format();
@@ -1947,6 +1956,85 @@ TEST(VulkanNetworkTest, SubBatchParity) {
 
     const float tol = std::string(backend) == "vulkan-fp32" ? 1e-5f : 5e-3f;
     for (int i = 0; i < 8; ++i) {
+      EXPECT_NEAR(split_comp->GetQVal(i), ref_comp->GetQVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(split_comp->GetDVal(i), ref_comp->GetDVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(split_comp->GetMVal(i), ref_comp->GetMVal(i), tol)
+          << backend << " sample=" << i;
+      for (int m = 0; m < kNumOutputPolicy; ++m) {
+        ASSERT_NEAR(split_comp->GetPVal(i, m), ref_comp->GetPVal(i, m), tol)
+            << backend << " sample=" << i << " move=" << m;
+      }
+    }
+  }
+}
+
+TEST(VulkanNetworkTest, SubBatchMinBatchPaddingParity) {
+  // Exercises min_batch > 1 with non-divisible batch % sub_batch != 0
+  // (max_batch=10, min_batch=4, sub_batch=4 -> chunks 4, 4, tail 2 padded to 4)
+  // and WDL staged outputs.
+  WeightsFile net = MakeValidFormatNet();
+  auto* w = net.mutable_weights();
+  SetConvBlockPattern(w->mutable_input(), 16, 112, 9, 0x9601ULL);
+  for (int b = 0; b < 2; ++b) {
+    auto* res = w->add_residual();
+    SetConvBlockPattern(res->mutable_conv1(), 16, 16, 9, 0x9610ULL + b * 20);
+    SetConvBlockPattern(res->mutable_conv2(), 16, 16, 9, 0x9615ULL + b * 20);
+    SetSeUnitPattern(res->mutable_se(), 16, 16, 0x961aULL + b * 20);
+  }
+  SetConvBlockPattern(w->mutable_policy1(), 16, 16, 9, 0x9701ULL);
+  SetConvBlockPattern(w->mutable_policy(), 80, 16, 9, 0x9702ULL);
+  SetConvBlockPattern(w->mutable_value(), 32, 16, 1, 0x9801ULL);
+  SetLayerPattern(w->mutable_ip1_val_w(), 128 * 32 * 64, 0x9802ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip1_val_b(), 128, 0x9803ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_val_w(), 3 * 128, 0x9804ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_val_b(), 3, 0x9805ULL, 0.02f);
+  SetConvBlockPattern(w->mutable_moves_left(), 8, 16, 1, 0x9901ULL);
+  SetLayerPattern(w->mutable_ip1_mov_w(), 128 * 8 * 64, 0x9902ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip1_mov_b(), 128, 0x9903ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_mov_w(), 128, 0x9904ULL, 0.02f);
+  SetLayerPattern(w->mutable_ip2_mov_b(), 1, 0x9905ULL, 0.02f);
+
+  std::vector<InputPlanes> batch_inputs;
+  for (int sample = 0; sample < 10; ++sample) {
+    InputPlanes planes(kInputPlanes);
+    uint64_t state = 0x9a01ULL + sample * 271ULL;
+    for (auto& plane : planes) {
+      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+      plane.mask = (state >> 5) & 0x0000000000000fffULL;
+      plane.value = 0.2f + 0.08f * static_cast<float>(sample);
+    }
+    batch_inputs.push_back(std::move(planes));
+  }
+
+  for (const char* backend : {"vulkan-fp16", "vulkan-fp32"}) {
+    OptionsDict ref_opts;
+    ref_opts.Set<int>("max_batch", 10);
+    ref_opts.Set<int>("min_batch", 1);
+    ref_opts.Set<int>("sub_batch", 10);
+    auto ref_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), ref_opts);
+
+    OptionsDict split_opts;
+    split_opts.Set<int>("max_batch", 10);
+    split_opts.Set<int>("min_batch", 4);
+    split_opts.Set<int>("sub_batch", 4);
+    auto split_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), split_opts);
+
+    auto ref_comp = ref_net->NewComputation();
+    auto split_comp = split_net->NewComputation();
+    for (int i = 0; i < 10; ++i) {
+      ref_comp->AddInput(InputPlanes(batch_inputs[i]));
+      split_comp->AddInput(InputPlanes(batch_inputs[i]));
+    }
+    ref_comp->ComputeBlocking();
+    split_comp->ComputeBlocking();
+    ASSERT_EQ(split_comp->GetBatchSize(), 10) << backend;
+
+    const float tol = std::string(backend) == "vulkan-fp32" ? 1e-5f : 5e-3f;
+    for (int i = 0; i < 10; ++i) {
       EXPECT_NEAR(split_comp->GetQVal(i), ref_comp->GetQVal(i), tol)
           << backend << " sample=" << i;
       EXPECT_NEAR(split_comp->GetDVal(i), ref_comp->GetDVal(i), tol)
