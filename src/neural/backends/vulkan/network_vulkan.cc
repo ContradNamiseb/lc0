@@ -639,12 +639,12 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   // Activation and I/O arenas are sized for sub_batch_size_, saving VRAM too.
   uint64_t body_work = 0;
   if (attention_body_) {
-    const uint64_t c = static_cast<uint64_t>(channels);
+    const uint64_t channel_count = static_cast<uint64_t>(channels);
     const uint64_t d_model = static_cast<uint64_t>(encoder_d_model);
     const uint64_t dff = static_cast<uint64_t>(encoder_dff);
     const uint64_t per_tok =
-        CheckedAdd(CheckedMul(4u, CheckedMul(c, d_model)),
-                   CheckedAdd(CheckedMul(2u, CheckedMul(c, dff)),
+        CheckedAdd(CheckedMul(4u, CheckedMul(channel_count, d_model)),
+                   CheckedAdd(CheckedMul(2u, CheckedMul(channel_count, dff)),
                               CheckedMul(128u, d_model)));
     body_work = CheckedMul(
         CheckedMul(static_cast<uint64_t>(attn_body_weights_.encoder.size()),
@@ -653,9 +653,10 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   } else {
     const uint64_t num_blocks = static_cast<uint64_t>(weights.residual.size());
     const uint64_t factor = use_winograd_ ? 8u : 18u;
-    const uint64_t c = static_cast<uint64_t>(channels);
-    body_work = CheckedMul(CheckedMul(num_blocks, factor),
-                           CheckedMul(CheckedMul(c, c), 64u));
+    const uint64_t channel_count = static_cast<uint64_t>(channels);
+    body_work =
+        CheckedMul(CheckedMul(num_blocks, factor),
+                   CheckedMul(CheckedMul(channel_count, channel_count), 64u));
   }
   const uint64_t weighted_work =
       CheckedMul(body_work, kIsFp32<DataType> ? 2u : 1u);
