@@ -587,13 +587,14 @@ void ValidateConvAttentionWeights(const pblczero::Weights& weights,
   CheckExpectedInternal("ip_pol_w", ip_pol_w.elements,
                         CheckedMul(policy_embedding, channels));
   RequirePositiveMultipleOf8("ip2_pol_b", ip2_pol_b.elements);
-  const uint64_t dm = ip2_pol_b.elements;
+  const uint64_t policy_d_model = ip2_pol_b.elements;
   CheckExpectedInternal("ip2_pol_w", ip2_pol_w.elements,
-                        CheckedMul(dm, policy_embedding));
-  CheckExpectedInternal("ip3_pol_b", ip3_pol_b.elements, dm);
+                        CheckedMul(policy_d_model, policy_embedding));
+  CheckExpectedInternal("ip3_pol_b", ip3_pol_b.elements, policy_d_model);
   CheckExpectedInternal("ip3_pol_w", ip3_pol_w.elements,
-                        CheckedMul(dm, policy_embedding));
-  CheckExpectedInternal("ip4_pol_w", ip4_pol_w.elements, CheckedMul(4, dm));
+                        CheckedMul(policy_d_model, policy_embedding));
+  CheckExpectedInternal("ip4_pol_w", ip4_pol_w.elements,
+                        CheckedMul(4, policy_d_model));
 
   if (!weights.pol_encoder().empty()) {
     if (weights.pol_headcount() <= 0) {
@@ -783,11 +784,13 @@ void ValidateFoldedConvAttentionWeights(const MultiHeadWeights& weights,
     throw Exception(Invalid("ip_pol_w", "element count mismatch"));
   }
   RequirePositiveMultipleOf8("ip2_pol_b", policy_head.ip2_pol_b.size());
-  const uint64_t dm = policy_head.ip2_pol_b.size();
-  if (policy_head.ip2_pol_w.size() != CheckedMul(dm, policy_embedding) ||
-      policy_head.ip3_pol_b.size() != dm ||
-      policy_head.ip3_pol_w.size() != CheckedMul(dm, policy_embedding) ||
-      policy_head.ip4_pol_w.size() != CheckedMul(4, dm)) {
+  const uint64_t policy_d_model = policy_head.ip2_pol_b.size();
+  if (policy_head.ip2_pol_w.size() !=
+          CheckedMul(policy_d_model, policy_embedding) ||
+      policy_head.ip3_pol_b.size() != policy_d_model ||
+      policy_head.ip3_pol_w.size() !=
+          CheckedMul(policy_d_model, policy_embedding) ||
+      policy_head.ip4_pol_w.size() != CheckedMul(4, policy_d_model)) {
     throw Exception(
         Invalid("policy", "unexpected folded attention-policy dims"));
   }
@@ -2415,19 +2418,19 @@ ConvAttentionWeightBlob PrepareConvAttentionWeights(
   }
 
   const uint64_t policy_embedding = policy_head.ip_pol_b.size();
-  const uint64_t dm = policy_head.ip2_pol_b.size();
+  const uint64_t policy_d_model = policy_head.ip2_pol_b.size();
   blob.policy_embedding_channels = static_cast<uint32_t>(policy_embedding);
-  blob.policy_d_model = static_cast<uint32_t>(dm);
+  blob.policy_d_model = static_cast<uint32_t>(policy_d_model);
   tensors.policy_embed_w =
       append_gemm(policy_head.ip_pol_w, policy_embedding, channels, trans);
   tensors.policy_embed_b =
       builder.AppendF32(policy_head.ip_pol_b, policy_embedding);
-  tensors.policy_q_w =
-      append_gemm(policy_head.ip2_pol_w, dm, policy_embedding, trans);
-  tensors.policy_q_b = builder.AppendF32(policy_head.ip2_pol_b, dm);
-  tensors.policy_k_w =
-      append_gemm(policy_head.ip3_pol_w, dm, policy_embedding, trans);
-  tensors.policy_k_b = builder.AppendF32(policy_head.ip3_pol_b, dm);
+  tensors.policy_q_w = append_gemm(policy_head.ip2_pol_w, policy_d_model,
+                                   policy_embedding, trans);
+  tensors.policy_q_b = builder.AppendF32(policy_head.ip2_pol_b, policy_d_model);
+  tensors.policy_k_w = append_gemm(policy_head.ip3_pol_w, policy_d_model,
+                                   policy_embedding, trans);
+  tensors.policy_k_b = builder.AppendF32(policy_head.ip3_pol_b, policy_d_model);
   if (trans) {
     std::vector<float> qk_w;
     qk_w.reserve(policy_head.ip2_pol_w.size() + policy_head.ip3_pol_w.size());
@@ -2436,14 +2439,14 @@ ConvAttentionWeightBlob PrepareConvAttentionWeights(
     qk_w.insert(qk_w.end(), policy_head.ip3_pol_w.begin(),
                 policy_head.ip3_pol_w.end());
     tensors.policy_qk_w =
-        append_gemm(qk_w, 2 * dm, policy_embedding, true);
+        append_gemm(qk_w, 2 * policy_d_model, policy_embedding, true);
     std::vector<float> qk_b;
-    qk_b.reserve(static_cast<size_t>(2 * dm));
+    qk_b.reserve(static_cast<size_t>(2 * policy_d_model));
     qk_b.insert(qk_b.end(), policy_head.ip2_pol_b.begin(),
                 policy_head.ip2_pol_b.end());
     qk_b.insert(qk_b.end(), policy_head.ip3_pol_b.begin(),
                 policy_head.ip3_pol_b.end());
-    tensors.policy_qk_b = builder.AppendF32(qk_b, 2 * dm);
+    tensors.policy_qk_b = builder.AppendF32(qk_b, 2 * policy_d_model);
   }
   tensors.policy_ppo_w = append_pairs(policy_head.ip4_pol_w);
   tensors.policy_idx = builder.AppendI32(BuildAttnPolicyIndex());

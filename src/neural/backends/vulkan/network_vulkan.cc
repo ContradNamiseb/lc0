@@ -640,11 +640,12 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   uint64_t body_work = 0;
   if (attention_body_) {
     const uint64_t c = static_cast<uint64_t>(channels);
-    const uint64_t dm = static_cast<uint64_t>(encoder_d_model);
+    const uint64_t d_model = static_cast<uint64_t>(encoder_d_model);
     const uint64_t dff = static_cast<uint64_t>(encoder_dff);
-    const uint64_t per_tok = CheckedAdd(
-        CheckedMul(4u, CheckedMul(c, dm)),
-        CheckedAdd(CheckedMul(2u, CheckedMul(c, dff)), CheckedMul(128u, dm)));
+    const uint64_t per_tok =
+        CheckedAdd(CheckedMul(4u, CheckedMul(c, d_model)),
+                   CheckedAdd(CheckedMul(2u, CheckedMul(c, dff)),
+                              CheckedMul(128u, d_model)));
     body_work = CheckedMul(
         CheckedMul(static_cast<uint64_t>(attn_body_weights_.encoder.size()),
                    64u),
@@ -923,7 +924,6 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   }
 
   if (attn_policy_) {
-    const int dm = policy_d_model;
     const Tensor& policy_embed_w = attention_body_
                                        ? attn_body_weights_.policy_embed_w
                                        : conv_attn_weights_.policy_embed_w;
@@ -956,20 +956,21 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
     const bool fused_qk = use_slm_gemm && policy_qk_w.bytes != 0;
     PolicyMapLayer map(policy_idx, 64 * 64 + 8 * 24, true);
     if (fused_qk) {
-      GemmLayer<DataType> qk_gemm(policy_qk_w, policy_qk_b, policy_embedding,
-                                  2 * dm, ACTIVATION_NONE, 2 * dm, 0, true,
-                                  use_slm_gemm, false);
+      GemmLayer<DataType> qk_gemm(
+          policy_qk_w, policy_qk_b, policy_embedding, 2 * policy_d_model,
+          ACTIVATION_NONE, 2 * policy_d_model, 0, true, use_slm_gemm, false);
       attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer<DataType>>(
-          embed, qk_gemm, qk_gemm, policy_ppo_w, map, dm, use_slm_gemm, true);
+          embed, qk_gemm, qk_gemm, policy_ppo_w, map, policy_d_model,
+          use_slm_gemm, true);
     } else {
-      GemmLayer<DataType> q(policy_q_w, policy_q_b, policy_embedding, dm,
-                            ACTIVATION_NONE, 2 * dm, 0, true, use_slm_gemm,
-                            false);
-      GemmLayer<DataType> k(policy_k_w, policy_k_b, policy_embedding, dm,
-                            ACTIVATION_NONE, 2 * dm, dm, true, use_slm_gemm,
-                            false);
+      GemmLayer<DataType> q(policy_q_w, policy_q_b, policy_embedding,
+                            policy_d_model, ACTIVATION_NONE, 2 * policy_d_model,
+                            0, true, use_slm_gemm, false);
+      GemmLayer<DataType> k(policy_k_w, policy_k_b, policy_embedding,
+                            policy_d_model, ACTIVATION_NONE, 2 * policy_d_model,
+                            policy_d_model, true, use_slm_gemm, false);
       attn_policy_head_ = std::make_unique<PolicyAttentionHeadLayer<DataType>>(
-          embed, q, k, policy_ppo_w, map, dm, use_slm_gemm, false);
+          embed, q, k, policy_ppo_w, map, policy_d_model, use_slm_gemm, false);
     }
     if (!conv_attn_weights_.policy_encoder.empty()) {
       policy_encoders_.reserve(conv_attn_weights_.policy_encoder.size());

@@ -27,14 +27,14 @@
 // search softmaxes legal moves on the CPU. No mask (see attn_qk_softmax.comp note).
 //
 // Input layout: host concatenates ip2_pol_w (wq) and ip3_pol_w (wk) into one fused weight
-// [2*DM][embedding] (or two GEMMs writing Q and K directly into the same row layout):
-//   QK = [NB][64][2*DM] fp16: Q at channels [0, DM), K at [DM, 2*DM). tokPitch = DM uint words.
-//   PPO = ip4_pol_w [4][DM] fp16 (promotion offsets; used by promotion_logits.comp).
+// [2*D_MODEL][embedding] (or two GEMMs writing Q and K directly into the same row layout):
+//   QK = [NB][64][2*D_MODEL] fp16: Q at channels [0, D_MODEL), K at [D_MODEL, 2*D_MODEL). tokPitch = D_MODEL uint words.
+//   PPO = ip4_pol_w [4][D_MODEL] fp16 (promotion offsets; used by promotion_logits.comp).
 // One workgroup (64 invocations) per (n, query row s); invocation j computes one key dot
 // in ascending d8 order; Q row is broadcast from L1 across the 64 invocations; each K row
 // load is one 16-byte vector (8 fp16).  Output logits fp32 [NB][4288].
 //
-// Runtime parameters (push, 12 bytes): uint NB; uint DM; float SCALE;  (DM multiple of 8)
+// Runtime parameters (push, 12 bytes): uint NB; uint D_MODEL; float SCALE;  (D_MODEL multiple of 8)
 // Grid: x = ceil(NB) (workgroup per batch), y = 64 (query row).
 //
 // Build: glslc --target-env=vulkan1.3 -O -o built/policy_attn_qk.spv policy_attn_qk.comp
@@ -42,11 +42,11 @@
 layout(local_size_x = 64) in;
 layout(push_constant) uniform PC {
   uint NB;
-  uint DM;        // policy d_model (e.g. 192 or 256)
-  float SCALE;    // 1 / sqrt(DM)
+  uint D_MODEL;        // policy d_model (e.g. 192 or 256)
+  float SCALE;    // 1 / sqrt(D_MODEL)
 } pc;
 
-layout(std430, set = 0, binding = 0) readonly buffer QK     { float qk_el[]; };   // [NB][64][2*DM] fp32
+layout(std430, set = 0, binding = 0) readonly buffer QK     { float qk_el[]; };   // [NB][64][2*D_MODEL] fp32
 layout(std430, set = 0, binding = 1) writeonly buffer Logits { float logits_el[]; }; // [NB][4288]
 
 const uint kPolicyVecSize = 64u * 64u + 8u * 24u; // 4288
@@ -57,10 +57,10 @@ void main() {
   const uint j = gl_LocalInvocationID.x;          // 0..63 key index
   if (n >= pc.NB || s >= 64u || j >= 64u) return;
   float acc = 0.0f;
-  const uint tokPitch = 2u * pc.DM;
+  const uint tokPitch = 2u * pc.D_MODEL;
   const uint qb = (n * 64u + s) * tokPitch;
-  const uint kb = (n * 64u + j) * tokPitch + pc.DM;
-  for (uint d8 = 0; d8 < (pc.DM >> 3); ++d8) {
+  const uint kb = (n * 64u + j) * tokPitch + pc.D_MODEL;
+  for (uint d8 = 0; d8 < (pc.D_MODEL >> 3); ++d8) {
     const uint qo = qb + d8 * 8u;
     const uint ko = kb + d8 * 8u;
     const vec4 q0 = vec4(qk_el[qo + 0u], qk_el[qo + 1u], qk_el[qo + 2u], qk_el[qo + 3u]);

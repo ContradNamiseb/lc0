@@ -25,14 +25,13 @@
 // Grid: x = NB, y = 2 (each WG covers 32 query rows x 64 keys), z = 1.
 // local_size_x = 128 (ty = 0..7 -> 4 queries/thread, tx = 0..15 -> 4 keys/thread).
 #version 450
-#extension GL_KHR_shader_subgroup_basic : enable
 #include "lc0_common.glsl"
 
 layout(local_size_x = 128) in;
 
 layout(push_constant) uniform PC {
   uint NB;
-  uint DM;
+  uint D_MODEL;
   float SCALE;
 } pc;
 
@@ -54,7 +53,7 @@ void main() {
   const uint tid = gl_LocalInvocationIndex;
   const uint tx = tid & 15u;  // 0..15 -> 4 contiguous keys
   const uint ty = tid >> 4u;  // 0..7  -> 4 contiguous queries
-  const uint dm_v4 = pc.DM >> 2u;
+  const uint dm_v4 = pc.D_MODEL >> 2u;
   const uint tok_v4 = dm_v4 * 2u;
   const uint board_q_base = n * 64u * tok_v4;
   const uint board_k_base = board_q_base + dm_v4;

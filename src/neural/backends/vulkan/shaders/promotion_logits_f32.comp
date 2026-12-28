@@ -31,12 +31,12 @@
 // Scaled QK logits must already be in logits[0..4095] (policy_attn_qk.comp dispatched
 // first with a pipeline barrier).
 //
-// Input layout: K is read from the fused QK buffer [NB][64][2*DM] fp16 (K at channel DM);
-// PPO is [4][DM] fp16 (lc0-native ip4_pol_w).  Output is fp32 [NB][4288] in place.
+// Input layout: K is read from the fused QK buffer [NB][64][2*D_MODEL] fp16 (K at channel D_MODEL);
+// PPO is [4][D_MODEL] fp16 (lc0-native ip4_pol_w).  Output is fp32 [NB][4288] in place.
 // One workgroup (64 invocations) per board.  Barrier placement: phase 1 (32 invocations
 // compute off[32]) -> barrier() -> phase 2 (all 64 write the 192 tail logits).
 //
-// Runtime parameters (push, 8 bytes): uint N; uint DM;   (DM multiple of 8)
+// Runtime parameters (push, 8 bytes): uint N; uint D_MODEL;   (D_MODEL multiple of 8)
 // Grid: x = N.  Requires: all invocations of a workgroup reach barrier() (the n>=N guard
 // is workgroup-uniform; a dead workgroup returns before any barrier access).
 //
@@ -45,12 +45,12 @@
 layout(local_size_x = 64) in;
 layout(push_constant) uniform PC {
   uint N;
-  uint DM;
+  uint D_MODEL;
 } pc;
 
 layout(std430, set = 0, binding = 0) buffer Logits { float logits_el[]; };    // [N][4288] in/out
-layout(std430, set = 0, binding = 1) readonly buffer K   { float k_el[]; };   // [N][64][2*DM] fp32
-layout(std430, set = 0, binding = 2) readonly buffer PPO { float ppo_el[]; }; // [4][DM] fp32
+layout(std430, set = 0, binding = 1) readonly buffer K   { float k_el[]; };   // [N][64][2*D_MODEL] fp32
+layout(std430, set = 0, binding = 2) readonly buffer PPO { float ppo_el[]; }; // [4][D_MODEL] fp32
 
 shared float off[32];
 const uint kPolicyVecSize = 64u * 64u + 8u * 24u;     // 4288
@@ -59,15 +59,15 @@ void main() {
   const uint n = gl_WorkGroupID.x;
   if (n >= pc.N) return;                              // workgroup-uniform
   const uint tid = gl_LocalInvocationIndex;           // 0..63
-  const uint tokPitch = 2u * pc.DM;
-  const uint kBase = n * 64u * tokPitch + pc.DM;
+  const uint tokPitch = 2u * pc.D_MODEL;
+  const uint kBase = n * 64u * tokPitch + pc.D_MODEL;
   if (tid < 32u) {
     const uint keys_row = tid >> 2;
     const uint ppo_row = tid & 3u;
     const uint kb = kBase + (56u + keys_row) * tokPitch;
-    const uint pb = ppo_row * pc.DM;
+    const uint pb = ppo_row * pc.D_MODEL;
     float acc = 0.0f;
-    for (uint d8 = 0; d8 < (pc.DM >> 3); ++d8) {
+    for (uint d8 = 0; d8 < (pc.D_MODEL >> 3); ++d8) {
       const uint o = d8 * 8u;
       const vec4 k0 = vec4(k_el[kb + o + 0u], k_el[kb + o + 1u], k_el[kb + o + 2u], k_el[kb + o + 3u]);
       const vec4 k1 = vec4(k_el[kb + o + 4u], k_el[kb + o + 5u], k_el[kb + o + 6u], k_el[kb + o + 7u]);
