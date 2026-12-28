@@ -123,8 +123,14 @@ Options (all options are read unconditionally and type-checked; defaults):
   (empty disables; see Pipeline cache below).
 - `replay_cache` (bool, true): cache one recorded command buffer per batch
   size per compute slot (up to 16 entries, LRU eviction); set false to record
-  every batch from scratch. `debug_dump` (bool, false) is accepted and read
-  for compatibility (no-op).
+  every batch from scratch.
+- `winograd` (string/bool, "auto"): controls Winograd F(4x4,3x3) for ResNet
+  convolutions (`auto` = enable when a single 36-tile layer fits maxArenaRange
+  and total Winograd weights fit 75% of device-local VRAM; `false` = force
+  direct 3x3 conv for ~4x smaller weight VRAM; `true` = override the 75% VRAM
+  heuristic whenever hardware/maxArenaRange supports Winograd, throwing if
+  unsupported).
+- `debug_dump` (bool, false): accepted and read for compatibility (no-op).
 - `LC0_VULKAN_PROFILE=1` (environment, optional debugging): enables GPU
   timestamp queries around every kernel; when profiling, batches serialize
   under the eval lock and `~VulkanNetwork` prints per-kernel us/batch shares

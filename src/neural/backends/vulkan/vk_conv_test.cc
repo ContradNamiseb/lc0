@@ -1634,6 +1634,7 @@ TEST(VulkanNetworkTest, OptionsRejectedAndAllRead) {
   options->Set<bool>("mlh", true);
   options->Set<std::string>("pipeline_cache", "");
   options->Set<bool>("replay_cache", true);
+  options->Set<std::string>("winograd", "auto");
   options->Set<bool>("debug_dump", false);
   options->Set<int>("gpu_timeout_ms", 2000);
   options->Set<bool>("debug_checks", true);
@@ -2043,6 +2044,104 @@ TEST(VulkanNetworkTest, SubBatchMinBatchPaddingParity) {
           << backend << " sample=" << i;
       for (int m = 0; m < kNumOutputPolicy; ++m) {
         ASSERT_NEAR(split_comp->GetPVal(i, m), ref_comp->GetPVal(i, m), tol)
+            << backend << " sample=" << i << " move=" << m;
+      }
+    }
+  }
+}
+
+TEST(VulkanNetworkTest, WinogradOptionOverrideParity) {
+  WeightsFile net = MakeValidFormatNet();
+  *net.mutable_weights() = MakeGenericT74Weights(32, 16);
+
+  // Invalid winograd option values/types must be rejected cleanly.
+  {
+    OptionsDict bad_str;
+    bad_str.Set<std::string>("winograd", "yes");
+    EXPECT_THROW(NetworkFactory::Get()->Create(
+                     "vulkan-fp16", std::optional<WeightsFile>(net), bad_str),
+                 Exception);
+  }
+  {
+    OptionsDict bad_int;
+    bad_int.Set<int>("winograd", 1);
+    EXPECT_THROW(NetworkFactory::Get()->Create(
+                     "vulkan-fp16", std::optional<WeightsFile>(net), bad_int),
+                 Exception);
+  }
+  {
+    OptionsDict bad_float;
+    bad_float.Set<float>("winograd", 0.5f);
+    EXPECT_THROW(NetworkFactory::Get()->Create(
+                     "vulkan-fp16", std::optional<WeightsFile>(net), bad_float),
+                 Exception);
+  }
+
+  std::vector<InputPlanes> batch_inputs(2);
+  for (int sample = 0; sample < 2; ++sample) {
+    batch_inputs[sample].resize(kInputPlanes);
+    uint64_t state = 0x4201ULL + sample * 103ULL;
+    for (auto& plane : batch_inputs[sample]) {
+      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+      plane.mask = (state >> 7) & 0x00000000000000ffULL;
+      plane.value = (sample == 0) ? 1.0f : 0.25f;
+    }
+  }
+
+  // Verify winograd=true, winograd=false, and winograd=auto (both bool and
+  // string forms) are consumed and produce matching outputs on FP16 and FP32.
+  for (const char* backend : {"vulkan-fp16", "vulkan-fp32"}) {
+    OptionsDict on_opts;
+    on_opts.Set<int>("max_batch", 4);
+    on_opts.Set<int>("min_batch", 1);
+    on_opts.Set<int>("opt_batch", 2);
+    on_opts.Set<bool>("winograd", true);
+    auto on_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), on_opts);
+    EXPECT_NO_THROW(on_opts.CheckAllOptionsRead("vulkan"));
+
+    OptionsDict off_opts;
+    off_opts.Set<int>("max_batch", 4);
+    off_opts.Set<int>("min_batch", 1);
+    off_opts.Set<int>("opt_batch", 2);
+    off_opts.Set<bool>("winograd", false);
+    auto off_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), off_opts);
+    EXPECT_NO_THROW(off_opts.CheckAllOptionsRead("vulkan"));
+
+    OptionsDict auto_opts;
+    auto_opts.Set<int>("max_batch", 4);
+    auto_opts.Set<int>("min_batch", 1);
+    auto_opts.Set<int>("opt_batch", 2);
+    auto_opts.Set<std::string>("winograd", "auto");
+    auto auto_net = NetworkFactory::Get()->Create(
+        backend, std::optional<WeightsFile>(net), auto_opts);
+    EXPECT_NO_THROW(auto_opts.CheckAllOptionsRead("vulkan"));
+
+    auto on_comp = on_net->NewComputation();
+    auto off_comp = off_net->NewComputation();
+    auto auto_comp = auto_net->NewComputation();
+    for (int i = 0; i < 2; ++i) {
+      on_comp->AddInput(InputPlanes(batch_inputs[i]));
+      off_comp->AddInput(InputPlanes(batch_inputs[i]));
+      auto_comp->AddInput(InputPlanes(batch_inputs[i]));
+    }
+    on_comp->ComputeBlocking();
+    off_comp->ComputeBlocking();
+    auto_comp->ComputeBlocking();
+
+    const float tol = std::string(backend) == "vulkan-fp32" ? 1e-4f : 2e-2f;
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_NEAR(off_comp->GetQVal(i), on_comp->GetQVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(off_comp->GetDVal(i), on_comp->GetDVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(off_comp->GetMVal(i), on_comp->GetMVal(i), tol)
+          << backend << " sample=" << i;
+      EXPECT_NEAR(auto_comp->GetQVal(i), on_comp->GetQVal(i), 1e-5f)
+          << backend << " sample=" << i;
+      for (int m = 0; m < kNumOutputPolicy; ++m) {
+        ASSERT_NEAR(off_comp->GetPVal(i, m), on_comp->GetPVal(i, m), tol)
             << backend << " sample=" << i << " move=" << m;
       }
     }

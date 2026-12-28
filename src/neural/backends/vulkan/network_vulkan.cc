@@ -177,6 +177,26 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   const std::string pipeline_cache =
       options.GetOrDefault<std::string>("pipeline_cache", "");
   const bool replay_cache = options.GetOrDefault<bool>("replay_cache", true);
+  enum class WinogradMode { kAuto, kOn, kOff };
+  WinogradMode winograd_mode = WinogradMode::kAuto;
+  if (options.Exists<bool>("winograd")) {
+    winograd_mode =
+        options.Get<bool>("winograd") ? WinogradMode::kOn : WinogradMode::kOff;
+  } else if (options.Exists<std::string>("winograd")) {
+    const std::string mode = options.Get<std::string>("winograd");
+    if (mode == "auto") {
+      winograd_mode = WinogradMode::kAuto;
+    } else if (mode == "true") {
+      winograd_mode = WinogradMode::kOn;
+    } else if (mode == "false") {
+      winograd_mode = WinogradMode::kOff;
+    } else {
+      throw Exception("winograd option must be auto, true, or false.");
+    }
+  } else if (options.Exists<int>("winograd") ||
+             options.Exists<float>("winograd")) {
+    throw Exception("winograd option must be auto, true, or false.");
+  }
   static_cast<void>(options.GetOrDefault<bool>("debug_dump", false));
 
   max_batch_size_ = max_batch;
@@ -297,38 +317,56 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   const bool use_slm_gemm = kIsFp32<DataType> || context_->HasNativeFp16();
   const uint64_t max_range = context_->MaxArenaRange();
   use_winograd_ = false;
-  if (!attention_body_ && use_slm_gemm) {
-    // Enable Winograd F(4x4,3x3) whenever a single 36-tile weight tensor fits
-    // within max_range and the total weight footprint fits comfortably within
-    // the device's largest device-local memory heap (using multiple <1 GiB
-    // Arena chunks automatically when total Winograd weights exceed max_range,
-    // e.g. 512x20 ResNets in native FP32).
-    const uint64_t res_c = weights.input.biases.size();
-    const uint64_t single_layer_bytes =
-        CheckedMul(36u, CheckedMul(CheckedMul(res_c, res_c), sizeof(DataType)));
-    const uint64_t conv_layers =
-        1u + 2u * static_cast<uint64_t>(weights.residual.size()) +
-        (conv_policy_ ? 2u : 0u);
-    const uint64_t est_wino_weight_bytes =
-        CheckedMul(conv_layers, single_layer_bytes);
-    uint64_t max_device_heap = 0;
-    const auto& mem_props = context_->DeviceInfo().MemoryProperties();
-    for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
-      if ((mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) !=
-          0) {
-        max_device_heap =
-            std::max<uint64_t>(max_device_heap, mem_props.memoryHeaps[i].size);
+  if (!attention_body_) {
+    const uint64_t residual_channels = weights.input.biases.size();
+    if (winograd_mode == WinogradMode::kOn) {
+      if (!use_slm_gemm) {
+        throw Exception(
+            "winograd=true requires native FP16 or vulkan-fp32 support on the "
+            "selected Vulkan device.");
       }
+      const uint64_t single_layer_bytes = CheckedMul(
+          36u, CheckedMul(CheckedMul(residual_channels, residual_channels),
+                          sizeof(DataType)));
+      if (single_layer_bytes >= max_range) {
+        throw Exception(
+            "winograd=true cannot be used because a single 36-tile Winograd "
+            "layer exceeds the device maxArenaRange.");
+      }
+      use_winograd_ = true;
+    } else if (winograd_mode == WinogradMode::kAuto && use_slm_gemm) {
+      // Enable Winograd F(4x4,3x3) whenever a single 36-tile weight tensor fits
+      // within max_range and the total weight footprint fits comfortably within
+      // the device's largest device-local memory heap (using multiple
+      // <max_range Arena chunks automatically when total Winograd weights
+      // exceed max_range, e.g. 512x20 ResNets in native FP32).
+      const uint64_t single_layer_bytes = CheckedMul(
+          36u, CheckedMul(CheckedMul(residual_channels, residual_channels),
+                          sizeof(DataType)));
+      const uint64_t conv_layers =
+          1u + 2u * static_cast<uint64_t>(weights.residual.size()) +
+          (conv_policy_ ? 2u : 0u);
+      const uint64_t est_wino_weight_bytes =
+          CheckedMul(conv_layers, single_layer_bytes);
+      uint64_t max_device_heap = 0;
+      const auto& mem_props = context_->DeviceInfo().MemoryProperties();
+      for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+        if ((mem_props.memoryHeaps[i].flags &
+             VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+          max_device_heap = std::max<uint64_t>(max_device_heap,
+                                               mem_props.memoryHeaps[i].size);
+        }
+      }
+      const uint64_t heap_budget =
+          max_device_heap > 0 ? (max_device_heap * 3u) / 4u : max_range;
+      use_winograd_ = (single_layer_bytes < max_range) &&
+                      (est_wino_weight_bytes <= heap_budget);
     }
-    const uint64_t heap_budget =
-        max_device_heap > 0 ? (max_device_heap * 3u) / 4u : max_range;
-    use_winograd_ = (single_layer_bytes < max_range) &&
-                    (est_wino_weight_bytes <= heap_budget);
     if constexpr (kIsFp32<DataType>) {
       // When an oversized FP32 ResNet falls back to direct 3x3 conv, keep
       // the default opt_batch modest so each submission stays well under the
       // 2 s Windows WDDM TDR window.
-      if (!use_winograd_ && !opt_batch_explicit && res_c >= 256u) {
+      if (!use_winograd_ && !opt_batch_explicit && residual_channels >= 256u) {
         opt_batch_size_ = std::clamp(16, min_batch_size_, max_batch_size_);
       }
     }
