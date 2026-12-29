@@ -17,6 +17,11 @@ esac
 
 BUILDDIR=build/${BUILDTYPE}
 
+if [ -n "${VULKAN_SDK:-}" ]; then
+  export PATH="${VULKAN_SDK}/bin:${PATH}"
+  export PKG_CONFIG_PATH="${VULKAN_SDK}/lib/pkgconfig:${VULKAN_SDK}/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+fi
+
 MESON=$(PATH="${PATH}:${HOME}/.local/bin" command -v meson || :)
 MESON=${MESON:?"Could not find meson. Is it installed and in PATH?"}
 

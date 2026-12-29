@@ -15,6 +15,10 @@
 3. GPU users with recent Windows 10 installations can build with DirectX 12, this only requires updated
    SDK headers (that may already be available in Visual Studio).
 
+   For the Vulkan backend (AMD, Intel, or NVIDIA GPUs), install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home)
+   (version 1.3 or newer). The installer sets `VULKAN_SDK` automatically; set `VULKAN=true` in `build.cmd`
+   (and set `VULKAN_SDK` in section 2 of `build.cmd` if you unpacked the SDK manually).
+
 4. CPU users may want to install a BLAS library. This can be either OpenBLAS, Intel MKL or Intel DNNL.
    This is optional since the Eigen library can be used without installing anything, but probably with
    worse performance.
