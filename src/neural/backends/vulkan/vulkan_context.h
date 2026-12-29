@@ -46,6 +46,7 @@ struct Limits {
   uint32_t max_storage_buffers_per_set = 0;
   uint32_t subgroup_size = 0;
   uint32_t max_compute_workgroup_subgroups = 0;
+  uint32_t compute_unit_count = 0;
   bool has_subgroup_size_control = false;
   bool has_compute_full_subgroups = false;
   bool has_shader_float16 = false;
@@ -84,6 +85,8 @@ class VulkanContext {
   uint64_t MaxArenaRange() const { return limits_.max_arena_range; }
   uint64_t ArenaAlignment() const { return limits_.arena_alignment; }
   uint32_t SubgroupSize() const { return limits_.subgroup_size; }
+  uint32_t ComputeUnitCount() const { return limits_.compute_unit_count; }
+  bool IsCpu() const { return device_.IsCpu(); }
   bool HasNativeFp16() const {
     return limits_.has_shader_float16 && limits_.has_storage_buffer_16bit;
   }

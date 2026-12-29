@@ -543,6 +543,40 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
     subgroup_device.WaitIdle();
   }
   device.WaitIdle();
+  EXPECT_EQ(device.IsCpu(),
+            device.Properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+  static_cast<void>(device.ComputeUnitCount());
+}
+
+TEST(VulkanCommonTest, ComputeDefaultOptBatchMatchesDeviceAndVendorCoreCount) {
+  // Software CPU Vulkan devices (e.g. lavapipe/SwiftShader) default to 47
+  // regardless of any reported core count, matching SYCL's CPU default.
+  EXPECT_EQ(ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_CPU, 0, 1, 256), 47);
+  EXPECT_EQ(ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_CPU, 128, 1, 256),
+            47);
+  EXPECT_EQ(ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_CPU, 0, 1, 32), 32);
+
+  // Vendor-reported SM / CU / ARM shader core counts use 1x compute units.
+  EXPECT_EQ(
+      ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 60, 1, 256),
+      60);
+  EXPECT_EQ(ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 8, 1,
+                                   256),
+            8);
+  EXPECT_EQ(
+      ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 512, 1, 256),
+      256);
+  EXPECT_EQ(ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 2, 4,
+                                   256),
+            4);
+
+  // Unknown core count (e.g. Intel Iris Xe / Qualcomm Adreno) falls back to 80.
+  EXPECT_EQ(ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 0, 1,
+                                   256),
+            80);
+  EXPECT_EQ(
+      ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0, 1, 64),
+      64);
 }
 
 }  // namespace

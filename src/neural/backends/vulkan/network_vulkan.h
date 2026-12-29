@@ -62,9 +62,9 @@ class VulkanNetwork final : public Network {
   }
   VulkanMemoryBudget GetMemoryBudget() const;
   std::unique_ptr<NetworkComputation> NewComputation() override;
-  bool IsCpu() const override { return false; }
+  bool IsCpu() const override { return is_cpu_; }
   int GetMiniBatchSize() const override { return opt_batch_size_; }
-  int GetThreads() const override { return 2; }
+  int GetThreads() const override { return is_cpu_ ? 1 : 2; }
   int GetPreferredBatchStep() const override;
   uint32_t SubgroupSize() const { return subgroup_size_; }
 
@@ -152,6 +152,7 @@ class VulkanNetwork final : public Network {
   int sub_batch_size_ = 0;
   int min_batch_size_ = 0;
   int opt_batch_size_ = 0;
+  bool is_cpu_ = false;
   bool wdl_ = false;
   bool moves_left_ = false;
   std::string pipeline_cache_path_;

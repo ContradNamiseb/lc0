@@ -38,11 +38,6 @@ namespace vulkan_backend {
 
 namespace {
 
-int DefaultOptBatch(int max_batch, int min_batch) {
-  constexpr int ideal_batch = 80;
-  return std::clamp(ideal_batch, min_batch, std::max(min_batch, max_batch));
-}
-
 bool ReadBoolEnv(const char* name) {
 #if defined(_MSC_VER)
   char* raw = nullptr;
@@ -126,7 +121,8 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   }
   const bool opt_batch_explicit = options.Exists<int>("opt_batch");
   const int opt_batch = options.GetOrDefault<int>(
-      "opt_batch", DefaultOptBatch(max_batch, min_batch));
+      "opt_batch", ComputeDefaultOptBatch(VK_PHYSICAL_DEVICE_TYPE_OTHER, 0,
+                                          min_batch, max_batch));
   if (opt_batch <= 0) {
     throw Exception("opt_batch must be positive.");
   }
@@ -274,6 +270,12 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
           : ACTIVATION_SWISH;
 
   context_ = &VulkanContext::Get(gpu_id, validation, verbose);
+  is_cpu_ = context_->IsCpu();
+  if (!opt_batch_explicit) {
+    opt_batch_size_ = ComputeDefaultOptBatch(
+        context_->Properties().deviceType, context_->ComputeUnitCount(),
+        min_batch_size_, max_batch_size_);
+  }
   context_->LoadPipelineCache(pipeline_cache);
   if (subgroup_size_explicit) {
     subgroup_size_ = subgroup_size == 0 ? context_->SubgroupSize()
@@ -367,7 +369,8 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
       // the default opt_batch modest so each submission stays well under the
       // 2 s Windows WDDM TDR window.
       if (!use_winograd_ && !opt_batch_explicit && residual_channels >= 256u) {
-        opt_batch_size_ = std::clamp(16, min_batch_size_, max_batch_size_);
+        opt_batch_size_ = std::min(
+            opt_batch_size_, std::clamp(16, min_batch_size_, max_batch_size_));
       }
     }
   }

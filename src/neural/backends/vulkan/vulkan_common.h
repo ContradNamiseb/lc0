@@ -522,6 +522,22 @@ struct PhysicalDeviceInfo {
   uint32_t queue_family = std::numeric_limits<uint32_t>::max();
 };
 
+inline int ComputeDefaultOptBatch(VkPhysicalDeviceType device_type,
+                                  uint32_t compute_unit_count, int min_batch,
+                                  int max_batch) {
+  constexpr int kDefaultGpuBatch = 80;
+  constexpr int kDefaultCpuBatch = 47;
+  int ideal_batch = kDefaultGpuBatch;
+  if (device_type == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+    ideal_batch = kDefaultCpuBatch;
+  } else if (compute_unit_count > 0) {
+    ideal_batch = static_cast<int>(std::min<uint32_t>(
+        compute_unit_count,
+        static_cast<uint32_t>(std::numeric_limits<int>::max())));
+  }
+  return std::clamp(ideal_batch, min_batch, std::max(min_batch, max_batch));
+}
+
 inline int DeviceTypeRank(VkPhysicalDeviceType type) {
   switch (type) {
     case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
@@ -660,6 +676,10 @@ class Device {
   uint32_t MaxComputeWorkgroupSubgroups() const {
     return max_compute_workgroup_subgroups_;
   }
+  uint32_t ComputeUnitCount() const { return compute_unit_count_; }
+  bool IsCpu() const {
+    return properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+  }
   void WaitIdle() const { VK_CHECK(dispatch_.vkDeviceWaitIdle(device_.Get())); }
   uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required,
                           VkMemoryPropertyFlags preferred = 0) const;
@@ -683,6 +703,7 @@ class Device {
   uint32_t min_subgroup_size_ = 0;
   uint32_t max_subgroup_size_ = 0;
   uint32_t max_compute_workgroup_subgroups_ = 0;
+  uint32_t compute_unit_count_ = 0;
   VkShaderStageFlags required_subgroup_size_stages_ = 0;
 };
 
@@ -774,12 +795,86 @@ inline Device::Device(const Instance& instance,
   }
   instance_dispatch.vkGetPhysicalDeviceFeatures2(physical_device, &supported);
 
-  VkPhysicalDeviceSubgroupSizeControlProperties subgroup_props{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
-  VkPhysicalDeviceProperties2 props2{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  VkPhysicalDeviceSubgroupSizeControlProperties subgroup_props {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
+  VkPhysicalDeviceProperties2 props2 {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
   props2.pNext = &subgroup_props;
+  void** props_next = &subgroup_props.pNext;
+#ifdef VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME
+  const bool ext_amd_core_props2 =
+      has_extension(VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME);
+  VkPhysicalDeviceShaderCoreProperties2AMD amd_core_props2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD};
+  if (ext_amd_core_props2) {
+    *props_next = &amd_core_props2;
+    props_next = &amd_core_props2.pNext;
+  }
+#endif
+#ifdef VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME
+  const bool ext_amd_core_props =
+      has_extension(VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME);
+  VkPhysicalDeviceShaderCorePropertiesAMD amd_core_props {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD };
+  if (ext_amd_core_props) {
+    *props_next = &amd_core_props;
+    props_next = &amd_core_props.pNext;
+  }
+#endif
+#ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
+  const bool ext_nv_sm_builtins =
+      has_extension(VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME);
+  VkPhysicalDeviceShaderSMBuiltinsPropertiesNV nv_sm_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+  if (ext_nv_sm_builtins) {
+    *props_next = &nv_sm_props;
+    props_next = &nv_sm_props.pNext;
+  }
+#endif
+#ifdef VK_ARM_SHADER_CORE_BUILTINS_EXTENSION_NAME
+  const bool ext_arm_core_builtins =
+      has_extension(VK_ARM_SHADER_CORE_BUILTINS_EXTENSION_NAME);
+  VkPhysicalDeviceShaderCoreBuiltinsPropertiesARM arm_core_props {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_BUILTINS_PROPERTIES_ARM };
+  if (ext_arm_core_builtins) {
+    *props_next = &arm_core_props;
+    props_next = &arm_core_props.pNext;
+  }
+#endif
+  static_cast<void>(props_next);
   instance_dispatch.vkGetPhysicalDeviceProperties2(physical_device, &props2);
+
+  uint32_t compute_unit_count = 0;
+#ifdef VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME
+  if (compute_unit_count == 0 && ext_amd_core_props2 &&
+      amd_core_props2.activeComputeUnitCount > 0) {
+    compute_unit_count = amd_core_props2.activeComputeUnitCount;
+  }
+#endif
+#ifdef VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME
+  if (compute_unit_count == 0 && ext_amd_core_props) {
+    const uint64_t total_compute_units =
+        static_cast<uint64_t>(amd_core_props.shaderEngineCount) *
+        static_cast<uint64_t>(amd_core_props.shaderArraysPerEngineCount) *
+        static_cast<uint64_t>(amd_core_props.computeUnitsPerShaderArray);
+    if (total_compute_units > 0 &&
+        total_compute_units <= std::numeric_limits<uint32_t>::max()) {
+      compute_unit_count = static_cast<uint32_t>(total_compute_units);
+    }
+  }
+#endif
+#ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
+  if (compute_unit_count == 0 && ext_nv_sm_builtins &&
+      nv_sm_props.shaderSMCount > 0) {
+    compute_unit_count = nv_sm_props.shaderSMCount;
+  }
+#endif
+#ifdef VK_ARM_SHADER_CORE_BUILTINS_EXTENSION_NAME
+  if (compute_unit_count == 0 && ext_arm_core_builtins &&
+      arm_core_props.shaderCoreCount > 0) {
+    compute_unit_count = arm_core_props.shaderCoreCount;
+  }
+#endif
 
   struct Requirement {
     bool present;
@@ -919,6 +1014,7 @@ inline Device::Device(const Instance& instance,
   max_subgroup_size_ = subgroup_props.maxSubgroupSize;
   max_compute_workgroup_subgroups_ =
       subgroup_props.maxComputeWorkgroupSubgroups;
+  compute_unit_count_ = compute_unit_count;
   required_subgroup_size_stages_ = subgroup_props.requiredSubgroupSizeStages;
 }
 

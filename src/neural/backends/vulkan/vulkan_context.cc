@@ -195,6 +195,7 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
   limits_.subgroup_size = subgroup_props.subgroupSize;
   limits_.max_compute_workgroup_subgroups =
       device_.MaxComputeWorkgroupSubgroups();
+  limits_.compute_unit_count = device_.ComputeUnitCount();
   limits_.has_subgroup_size_control = device_.HasSubgroupSizeControl();
   limits_.has_compute_full_subgroups = device_.HasComputeFullSubgroups();
   limits_.has_shader_float16 = device_.HasShaderFloat16();
@@ -220,7 +221,9 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
          << limits.maxComputeWorkGroupInvocations
          << ", subgroupSize=" << limits_.subgroup_size
          << ", maxComputeWorkgroupSubgroups="
-         << limits_.max_compute_workgroup_subgroups << ", subgroupSizeControl="
+         << limits_.max_compute_workgroup_subgroups
+         << ", computeUnits=" << limits_.compute_unit_count
+         << ", subgroupSizeControl="
          << (limits_.has_subgroup_size_control ? "true" : "false")
          << ", nativeFp16=" << (HasNativeFp16() ? "true" : "false");
   }
