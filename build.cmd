@@ -6,6 +6,7 @@ set CUDNN=false
 set CUDA=true
 set DX12=false
 set OPENCL=false
+set VULKAN=false
 set MKL=false
 set DNNL=false
 set OPENBLAS=false
@@ -21,8 +22,18 @@ if "%CUDA%"=="true" (
   )
 )
 
+if "%VULKAN%"=="true" (
+  if not defined VULKAN_SDK (
+    echo WARNING: VULKAN_SDK environment variable not found. Using default value.
+  ) else (
+    echo VULKAN_SDK found in system environment: "%VULKAN_SDK%"
+  )
+)
+
 rem 2. Edit the paths for the build dependencies.
 if not defined CUDA_PATH set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9
+if not defined VULKAN_SDK set VULKAN_SDK=C:\VulkanSDK\1.3.296.0
+set VULKAN_INCLUDE_PATH=%VULKAN_SDK%\Include
 set CUDNN_PATH=%CUDA_PATH%
 set OPENCL_LIB_PATH=%CUDA_PATH%\lib\x64
 set OPENCL_INCLUDE_PATH=%CUDA_PATH%\include
@@ -65,9 +76,11 @@ if "%CUDA_PATH%"=="%CUDNN_PATH%" (
 )
 
 if %CUDNN%==true set PATH=%CUDA_PATH%\bin;%PATH%
+if %VULKAN%==true set PATH=%VULKAN_SDK%\Bin;%PATH%
 
 meson setup build --backend %backend% --buildtype release -Ddx=%DX12% -Dcudnn=%CUDNN% -Dplain_cuda=%CUDA% ^
--Dopencl=%OPENCL% -Dblas=%BLAS% -Dmkl=%MKL% -Dopenblas=%OPENBLAS% -Ddnnl=%DNNL% -Dgtest=%TEST% ^
+-Dopencl=%OPENCL% -Dvulkan=%VULKAN% -Dvulkan_include="%VULKAN_INCLUDE_PATH%" ^
+-Dblas=%BLAS% -Dmkl=%MKL% -Dopenblas=%OPENBLAS% -Ddnnl=%DNNL% -Dgtest=%TEST% ^
 -Dcudnn_include="%CUDNN_INCLUDE_PATH%" -Dcudnn_libdirs="%CUDNN_LIB_PATH%" ^
 -Dmkl_include="%MKL_PATH%\include" -Dmkl_libdirs="%MKL_PATH%\lib\intel64" -Ddnnl_dir="%DNNL_PATH%" ^
 -Dopencl_libdirs="%OPENCL_LIB_PATH%" -Dopencl_include="%OPENCL_INCLUDE_PATH%" ^

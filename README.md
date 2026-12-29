@@ -39,7 +39,7 @@ Building should be easier now than it was in the past. Please report any problem
 
 Building lc0 requires the Meson build system and at least one backend library for evaluating the neural network, as well as a few libraries. If your system already has these libraries installed, they will be used; otherwise Meson will generate its own copy (a "subproject"), which in turn requires that git is installed (yes, separately from cloning the actual lc0 repository). Meson also requires python and Ninja.
 
-Backend support includes (in theory) any CBLAS-compatible library for CPU usage, but OpenBLAS or Intel's DNNL are the main ones. For GPUs, the following are supported: CUDA (with optional cuDNN), HIP/ROCm for AMD GPUs, various flavors of onnxruntime, and Apple's Metal Performance Shaders. There is also experimental SYCL support for AMD and Intel GPUs.
+Backend support includes (in theory) any CBLAS-compatible library for CPU usage, but OpenBLAS or Intel's DNNL are the main ones. For GPUs, the following are supported: CUDA (with optional cuDNN), HIP/ROCm for AMD GPUs, Vulkan for AMD/Intel/NVIDIA/mobile GPUs, various flavors of onnxruntime, and Apple's Metal Performance Shaders. There is also experimental SYCL support for AMD and Intel GPUs.
 
 Finally, lc0 requires a compiler supporting C++20. Minimal versions tested are g++ v10.0, clang v12.0 and Visual Studio 2019 version 16.11.
 
@@ -52,7 +52,8 @@ Given those basics, the OS and backend specific instructions are below.
 1. Install backend (also read the detailed instructions in later sections):
     - If you want to use NVidia graphics cards Install [CUDA](https://developer.nvidia.com/cuda-zone) (and optionally [cuDNN](https://developer.nvidia.com/cudnn)).
     - If you want to use AMD graphics cards install [ROCm](https://rocm.docs.amd.com/) and build with the HIP backend.
-    - If you want to use Intel graphics cards you can try SYCL.
+    - If you want to use Intel graphics cards you can try SYCL or Vulkan.
+    - If you want to use Vulkan (works across AMD, Intel, NVIDIA, and mobile GPUs) install Vulkan 1.3+ headers and `glslc` (or the [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home)) and pass `-Dvulkan=true`.
     - if you want BLAS install either OpenBLAS or DNNL.
 2. Install ninja build (`ninja-build`), meson, and (optionally) gtest (`libgtest-dev`).
 3. Go to `lc0/`
@@ -175,6 +176,56 @@ meson setup build-hip -Dhip=true -Damd_gfx=gfx90a \
 ninja -C build-hip
 ```
 Then select the backend at runtime with `--backend=hip` (or `hip-fp16` for the half-precision path). The HIP backends have been validated on Linux with ROCm on gfx90a (CDNA2) and gfx1100 (RDNA3).
+
+### Vulkan
+
+The `vulkan-fp16`, `vulkan-fp32`, and `vulkan-auto` backends run lc0's hand-written GLSL/SPIR-V compute shaders across AMD, Intel, NVIDIA, and mobile (e.g. ARM Mali / Adreno) GPUs. The Vulkan loader (`vulkan-1.dll` on Windows, `libvulkan.so.1` on Linux, `libvulkan.so` on Android) is loaded dynamically at runtime, so no Vulkan loader link library is required at build time.
+
+Building requires **Vulkan 1.3+ headers** and the **`glslc`** shader compiler (included in the [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home) 1.3 or newer). At runtime, this branch supports Vulkan 1.1+ GPUs (automatically using Vulkan 1.1 core synchronization and shared-memory fallback shaders on devices without `synchronization2` or compute subgroup arithmetic, while keeping the full Vulkan 1.3 fast path on newer GPUs).
+
+#### Building Vulkan on Linux
+
+Install Vulkan 1.3+ headers and `glslc` from your distribution packages:
+```shell
+# Debian / Ubuntu
+sudo apt-get install libvulkan-dev glslc
+# Arch Linux
+sudo pacman -S vulkan-headers shaderc
+# Fedora
+sudo dnf install vulkan-headers vulkan-loader-devel glslc
+```
+Then build with `build.sh`:
+```shell
+./build.sh release -Dvulkan=true
+```
+
+If your distro packages are older than Vulkan 1.3, download the Linux Vulkan 1.3+ SDK tarball from <https://vulkan.lunarg.com/sdk/home>, extract it, and set `VULKAN_SDK` to its architecture directory (`build.sh` automatically adds `$VULKAN_SDK/bin` to `PATH` and `$VULKAN_SDK/lib/pkgconfig` to `PKG_CONFIG_PATH`):
+```shell
+VULKAN_SDK=/path/to/vulkansdk/1.3.296.0/x86_64 ./build.sh release -Dvulkan=true
+```
+You can also point Meson directly at a headers-only directory containing `vulkan/vulkan.h` and `vk_video/` via `-Dvulkan_include=/path/to/include`.
+
+#### Building Vulkan on Windows
+
+1. Download and install the **Vulkan 1.3+ SDK** from <https://vulkan.lunarg.com/sdk/home> (the installer sets the `VULKAN_SDK` environment variable automatically and provides both `%VULKAN_SDK%\Include` and `%VULKAN_SDK%\Bin\glslc.exe`).
+2. **Using `build.cmd`:**
+   - Open `build.cmd`, set `set VULKAN=true` (and `set CUDA=false` if you are not also building CUDA).
+   - If `VULKAN_SDK` is not set in your environment, edit `VULKAN_SDK` in section 2 of `build.cmd` to point to your installed SDK path (e.g. `C:\VulkanSDK\1.3.296.0`).
+   - Run `build.cmd`.
+3. **Or using Meson + Ninja** from a Visual Studio x64 Native Tools Command Prompt:
+   ```cmd
+   set PATH=%VULKAN_SDK%\Bin;%PATH%
+   meson setup build-vulkan --buildtype=release -Ddefault_library=static -Dvulkan=true -Dvulkan_include="%VULKAN_SDK%\Include" -Dblas=false -Dplain_cuda=false -Dcudnn=false -Ddx=false -Dopencl=false
+   ninja -C build-vulkan lc0.exe
+   ```
+
+#### Running Vulkan
+
+Select the backend with `--backend=vulkan-auto`, `--backend=vulkan-fp16`, or `--backend=vulkan-fp32`. Useful `--backend-opts` flags for testing:
+- `verbose=true` — prints the selected GPU, Vulkan API version, device limits, and active capabilities.
+- `gpu=<id>` — selects a specific Vulkan compute device.
+- `winograd=auto|true|false` — overrides the automatic Winograd VRAM heuristic.
+- `gpu_timeout_ms=<ms>` — GPU fence timeout in milliseconds (default `2000`; raise e.g. to `30000` when testing large networks on slower mobile GPUs).
 
 ### BLAS
 
