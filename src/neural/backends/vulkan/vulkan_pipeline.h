@@ -81,6 +81,12 @@ enum class KernelId : uint32_t {
   kAttnFusedF32,
   kLayernormF32Fast,
   kPolicyAttnQkF32Fast,
+  kHeadsWdlMlhNoSg,
+  kHeadsWdlMlhF32NoSg,
+  kLayernormNoSg,
+  kLayernormF32NoSg,
+  kAttnQkSoftmaxNoSg,
+  kAttnQkSoftmaxF32NoSg,
   kCount,
 };
 

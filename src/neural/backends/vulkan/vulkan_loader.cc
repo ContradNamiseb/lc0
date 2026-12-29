@@ -228,6 +228,15 @@ void VulkanLoader::LoadDevice(const InstanceDispatch& instance_dispatch,
   }
   LC0_VULKAN_DEVICE_FUNCTIONS(LC0_LOAD_DEVICE)
 #undef LC0_LOAD_DEVICE
+#define LC0_LOAD_OPT_DEVICE(name, khr_name)                                   \
+  loaded_dispatch.name = reinterpret_cast<PFN_##name>(                        \
+      instance_dispatch.vkGetDeviceProcAddr(device, #name));                  \
+  if (loaded_dispatch.name == nullptr) {                                      \
+    loaded_dispatch.name = reinterpret_cast<PFN_##name>(                      \
+        instance_dispatch.vkGetDeviceProcAddr(device, #khr_name));            \
+  }
+  LC0_VULKAN_OPTIONAL_DEVICE_FUNCTIONS(LC0_LOAD_OPT_DEVICE)
+#undef LC0_LOAD_OPT_DEVICE
   *dispatch = loaded_dispatch;
 }
 

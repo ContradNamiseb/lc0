@@ -48,8 +48,10 @@
 // Build: glslc --target-env=vulkan1.3 -O -I . -o built/layernorm.spv
 //          layernorm.comp
 #version 450
+#ifndef NO_SUBGROUPS
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 #include "lc0_common.glsl"
 
 layout(local_size_x = 128) in;
@@ -97,50 +99,59 @@ void main() {
   if (pc.C == 0u || (pc.C & 7u) != 0u) {
     return;  // workgroup-uniform contract guard
   }
-  const uint SG = gl_SubgroupSize;
-  const uint lane = gl_SubgroupInvocationID;
+  const uint SG = LC0_SG_SIZE;
+  const uint lane = LC0_SG_LANE;
   const uint nsub = gl_WorkGroupSize.x / SG;
-  const uint row = gl_WorkGroupID.x * nsub + gl_SubgroupID;
-  if (row >= pc.ROWS) return;  // subgroup-uniform; no barrier/shared follows
+  const uint row = gl_WorkGroupID.x * nsub + LC0_SG_ID;
+  const bool active_row = row < pc.ROWS;
+#ifndef NO_SUBGROUPS
+  if (!active_row) return;  // subgroup-uniform; no barrier/shared follows
+#endif
   const uint kw = pc.C >> 1;   // fp16 words per row
   const uint cvn = pc.C >> 3;  // vec8 chunks per row
   const uint rowBase = row * kw;
 
   // Pass 1: mean of v.
   float s = 0.0f;
-  for (uint cv = lane; cv < cvn; cv += SG) {
-    const V8 v = load_v(rowBase, cv);
-    s += dot(v.a, vec4(1.0f)) + dot(v.b, vec4(1.0f));
+  if (active_row) {
+    for (uint cv = lane; cv < cvn; cv += SG) {
+      const V8 v = load_v(rowBase, cv);
+      s += dot(v.a, vec4(1.0f)) + dot(v.b, vec4(1.0f));
+    }
   }
-  const float mean = subgroupAdd(s) / float(pc.C);
+  const float mean = lc0_subgroup_add(s) / float(pc.C);
 
   // Pass 2: variance.
   float vs = 0.0f;
-  for (uint cv = lane; cv < cvn; cv += SG) {
-    const V8 v = load_v(rowBase, cv);
-    const vec4 d0 = v.a - mean;
-    const vec4 d1 = v.b - mean;
-    vs += dot(d0, d0) + dot(d1, d1);
+  if (active_row) {
+    for (uint cv = lane; cv < cvn; cv += SG) {
+      const V8 v = load_v(rowBase, cv);
+      const vec4 d0 = v.a - mean;
+      const vec4 d1 = v.b - mean;
+      vs += dot(d0, d0) + dot(d1, d1);
+    }
   }
-  const float raw_var = subgroupAdd(vs) / float(pc.C);
+  const float raw_var = lc0_subgroup_add(vs) / float(pc.C);
   const bool stats_ok = (mean >= -1.0e30f) && (mean <= 1.0e30f) &&
                         (raw_var >= 0.0f) && (raw_var <= 1.0e30f);
   const float den = stats_ok ? 1.0f / sqrt(raw_var + pc.EPS) : 0.0f;
 
   // Pass 3: normalise, affine, store as fp16 pairs.
-  for (uint cv = lane; cv < cvn; cv += SG) {
-    const V8 v = load_v(rowBase, cv);
-    const uint c = cv * 8u;
-    const vec4 g0 = vec4(g_el[c], g_el[c + 1u], g_el[c + 2u], g_el[c + 3u]);
-    const vec4 g1 = vec4(g_el[c + 4u], g_el[c + 5u], g_el[c + 6u], g_el[c + 7u]);
-    const vec4 b0 = vec4(b_el[c], b_el[c + 1u], b_el[c + 2u], b_el[c + 3u]);
-    const vec4 b1 = vec4(b_el[c + 4u], b_el[c + 5u], b_el[c + 6u], b_el[c + 7u]);
-    const vec4 o0 = stats_ok ? b0 + g0 * ((v.a - mean) * den) : b0;
-    const vec4 o1 = stats_ok ? b1 + g1 * ((v.b - mean) * den) : b1;
-    const uint outBase = rowBase + cv * 4u;
-    y_el[outBase + 0u] = packHalf2x16Clamped(o0.xy);
-    y_el[outBase + 1u] = packHalf2x16Clamped(o0.zw);
-    y_el[outBase + 2u] = packHalf2x16Clamped(o1.xy);
-    y_el[outBase + 3u] = packHalf2x16Clamped(o1.zw);
+  if (active_row) {
+    for (uint cv = lane; cv < cvn; cv += SG) {
+      const V8 v = load_v(rowBase, cv);
+      const uint c = cv * 8u;
+      const vec4 g0 = vec4(g_el[c], g_el[c + 1u], g_el[c + 2u], g_el[c + 3u]);
+      const vec4 g1 = vec4(g_el[c + 4u], g_el[c + 5u], g_el[c + 6u], g_el[c + 7u]);
+      const vec4 b0 = vec4(b_el[c], b_el[c + 1u], b_el[c + 2u], b_el[c + 3u]);
+      const vec4 b1 = vec4(b_el[c + 4u], b_el[c + 5u], b_el[c + 6u], b_el[c + 7u]);
+      const vec4 o0 = stats_ok ? b0 + g0 * ((v.a - mean) * den) : b0;
+      const vec4 o1 = stats_ok ? b1 + g1 * ((v.b - mean) * den) : b1;
+      const uint outBase = rowBase + cv * 4u;
+      y_el[outBase + 0u] = packHalf2x16Clamped(o0.xy);
+      y_el[outBase + 1u] = packHalf2x16Clamped(o0.zw);
+      y_el[outBase + 2u] = packHalf2x16Clamped(o1.xy);
+      y_el[outBase + 3u] = packHalf2x16Clamped(o1.zw);
+    }
   }
 }

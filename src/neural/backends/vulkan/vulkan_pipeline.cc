@@ -137,6 +137,19 @@ const ShaderInfo& GetShaderInfo(KernelId kernel) {
           {"policy_attn_qk_f32_fast", kPolicyAttnQkF32FastSpv,
            std::size(kPolicyAttnQkF32FastSpv), 128, 12288, 2, false, false,
            true},
+          {"heads_wdl_mlh_nosg", kHeadsWdlMlhNoSgSpv,
+           std::size(kHeadsWdlMlhNoSgSpv), 128, 512, 8, false, false, false},
+          {"heads_wdl_mlh_f32_nosg", kHeadsWdlMlhF32NoSgSpv,
+           std::size(kHeadsWdlMlhF32NoSgSpv), 128, 512, 8, false, false, false},
+          {"layernorm_nosg", kLayernormNoSgSpv, std::size(kLayernormNoSgSpv),
+           128, 512, 6, false, false, false},
+          {"layernorm_f32_nosg", kLayernormF32NoSgSpv,
+           std::size(kLayernormF32NoSgSpv), 128, 512, 6, false, false, false},
+          {"attn_qk_softmax_nosg", kAttnQkSoftmaxNoSgSpv,
+           std::size(kAttnQkSoftmaxNoSgSpv), 128, 8704, 3, false, false, false},
+          {"attn_qk_softmax_f32_nosg", kAttnQkSoftmaxF32NoSgSpv,
+           std::size(kAttnQkSoftmaxF32NoSgSpv), 128, 8704, 3, false, false,
+           false},
       }};
   const uint32_t index = static_cast<uint32_t>(kernel);
   if (index >= static_cast<uint32_t>(KernelId::kCount)) {

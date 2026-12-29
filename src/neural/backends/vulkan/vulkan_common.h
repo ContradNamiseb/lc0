@@ -438,9 +438,9 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
   const uint32_t loader_version = loader.ApiVersion();
   if (VK_API_VERSION_MAJOR(loader_version) < 1 ||
       (VK_API_VERSION_MAJOR(loader_version) == 1 &&
-       VK_API_VERSION_MINOR(loader_version) < 3)) {
+       VK_API_VERSION_MINOR(loader_version) < 1)) {
     throw Exception(
-        "Vulkan loader does not support Vulkan 1.3 (loader version " +
+        "Vulkan loader does not support Vulkan 1.1+ (loader version " +
         std::to_string(VK_API_VERSION_MAJOR(loader_version)) + "." +
         std::to_string(VK_API_VERSION_MINOR(loader_version)) + ").");
   }
@@ -489,7 +489,8 @@ inline Instance::Instance(bool enable_validation, const char* app_name) {
   app_info.applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
   app_info.pEngineName = "lc0";
   app_info.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
-  app_info.apiVersion = VK_API_VERSION_1_3;
+  app_info.apiVersion =
+      std::min<uint32_t>(loader_version, VK_API_VERSION_1_3);
   VkInstanceCreateInfo create_info{};
   create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   create_info.pApplicationInfo = &app_info;
@@ -537,7 +538,7 @@ inline int DeviceTypeRank(VkPhysicalDeviceType type) {
   }
 }
 
-// Vulkan 1.3 compute-capable devices: discrete first, then integrated,
+// Vulkan 1.1+ compute-capable devices: discrete first, then integrated,
 // virtual, CPU, other; ties keep enumeration order.
 inline std::vector<PhysicalDeviceInfo> EnumerateComputeDevices(
     const Instance& instance) {
@@ -559,7 +560,7 @@ inline std::vector<PhysicalDeviceInfo> EnumerateComputeDevices(
     dispatch.vkGetPhysicalDeviceProperties2(device, &props2);
     const uint32_t api = props2.properties.apiVersion;
     if (VK_API_VERSION_MAJOR(api) < 1 ||
-        (VK_API_VERSION_MAJOR(api) == 1 && VK_API_VERSION_MINOR(api) < 3)) {
+        (VK_API_VERSION_MAJOR(api) == 1 && VK_API_VERSION_MINOR(api) < 1)) {
       continue;
     }
     uint32_t family_count = 0;
@@ -602,7 +603,7 @@ inline PhysicalDeviceInfo PickPhysicalDevice(const Instance& instance,
                                              int gpu_id) {
   if (gpu_id < 0) throw Exception("Invalid GPU Id: " + std::to_string(gpu_id));
   std::vector<PhysicalDeviceInfo> devices = EnumerateComputeDevices(instance);
-  if (devices.empty()) throw Exception("No Vulkan 1.3 capable device found.");
+  if (devices.empty()) throw Exception("No Vulkan 1.1+ capable device found.");
   if (gpu_id >= static_cast<int>(devices.size())) {
     throw Exception("Invalid GPU Id: " + std::to_string(gpu_id));
   }
@@ -638,7 +639,10 @@ class Device {
     return memory_properties_;
   }
   bool HasRobustness2() const { return has_robustness2_; }
+  bool HasMaintenance4() const { return has_maintenance4_; }
   bool HasMaintenance5() const { return has_maintenance5_; }
+  bool HasSynchronization2() const { return has_synchronization2_; }
+  bool HasTimelineSemaphore() const { return has_timeline_semaphore_; }
   bool HasShaderFloat16() const { return has_shader_float16_; }
   bool HasStorageBuffer16BitAccess() const { return has_storage_buffer_16bit_; }
   bool HasNativeFp16() const {
@@ -673,7 +677,10 @@ class Device {
   VkPhysicalDeviceProperties properties_{};
   VkPhysicalDeviceMemoryProperties memory_properties_{};
   bool has_robustness2_ = false;
+  bool has_maintenance4_ = false;
   bool has_maintenance5_ = false;
+  bool has_synchronization2_ = false;
+  bool has_timeline_semaphore_ = false;
   bool has_shader_float16_ = false;
   bool has_storage_buffer_16bit_ = false;
   bool has_integer_dot_product_ = false;
@@ -708,11 +715,13 @@ inline Device::Device(const Instance& instance,
                                                    &base_props);
   const uint32_t api = base_props.properties.apiVersion;
   if (VK_API_VERSION_MAJOR(api) < 1 ||
-      (VK_API_VERSION_MAJOR(api) == 1 && VK_API_VERSION_MINOR(api) < 3)) {
-    throw Exception("Vulkan device does not support Vulkan 1.3 (reports " +
+      (VK_API_VERSION_MAJOR(api) == 1 && VK_API_VERSION_MINOR(api) < 1)) {
+    throw Exception("Vulkan device does not support Vulkan 1.1+ (reports " +
                     std::to_string(VK_API_VERSION_MAJOR(api)) + "." +
                     std::to_string(VK_API_VERSION_MINOR(api)) + ").");
   }
+  const bool is_vk12 = api >= VK_API_VERSION_1_2;
+  const bool is_vk13 = api >= VK_API_VERSION_1_3;
   uint32_t family_count = 0;
   instance_dispatch.vkGetPhysicalDeviceQueueFamilyProperties2(
       physical_device, &family_count, nullptr);
@@ -748,11 +757,31 @@ inline Device::Device(const Instance& instance,
   };
   const bool ext_robustness2 =
       has_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+  const bool ext_maintenance4 =
+      !is_vk13 && has_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
   const bool ext_maintenance5 =
       has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+  const bool ext_float16_int8 =
+      !is_vk12 && has_extension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+  const bool ext_timeline_semaphore =
+      !is_vk12 && has_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+  const bool ext_synchronization2 =
+      !is_vk13 && has_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+  const bool ext_subgroup_size_control =
+      !is_vk13 && has_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
 
   VkPhysicalDeviceFeatures2 supported{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  VkPhysicalDevice16BitStorageFeatures f_16bit{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+  VkPhysicalDeviceShaderFloat16Int8FeaturesKHR f_float16_int8{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
+  VkPhysicalDeviceTimelineSemaphoreFeaturesKHR f_timeline{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+  VkPhysicalDeviceSynchronization2FeaturesKHR f_sync2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+  VkPhysicalDeviceSubgroupSizeControlFeaturesEXT f_sg_ctrl{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
   VkPhysicalDeviceVulkan11Features f11{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
   VkPhysicalDeviceVulkan12Features f12{
@@ -763,14 +792,54 @@ inline Device::Device(const Instance& instance,
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
   VkPhysicalDeviceMaintenance5FeaturesKHR f_maint5{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-  supported.pNext = &f11;
-  f11.pNext = &f12;
-  f12.pNext = &f13;
+  void** feat_next = &supported.pNext;
+  if (is_vk13) {
+    *feat_next = &f11;
+    feat_next = &f11.pNext;
+    *feat_next = &f12;
+    feat_next = &f12.pNext;
+    *feat_next = &f13;
+    feat_next = &f13.pNext;
+  } else if (is_vk12) {
+    *feat_next = &f11;
+    feat_next = &f11.pNext;
+    *feat_next = &f12;
+    feat_next = &f12.pNext;
+    if (ext_synchronization2) {
+      *feat_next = &f_sync2;
+      feat_next = &f_sync2.pNext;
+    }
+    if (ext_subgroup_size_control) {
+      *feat_next = &f_sg_ctrl;
+      feat_next = &f_sg_ctrl.pNext;
+    }
+  } else {
+    *feat_next = &f_16bit;
+    feat_next = &f_16bit.pNext;
+    if (ext_float16_int8) {
+      *feat_next = &f_float16_int8;
+      feat_next = &f_float16_int8.pNext;
+    }
+    if (ext_timeline_semaphore) {
+      *feat_next = &f_timeline;
+      feat_next = &f_timeline.pNext;
+    }
+    if (ext_synchronization2) {
+      *feat_next = &f_sync2;
+      feat_next = &f_sync2.pNext;
+    }
+    if (ext_subgroup_size_control) {
+      *feat_next = &f_sg_ctrl;
+      feat_next = &f_sg_ctrl.pNext;
+    }
+  }
   if (ext_robustness2) {
-    f13.pNext = &f_robust;
-    if (ext_maintenance5) f_robust.pNext = &f_maint5;
-  } else if (ext_maintenance5) {
-    f13.pNext = &f_maint5;
+    *feat_next = &f_robust;
+    feat_next = &f_robust.pNext;
+  }
+  if (ext_maintenance5) {
+    *feat_next = &f_maint5;
+    feat_next = &f_maint5.pNext;
   }
   instance_dispatch.vkGetPhysicalDeviceFeatures2(physical_device, &supported);
 
@@ -778,25 +847,41 @@ inline Device::Device(const Instance& instance,
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
   VkPhysicalDeviceProperties2 props2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-  props2.pNext = &subgroup_props;
+  if (is_vk13 || ext_subgroup_size_control) {
+    props2.pNext = &subgroup_props;
+  }
   instance_dispatch.vkGetPhysicalDeviceProperties2(physical_device, &props2);
 
   struct Requirement {
     bool present;
     const char* name;
   };
-  const bool has_subgroup_size_control = f13.subgroupSizeControl != 0;
+  const bool has_subgroup_size_control =
+      is_vk13 ? (f13.subgroupSizeControl != 0)
+              : (ext_subgroup_size_control && f_sg_ctrl.subgroupSizeControl != 0);
   const bool has_compute_full_subgroups =
-      has_subgroup_size_control && f13.computeFullSubgroups != 0;
-  const bool has_shader_float16 = f12.shaderFloat16 != 0;
-  const bool has_storage_buffer_16bit = f11.storageBuffer16BitAccess != 0;
+      has_subgroup_size_control &&
+      (is_vk13 ? (f13.computeFullSubgroups != 0)
+               : (f_sg_ctrl.computeFullSubgroups != 0));
+  const bool has_shader_float16 =
+      is_vk12 ? (f12.shaderFloat16 != 0)
+              : (ext_float16_int8 && f_float16_int8.shaderFloat16 != 0);
+  const bool has_storage_buffer_16bit =
+      is_vk12 ? (f11.storageBuffer16BitAccess != 0)
+              : (f_16bit.storageBuffer16BitAccess != 0);
   const bool has_uniform_storage_16bit =
-      f11.uniformAndStorageBuffer16BitAccess != 0;
-  const bool has_integer_dot_product = f13.shaderIntegerDotProduct != 0;
-  const std::array<Requirement, 5> requirements = {{
+      is_vk12 ? (f11.uniformAndStorageBuffer16BitAccess != 0)
+              : (f_16bit.uniformAndStorageBuffer16BitAccess != 0);
+  const bool has_timeline_semaphore =
+      is_vk12 ? (f12.timelineSemaphore != 0)
+              : (ext_timeline_semaphore && f_timeline.timelineSemaphore != 0);
+  const bool has_synchronization2 =
+      is_vk13 ? (f13.synchronization2 != 0)
+              : (ext_synchronization2 && f_sync2.synchronization2 != 0);
+  const bool has_integer_dot_product =
+      is_vk13 && f13.shaderIntegerDotProduct != 0;
+  const std::array<Requirement, 3> requirements = {{
       {supported.features.robustBufferAccess != 0, "robustBufferAccess"},
-      {f12.timelineSemaphore != 0, "timelineSemaphore"},
-      {f13.synchronization2 != 0, "synchronization2"},
       {options.required_subgroup_size == 0 || has_subgroup_size_control,
        "subgroupSizeControl"},
       {!options.require_float16 || has_shader_float16, "shaderFloat16"},
@@ -823,41 +908,123 @@ inline Device::Device(const Instance& instance,
                                   f_robust.robustBufferAccess2 != 0;
   const bool enable_maintenance5 =
       ext_maintenance5 && f_maint5.maintenance5 != 0;
-  // Reuse the queried structs as the enable chain, clearing fields that the
-  // backend does not ask for.
+  // Build the device feature enable chain using only structs valid for the
+  // device's Vulkan API version.
   supported =
       VkPhysicalDeviceFeatures2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   supported.features = {};
   supported.features.robustBufferAccess = VK_TRUE;
-  f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
-  f11.storageBuffer16BitAccess = has_storage_buffer_16bit ? VK_TRUE : VK_FALSE;
-  f11.uniformAndStorageBuffer16BitAccess =
-      has_uniform_storage_16bit ? VK_TRUE : VK_FALSE;
-  f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  f12.shaderFloat16 = has_shader_float16 ? VK_TRUE : VK_FALSE;
-  f12.timelineSemaphore = VK_TRUE;
-  f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-  f13.subgroupSizeControl = has_subgroup_size_control ? VK_TRUE : VK_FALSE;
-  f13.computeFullSubgroups = has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
-  f13.synchronization2 = VK_TRUE;
-  f13.shaderIntegerDotProduct = has_integer_dot_product ? VK_TRUE : VK_FALSE;
-  supported.pNext = &f11;
-  f11.pNext = &f12;
-  f12.pNext = &f13;
+  std::vector<const char*> enabled_extensions;
+  void** enable_next = &supported.pNext;
+  if (is_vk13) {
+    f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    f11.storageBuffer16BitAccess =
+        has_storage_buffer_16bit ? VK_TRUE : VK_FALSE;
+    f11.uniformAndStorageBuffer16BitAccess =
+        has_uniform_storage_16bit ? VK_TRUE : VK_FALSE;
+    f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.shaderFloat16 = has_shader_float16 ? VK_TRUE : VK_FALSE;
+    f12.timelineSemaphore = has_timeline_semaphore ? VK_TRUE : VK_FALSE;
+    f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    f13.subgroupSizeControl = has_subgroup_size_control ? VK_TRUE : VK_FALSE;
+    f13.computeFullSubgroups = has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
+    f13.synchronization2 = has_synchronization2 ? VK_TRUE : VK_FALSE;
+    f13.shaderIntegerDotProduct = has_integer_dot_product ? VK_TRUE : VK_FALSE;
+    *enable_next = &f11;
+    enable_next = &f11.pNext;
+    *enable_next = &f12;
+    enable_next = &f12.pNext;
+    *enable_next = &f13;
+    enable_next = &f13.pNext;
+  } else if (is_vk12) {
+    f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    f11.storageBuffer16BitAccess =
+        has_storage_buffer_16bit ? VK_TRUE : VK_FALSE;
+    f11.uniformAndStorageBuffer16BitAccess =
+        has_uniform_storage_16bit ? VK_TRUE : VK_FALSE;
+    f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.shaderFloat16 = has_shader_float16 ? VK_TRUE : VK_FALSE;
+    f12.timelineSemaphore = has_timeline_semaphore ? VK_TRUE : VK_FALSE;
+    *enable_next = &f11;
+    enable_next = &f11.pNext;
+    *enable_next = &f12;
+    enable_next = &f12.pNext;
+    if (has_synchronization2) {
+      f_sync2 = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+      f_sync2.synchronization2 = VK_TRUE;
+      *enable_next = &f_sync2;
+      enable_next = &f_sync2.pNext;
+      enabled_extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    }
+    if (has_subgroup_size_control) {
+      f_sg_ctrl = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+      f_sg_ctrl.subgroupSizeControl = VK_TRUE;
+      f_sg_ctrl.computeFullSubgroups =
+          has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
+      *enable_next = &f_sg_ctrl;
+      enable_next = &f_sg_ctrl.pNext;
+      enabled_extensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    }
+  } else {
+    f_16bit = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    f_16bit.storageBuffer16BitAccess =
+        has_storage_buffer_16bit ? VK_TRUE : VK_FALSE;
+    f_16bit.uniformAndStorageBuffer16BitAccess =
+        has_uniform_storage_16bit ? VK_TRUE : VK_FALSE;
+    *enable_next = &f_16bit;
+    enable_next = &f_16bit.pNext;
+    if (has_shader_float16) {
+      f_float16_int8 = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
+      f_float16_int8.shaderFloat16 = VK_TRUE;
+      *enable_next = &f_float16_int8;
+      enable_next = &f_float16_int8.pNext;
+      enabled_extensions.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    }
+    if (has_timeline_semaphore) {
+      f_timeline = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+      f_timeline.timelineSemaphore = VK_TRUE;
+      *enable_next = &f_timeline;
+      enable_next = &f_timeline.pNext;
+      enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    }
+    if (has_synchronization2) {
+      f_sync2 = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+      f_sync2.synchronization2 = VK_TRUE;
+      *enable_next = &f_sync2;
+      enable_next = &f_sync2.pNext;
+      enabled_extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    }
+    if (has_subgroup_size_control) {
+      f_sg_ctrl = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+      f_sg_ctrl.subgroupSizeControl = VK_TRUE;
+      f_sg_ctrl.computeFullSubgroups =
+          has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
+      *enable_next = &f_sg_ctrl;
+      enable_next = &f_sg_ctrl.pNext;
+      enabled_extensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    }
+  }
   if (enable_robustness2) {
     f_robust = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     f_robust.robustBufferAccess2 = VK_TRUE;
-    f13.pNext = &f_robust;
-    if (enable_maintenance5) {
-      f_maint5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-      f_maint5.maintenance5 = VK_TRUE;
-      f_robust.pNext = &f_maint5;
-    }
-  } else if (enable_maintenance5) {
+    *enable_next = &f_robust;
+    enable_next = &f_robust.pNext;
+    enabled_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+  }
+  if (enable_maintenance5) {
     f_maint5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     f_maint5.maintenance5 = VK_TRUE;
-    f13.pNext = &f_maint5;
+    *enable_next = &f_maint5;
+    enable_next = &f_maint5.pNext;
+    enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
   }
+  static_cast<void>(enable_next);
 
   const float priority = 1.0f;
   VkDeviceQueueCreateInfo queue_info{};
@@ -865,13 +1032,6 @@ inline Device::Device(const Instance& instance,
   queue_info.queueFamilyIndex = queue_family;
   queue_info.queueCount = 1;
   queue_info.pQueuePriorities = &priority;
-  std::vector<const char*> enabled_extensions;
-  if (enable_robustness2) {
-    enabled_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
-  }
-  if (enable_maintenance5) {
-    enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-  }
   VkDeviceCreateInfo create_info{};
   create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   create_info.pNext = &supported;
@@ -908,7 +1068,14 @@ inline Device::Device(const Instance& instance,
   physical_device_ = physical_device;
   queue_family_ = queue_family;
   has_robustness2_ = enable_robustness2;
+  has_maintenance4_ = is_vk13 || ext_maintenance4;
   has_maintenance5_ = enable_maintenance5;
+  has_synchronization2_ =
+      has_synchronization2 && dispatch_.vkCmdPipelineBarrier2 != nullptr;
+  has_timeline_semaphore_ =
+      has_timeline_semaphore && dispatch_.vkSignalSemaphore != nullptr &&
+      dispatch_.vkWaitSemaphores != nullptr &&
+      dispatch_.vkGetSemaphoreCounterValue != nullptr;
   has_shader_float16_ = has_shader_float16;
   has_storage_buffer_16bit_ = has_storage_buffer_16bit;
   has_integer_dot_product_ = has_integer_dot_product;
@@ -1761,6 +1928,9 @@ class TimelineSemaphore {
  public:
   explicit TimelineSemaphore(const Device& device, uint64_t initial_value = 0)
       : owner_(MakeDeviceOwner(device)) {
+    if (!device.HasTimelineSemaphore()) {
+      throw Exception("Vulkan device does not support timeline semaphores.");
+    }
     VkSemaphoreTypeCreateInfo type_info{};
     type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
     type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;

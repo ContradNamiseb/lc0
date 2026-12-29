@@ -275,7 +275,17 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
 
   context_ = &VulkanContext::Get(gpu_id, validation, verbose);
   context_->LoadPipelineCache(pipeline_cache);
-  if (subgroup_size_explicit) {
+  if (!context_->HasSubgroupArithmetic()) {
+    if (subgroup_size_explicit && subgroup_size != 0) {
+      throw Exception(
+          "Device does not support subgroup arithmetic; explicit "
+          "subgroup_size is unsupported.");
+    }
+    // Emulated shared-memory reduction kernels (*_nosg) use a fixed 16-lane
+    // virtual subgroup (8 groups per 128-thread workgroup).
+    subgroup_size_ = 16u;
+    required_subgroup_size_ = 0u;
+  } else if (subgroup_size_explicit) {
     subgroup_size_ = subgroup_size == 0 ? context_->SubgroupSize()
                                         : static_cast<uint32_t>(subgroup_size);
     if (!IsSupportedSubgroupSize(subgroup_size_)) {
@@ -496,8 +506,8 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
   constexpr KernelId kFusedAttnKernel =
       kIsFp32<DataType> ? KernelId::kAttnFusedF32 : KernelId::kAttnFused;
   const bool use_fused_attn =
-      attention_body_ && use_slm_gemm && subgroup_size_ == 16u &&
-      encoder_depth == 32 &&
+      attention_body_ && use_slm_gemm && context_->HasSubgroupArithmetic() &&
+      subgroup_size_ == 16u && encoder_depth == 32 &&
       context_->LimitsInfo().properties.maxComputeSharedMemorySize >=
           GetShaderInfo(kFusedAttnKernel).shared_bytes;
   bool any_se_blocks = false;
@@ -637,7 +647,8 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
     kernels.push_back(kIsFp32<DataType> ? KernelId::kGemmF32Tiled
                                         : KernelId::kGemmF16Tiled);
   }
-  for (KernelId kernel : kernels) {
+  for (KernelId& kernel : kernels) {
+    kernel = context_->ResolveKernel(kernel);
     context_->ValidateKernel(kernel, required_subgroup_size_);
   }
 
@@ -718,143 +729,166 @@ VulkanNetwork<DataType>::VulkanNetwork(const WeightsFile& file,
     }
     sub_batch_size_ = std::max(sub_batch_size_, min_batch_size_);
   }
-  if (!opt_batch_explicit) {
-    opt_batch_size_ = std::min(opt_batch_size_, sub_batch_size_);
-  }
-
-  const uint64_t batch = static_cast<uint64_t>(sub_batch_size_);
-  const uint64_t tokens = CheckedMul(batch, 64);
-  BumpAllocator planner(max_range, context_->ArenaAlignment(), max_range);
   std::vector<Tensor> planned_tensors;
-  const auto plan = [&planner, &planned_tensors](uint64_t bytes) {
-    const BumpAllocator::Slice slice = planner.Allocate(bytes);
-    if (slice.offset > std::numeric_limits<uint32_t>::max() ||
-        slice.size > std::numeric_limits<uint32_t>::max()) {
-      throw Exception("Vulkan activation tensor exceeds 32-bit offsets.");
-    }
-    const Tensor tensor{static_cast<uint32_t>(slice.offset),
-                        static_cast<uint32_t>(slice.size)};
-    planned_tensors.push_back(tensor);
-    return tensor;
-  };
-  constexpr uint64_t elem_bytes = sizeof(DataType);
-  const auto row_bytes = [&tokens](uint64_t rows_per_board, uint64_t channels) {
-    return CheckedMul(CheckedMul(CheckedMul(tokens, rows_per_board), channels),
-                      sizeof(DataType));
-  };
-  if (attention_body_) {
-    const uint64_t prob_bytes =
-        CheckedMul(CheckedMul(CheckedMul(batch, encoder_heads), 64),
-                   CheckedMul(64, elem_bytes));
-    const uint64_t smolgen_bytes = CheckedMul(
-        CheckedMul(batch, static_cast<uint64_t>(smolgen_outputs)), elem_bytes);
-    const uint64_t smol_compress_bytes =
-        CheckedMul(CheckedMul(tokens, static_cast<uint64_t>(smolgen_compress)),
-                   elem_bytes);
-    const uint64_t smol_hidden_bytes = CheckedMul(
-        CheckedMul(batch, static_cast<uint64_t>(smolgen_hidden)), elem_bytes);
-    transformer_planes_ =
-        plan(CheckedMul(tokens, CheckedMul(112, sizeof(float))));
-    if (pe_dense_) {
-      pos_encoding_dense_ =
-          plan(row_bytes(1, static_cast<uint64_t>(preproc_channels)));
-    }
-    embed_input_ =
-        plan(row_bytes(1, static_cast<uint64_t>(112 + preproc_channels)));
-    encoder_state_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
-    encoder_residual_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
-    encoder_scratch_ =
-        plan(row_bytes(1, static_cast<uint64_t>(
-                              std::max({encoder_dff, emb_ffn_dff, channels}))));
-    const int max_work2_channels =
-        std::max({channels, encoder_d_model, value_channels, moves_channels});
-    encoder_scratch2_ =
-        plan(row_bytes(1, static_cast<uint64_t>(max_work2_channels)));
-    encoder_qkv_ = plan(
-        row_bytes(1, CheckedMul(3, static_cast<uint64_t>(encoder_d_model))));
-    if (!use_fused_attn) {
-      encoder_probs_ = plan(prob_bytes);
-    }
-    smolgen_bias_ = plan(prob_bytes);
-    smolgen_scratch_a_ =
-        plan(std::max({smol_compress_bytes, smol_hidden_bytes, smolgen_bytes}));
-    smolgen_scratch_b_ = plan(std::max(smol_hidden_bytes, smolgen_bytes));
-    value_hidden_ = plan(CheckedMul(
-        CheckedMul(batch, static_cast<uint64_t>(hidden_value)), elem_bytes));
-    if (moves_left_) {
-      moves_hidden_ = plan(CheckedMul(
-          CheckedMul(batch, static_cast<uint64_t>(hidden_moves)), elem_bytes));
-    }
-    policy_embed_ = plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
-    policy_qk_ = plan(
-        row_bytes(1, CheckedMul(2, static_cast<uint64_t>(policy_d_model))));
-    policy_logits_ =
-        plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
-  } else {
-    const uint64_t scratch_channels =
-        std::max({channels, value_channels, moves_channels,
-                  attn_policy_ ? 0 : policy_channels});
-    const uint64_t state_bytes =
-        row_bytes(1, static_cast<uint64_t>(scratch_channels));
-    const uint64_t hidden_bytes = CheckedMul(
-        CheckedMul(batch,
-                   static_cast<uint64_t>(std::max(hidden_value, hidden_moves))),
-        elem_bytes);
-    const uint64_t buf_bytes = std::max(state_bytes, hidden_bytes);
-    input_planes_ = plan(row_bytes(1, 112));
-    res_ping_ = plan(buf_bytes);
-    res_pong_ = plan(buf_bytes);
-    res_scratch_ = plan(buf_bytes);
-    if (use_winograd_) {
-      // Winograd buffers must fit the input convolution's 112-channel input
-      // transform as well as the widest residual/policy convolution output
-      // (policy_channels can exceed the residual width).
-      const uint64_t wino_channels =
-          std::max({uint64_t{112}, static_cast<uint64_t>(channels),
-                    static_cast<uint64_t>(conv_policy_ ? policy_channels : 0)});
-      const uint64_t wino_bytes =
-          CheckedMul(CheckedMul(36u, CheckedMul(batch, 4u)),
-                     CheckedMul(wino_channels, sizeof(DataType)));
-      wino_v_ = plan(wino_bytes);
-      wino_m_ = plan(wino_bytes);
-      if (any_se_blocks && !fused_winograd_se) {
-        se_global_avg_ = plan(CheckedMul(
-            CheckedMul(batch, static_cast<uint64_t>(channels)), sizeof(float)));
-        se_scale_bias_ = plan(CheckedMul(
-            CheckedMul(batch, CheckedMul(2u, static_cast<uint64_t>(channels))),
-            sizeof(float)));
+  uint64_t activation_capacity = 0;
+  const auto plan_activations = [&](int candidate_batch) {
+    planned_tensors.clear();
+    const uint64_t batch = static_cast<uint64_t>(candidate_batch);
+    const uint64_t tokens = CheckedMul(batch, 64);
+    BumpAllocator planner(max_range, context_->ArenaAlignment(), max_range);
+    const auto plan = [&planner, &planned_tensors](uint64_t bytes) {
+      const BumpAllocator::Slice slice = planner.Allocate(bytes);
+      if (slice.offset > std::numeric_limits<uint32_t>::max() ||
+          slice.size > std::numeric_limits<uint32_t>::max()) {
+        throw Exception("Vulkan activation tensor exceeds 32-bit offsets.");
       }
-    }
-    if (dense_policy_) {
-      policy_logits_ = plan(CheckedMul(
-          CheckedMul(batch, static_cast<uint64_t>(policy_dense_outputs)),
-          sizeof(float)));
-    }
-    if (attn_policy_) {
+      const Tensor tensor{static_cast<uint32_t>(slice.offset),
+                          static_cast<uint32_t>(slice.size)};
+      planned_tensors.push_back(tensor);
+      return tensor;
+    };
+    constexpr uint64_t elem_bytes = sizeof(DataType);
+    const auto row_bytes = [&tokens](uint64_t rows_per_board,
+                                     uint64_t row_channels) {
+      return CheckedMul(
+          CheckedMul(CheckedMul(tokens, rows_per_board), row_channels),
+          sizeof(DataType));
+    };
+    if (attention_body_) {
+      const uint64_t prob_bytes =
+          CheckedMul(CheckedMul(CheckedMul(batch, encoder_heads), 64),
+                     CheckedMul(64, elem_bytes));
+      const uint64_t smolgen_bytes = CheckedMul(
+          CheckedMul(batch, static_cast<uint64_t>(smolgen_outputs)),
+          elem_bytes);
+      const uint64_t smol_compress_bytes =
+          CheckedMul(CheckedMul(tokens, static_cast<uint64_t>(smolgen_compress)),
+                     elem_bytes);
+      const uint64_t smol_hidden_bytes = CheckedMul(
+          CheckedMul(batch, static_cast<uint64_t>(smolgen_hidden)), elem_bytes);
+      transformer_planes_ =
+          plan(CheckedMul(tokens, CheckedMul(112, sizeof(float))));
+      if (pe_dense_) {
+        pos_encoding_dense_ =
+            plan(row_bytes(1, static_cast<uint64_t>(preproc_channels)));
+      }
+      embed_input_ =
+          plan(row_bytes(1, static_cast<uint64_t>(112 + preproc_channels)));
+      encoder_state_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
+      encoder_residual_ = plan(row_bytes(1, static_cast<uint64_t>(channels)));
+      encoder_scratch_ = plan(row_bytes(
+          1, static_cast<uint64_t>(
+                 std::max({encoder_dff, emb_ffn_dff, channels}))));
+      const int max_work2_channels =
+          std::max({channels, encoder_d_model, value_channels, moves_channels});
+      encoder_scratch2_ =
+          plan(row_bytes(1, static_cast<uint64_t>(max_work2_channels)));
+      encoder_qkv_ = plan(
+          row_bytes(1, CheckedMul(3, static_cast<uint64_t>(encoder_d_model))));
+      if (!use_fused_attn) {
+        encoder_probs_ = plan(prob_bytes);
+      }
+      smolgen_bias_ = plan(prob_bytes);
+      smolgen_scratch_a_ = plan(
+          std::max({smol_compress_bytes, smol_hidden_bytes, smolgen_bytes}));
+      smolgen_scratch_b_ = plan(std::max(smol_hidden_bytes, smolgen_bytes));
+      value_hidden_ = plan(CheckedMul(
+          CheckedMul(batch, static_cast<uint64_t>(hidden_value)), elem_bytes));
+      if (moves_left_) {
+        moves_hidden_ = plan(CheckedMul(
+            CheckedMul(batch, static_cast<uint64_t>(hidden_moves)),
+            elem_bytes));
+      }
       policy_embed_ =
           plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
       policy_qk_ = plan(
           row_bytes(1, CheckedMul(2, static_cast<uint64_t>(policy_d_model))));
       policy_logits_ =
           plan(CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
-      if (!conv_attn_weights_.policy_encoder.empty()) {
-        policy_encoder_residual_ =
+    } else {
+      const uint64_t scratch_channels =
+          std::max({channels, value_channels, moves_channels,
+                    attn_policy_ ? 0 : policy_channels});
+      const uint64_t state_bytes =
+          row_bytes(1, static_cast<uint64_t>(scratch_channels));
+      const uint64_t hidden_bytes = CheckedMul(
+          CheckedMul(batch, static_cast<uint64_t>(
+                                std::max(hidden_value, hidden_moves))),
+          elem_bytes);
+      const uint64_t buf_bytes = std::max(state_bytes, hidden_bytes);
+      input_planes_ = plan(row_bytes(1, 112));
+      res_ping_ = plan(buf_bytes);
+      res_pong_ = plan(buf_bytes);
+      res_scratch_ = plan(buf_bytes);
+      if (use_winograd_) {
+        // Winograd buffers must fit the input convolution's 112-channel input
+        // transform as well as the widest residual/policy convolution output
+        // (policy_channels can exceed the residual width).
+        const uint64_t wino_channels = std::max(
+            {uint64_t{112}, static_cast<uint64_t>(channels),
+             static_cast<uint64_t>(conv_policy_ ? policy_channels : 0)});
+        const uint64_t wino_bytes =
+            CheckedMul(CheckedMul(36u, CheckedMul(batch, 4u)),
+                       CheckedMul(wino_channels, sizeof(DataType)));
+        wino_v_ = plan(wino_bytes);
+        wino_m_ = plan(wino_bytes);
+        if (any_se_blocks && !fused_winograd_se) {
+          se_global_avg_ = plan(CheckedMul(
+              CheckedMul(batch, static_cast<uint64_t>(channels)),
+              sizeof(float)));
+          se_scale_bias_ = plan(CheckedMul(
+              CheckedMul(batch,
+                         CheckedMul(2u, static_cast<uint64_t>(channels))),
+              sizeof(float)));
+        }
+      }
+      if (dense_policy_) {
+        policy_logits_ = plan(CheckedMul(
+            CheckedMul(batch, static_cast<uint64_t>(policy_dense_outputs)),
+            sizeof(float)));
+      }
+      if (attn_policy_) {
+        policy_embed_ =
             plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
-        const uint64_t work_channels = static_cast<uint64_t>(
-            std::max(policy_embedding, policy_encoder_dff));
-        policy_encoder_scratch_ = plan(row_bytes(1, work_channels));
-        const uint64_t work2_channels = static_cast<uint64_t>(
-            std::max(policy_embedding, policy_encoder_d_model));
-        policy_encoder_scratch2_ = plan(row_bytes(1, work2_channels));
-        policy_encoder_qkv_ = plan(row_bytes(
-            1, CheckedMul(3, static_cast<uint64_t>(policy_encoder_d_model))));
-        policy_encoder_probs_ = plan(CheckedMul(
-            CheckedMul(batch, static_cast<uint64_t>(policy_encoder_heads)),
-            CheckedMul(64 * 64, elem_bytes)));
+        policy_qk_ = plan(
+            row_bytes(1, CheckedMul(2, static_cast<uint64_t>(policy_d_model))));
+        policy_logits_ = plan(
+            CheckedMul(CheckedMul(batch, 64 * 64 + 8 * 24), sizeof(float)));
+        if (!conv_attn_weights_.policy_encoder.empty()) {
+          policy_encoder_residual_ =
+              plan(row_bytes(1, static_cast<uint64_t>(policy_embedding)));
+          const uint64_t work_channels = static_cast<uint64_t>(
+              std::max(policy_embedding, policy_encoder_dff));
+          policy_encoder_scratch_ = plan(row_bytes(1, work_channels));
+          const uint64_t work2_channels = static_cast<uint64_t>(
+              std::max(policy_embedding, policy_encoder_d_model));
+          policy_encoder_scratch2_ = plan(row_bytes(1, work2_channels));
+          policy_encoder_qkv_ = plan(row_bytes(
+              1, CheckedMul(3, static_cast<uint64_t>(policy_encoder_d_model))));
+          policy_encoder_probs_ = plan(CheckedMul(
+              CheckedMul(batch, static_cast<uint64_t>(policy_encoder_heads)),
+              CheckedMul(64 * 64, elem_bytes)));
+        }
+      }
+    }
+    activation_capacity = planner.Used();
+  };
+  if (sub_batch_opt == 0) {
+    // Shrink auto sub_batch_size_ when the activation arena would exceed the
+    // device's maxArenaRange (e.g. 256 MiB on older Vulkan 1.1 mobile GPUs).
+    while (sub_batch_size_ > min_batch_size_) {
+      try {
+        plan_activations(sub_batch_size_);
+        break;
+      } catch (const Exception&) {
+        sub_batch_size_ = std::max(min_batch_size_, sub_batch_size_ / 2);
       }
     }
   }
-  const uint64_t activation_capacity = planner.Used();
+  plan_activations(sub_batch_size_);
+  if (!opt_batch_explicit) {
+    opt_batch_size_ = std::min(opt_batch_size_, sub_batch_size_);
+  }
   activation_capacity_ = activation_capacity;
   activations_arena_ = std::make_unique<Arena>(
       *context_, activation_capacity,

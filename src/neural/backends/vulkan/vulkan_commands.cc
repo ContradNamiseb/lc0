@@ -41,16 +41,27 @@ void CommandRecorder::ComputeBarrier() {
         "Cannot record a Vulkan barrier without a command "
         "buffer.");
   }
-  VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-  barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-  barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-  barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-  barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-  VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dependency.memoryBarrierCount = 1;
-  dependency.pMemoryBarriers = &barrier;
-  context_.Dispatch().vkCmdPipelineBarrier2(command_buffer_, &dependency);
+  if (context_.DeviceInfo().HasSynchronization2()) {
+    VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &barrier;
+    context_.Dispatch().vkCmdPipelineBarrier2(command_buffer_, &dependency);
+  } else {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    context_.Dispatch().vkCmdPipelineBarrier(
+        command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0,
+        nullptr);
+  }
 }
 
 void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
@@ -59,6 +70,7 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
                                   std::span<const BufferSlice> bindings,
                                   bool emit_barrier) {
   context_.EnsureNotPoisoned();
+  kernel = context_.ResolveKernel(kernel);
   if (command_buffer_ == VK_NULL_HANDLE || descriptor_pool_ == VK_NULL_HANDLE) {
     throw Exception(
         "Cannot record a Vulkan dispatch without command buffer "
@@ -176,15 +188,29 @@ void CommandRecorder::DispatchRaw(KernelId kernel, uint32_t grid_x,
                          profiled_kernels_ != nullptr &&
                          timestamp_cursor_ + 2 <= timestamp_capacity_;
   if (record_ts) {
-    context_.Dispatch().vkCmdWriteTimestamp2(
-        command_buffer_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        timestamp_pool_, timestamp_cursor_);
+    if (context_.DeviceInfo().HasSynchronization2() &&
+        context_.Dispatch().vkCmdWriteTimestamp2 != nullptr) {
+      context_.Dispatch().vkCmdWriteTimestamp2(
+          command_buffer_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+          timestamp_pool_, timestamp_cursor_);
+    } else {
+      context_.Dispatch().vkCmdWriteTimestamp(
+          command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          timestamp_pool_, timestamp_cursor_);
+    }
   }
   context_.Dispatch().vkCmdDispatch(command_buffer_, grid_x, grid_y, grid_z);
   if (record_ts) {
-    context_.Dispatch().vkCmdWriteTimestamp2(
-        command_buffer_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        timestamp_pool_, timestamp_cursor_ + 1);
+    if (context_.DeviceInfo().HasSynchronization2() &&
+        context_.Dispatch().vkCmdWriteTimestamp2 != nullptr) {
+      context_.Dispatch().vkCmdWriteTimestamp2(
+          command_buffer_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+          timestamp_pool_, timestamp_cursor_ + 1);
+    } else {
+      context_.Dispatch().vkCmdWriteTimestamp(
+          command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          timestamp_pool_, timestamp_cursor_ + 1);
+    }
     profiled_kernels_->push_back(kernel);
     timestamp_cursor_ += 2;
   }

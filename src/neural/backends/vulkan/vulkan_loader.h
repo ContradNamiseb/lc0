@@ -60,7 +60,6 @@ namespace vulkan_backend {
   X(vkGetDeviceQueue)                  \
   X(vkDeviceWaitIdle)                  \
   X(vkQueueSubmit)                     \
-  X(vkQueueSubmit2)                    \
   X(vkQueueWaitIdle)                   \
   X(vkCreateCommandPool)               \
   X(vkDestroyCommandPool)              \
@@ -77,7 +76,6 @@ namespace vulkan_backend {
   X(vkCmdCopyBuffer)                   \
   X(vkCmdFillBuffer)                   \
   X(vkCmdPipelineBarrier)              \
-  X(vkCmdPipelineBarrier2)             \
   X(vkAllocateMemory)                  \
   X(vkFreeMemory)                      \
   X(vkMapMemory)                       \
@@ -114,14 +112,21 @@ namespace vulkan_backend {
   X(vkGetFenceStatus)                  \
   X(vkCreateSemaphore)                 \
   X(vkDestroySemaphore)                \
-  X(vkSignalSemaphore)                 \
-  X(vkWaitSemaphores)                  \
-  X(vkGetSemaphoreCounterValue)        \
   X(vkCreateQueryPool)                 \
   X(vkDestroyQueryPool)                \
   X(vkCmdResetQueryPool)               \
-  X(vkCmdWriteTimestamp2)              \
+  X(vkCmdWriteTimestamp)               \
   X(vkGetQueryPoolResults)
+
+// Optional Vulkan 1.2/1.3 (or KHR extension) device entry points; loaded when
+// available and left null on Vulkan 1.1 devices without the extension.
+#define LC0_VULKAN_OPTIONAL_DEVICE_FUNCTIONS(X)         \
+  X(vkQueueSubmit2, vkQueueSubmit2KHR)                  \
+  X(vkCmdPipelineBarrier2, vkCmdPipelineBarrier2KHR)    \
+  X(vkCmdWriteTimestamp2, vkCmdWriteTimestamp2KHR)      \
+  X(vkSignalSemaphore, vkSignalSemaphoreKHR)            \
+  X(vkWaitSemaphores, vkWaitSemaphoresKHR)              \
+  X(vkGetSemaphoreCounterValue, vkGetSemaphoreCounterValueKHR)
 
 struct InstanceDispatch {
 #define LC0_DECLARE_VULKAN_FN(name) PFN_##name name = nullptr;
@@ -135,6 +140,9 @@ struct DeviceDispatch {
 #define LC0_DECLARE_VULKAN_FN(name) PFN_##name name = nullptr;
   LC0_VULKAN_DEVICE_FUNCTIONS(LC0_DECLARE_VULKAN_FN)
 #undef LC0_DECLARE_VULKAN_FN
+#define LC0_DECLARE_OPT_VULKAN_FN(name, khr_name) PFN_##name name = nullptr;
+  LC0_VULKAN_OPTIONAL_DEVICE_FUNCTIONS(LC0_DECLARE_OPT_VULKAN_FN)
+#undef LC0_DECLARE_OPT_VULKAN_FN
 };
 
 class VulkanLoader {

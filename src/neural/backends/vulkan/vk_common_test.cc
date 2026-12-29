@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -156,7 +157,7 @@ TEST(VulkanPipelineCacheTest, SaveReloadCorruptAndUnwritable) {
   {
     Instance instance(/*enable_validation=*/false);
     if (EnumerateComputeDevices(instance).empty()) {
-      GTEST_SKIP() << "No Vulkan 1.3 device.";
+      GTEST_SKIP() << "No Vulkan 1.1+ device.";
     }
   }
   const uint64_t stamp = static_cast<uint64_t>(
@@ -322,12 +323,14 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
   if (!loader.Loaded()) GTEST_SKIP() << loader.Error();
   Instance instance(/*enable_validation=*/false);
   std::vector<PhysicalDeviceInfo> devices = EnumerateComputeDevices(instance);
-  if (devices.empty()) GTEST_SKIP() << "No Vulkan 1.3 device.";
+  if (devices.empty()) GTEST_SKIP() << "No Vulkan 1.1+ device.";
   const PhysicalDeviceInfo info = PickPhysicalDevice(instance, 0);
   Device device(instance, info.physical_device, info.queue_family, {});
   EXPECT_NE(device.Get(), VK_NULL_HANDLE);
   EXPECT_NE(device.Queue(), VK_NULL_HANDLE);
-  EXPECT_NE(device.Dispatch().vkQueueSubmit2, nullptr);
+  if (device.HasSynchronization2()) {
+    EXPECT_NE(device.Dispatch().vkCmdPipelineBarrier2, nullptr);
+  }
   EXPECT_NE(device.Dispatch().vkDestroyDevice, nullptr);
   EXPECT_GT(device.Properties().limits.maxComputeSharedMemorySize, 0u);
   EXPECT_THROW(Device(instance, info.physical_device, info.queue_family,
@@ -341,15 +344,22 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
 
   VkPhysicalDeviceSubgroupSizeControlProperties subgroup_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
-  VkPhysicalDeviceProperties2 props2{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-  props2.pNext = &subgroup_props;
-  instance.Dispatch().vkGetPhysicalDeviceProperties2(info.physical_device,
-                                                     &props2);
-  EXPECT_EQ(device.MinSubgroupSize(), subgroup_props.minSubgroupSize);
-  EXPECT_EQ(device.MaxSubgroupSize(), subgroup_props.maxSubgroupSize);
-  EXPECT_EQ(device.RequiredSubgroupSizeStages(),
-            subgroup_props.requiredSubgroupSizeStages);
+  if (device.HasSubgroupSizeControl() ||
+      device.Properties().apiVersion >= VK_API_VERSION_1_3) {
+    VkPhysicalDeviceProperties2 props2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props2.pNext = &subgroup_props;
+    instance.Dispatch().vkGetPhysicalDeviceProperties2(info.physical_device,
+                                                       &props2);
+    EXPECT_EQ(device.MinSubgroupSize(), subgroup_props.minSubgroupSize);
+    EXPECT_EQ(device.MaxSubgroupSize(), subgroup_props.maxSubgroupSize);
+    EXPECT_EQ(device.RequiredSubgroupSizeStages(),
+              subgroup_props.requiredSubgroupSizeStages);
+  } else {
+    EXPECT_EQ(device.MinSubgroupSize(), 0u);
+    EXPECT_EQ(device.MaxSubgroupSize(), 0u);
+    EXPECT_EQ(device.RequiredSubgroupSizeStages(), 0u);
+  }
   if (device.HasComputeFullSubgroups()) {
     EXPECT_TRUE(device.HasSubgroupSizeControl());
   }
@@ -397,19 +407,21 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
   EXPECT_NE(moved_cmd.Get(), VK_NULL_HANDLE);
   moved_cmd.Reset();
 
-  TimelineSemaphore semaphore(device);
-  EXPECT_EQ(semaphore.Value(), 0u);
-  semaphore.Signal(1);
-  semaphore.Wait(1, 2'000'000'000ULL);
-  EXPECT_EQ(semaphore.Value(), 1u);
-  EXPECT_THROW(semaphore.Wait(2, 1'000'000ULL), Exception);
-  TimelineSemaphore moved_semaphore(std::move(semaphore));
-  EXPECT_EQ(semaphore.Get(), VK_NULL_HANDLE);
-  EXPECT_EQ(moved_semaphore.Value(), 1u);
-  TimelineSemaphore assigned(device);
-  assigned = std::move(moved_semaphore);
-  EXPECT_EQ(moved_semaphore.Get(), VK_NULL_HANDLE);
-  EXPECT_EQ(assigned.Value(), 1u);
+  if (device.HasTimelineSemaphore()) {
+    TimelineSemaphore semaphore(device);
+    EXPECT_EQ(semaphore.Value(), 0u);
+    semaphore.Signal(1);
+    semaphore.Wait(1, 2'000'000'000ULL);
+    EXPECT_EQ(semaphore.Value(), 1u);
+    EXPECT_THROW(semaphore.Wait(2, 1'000'000ULL), Exception);
+    TimelineSemaphore moved_semaphore(std::move(semaphore));
+    EXPECT_EQ(semaphore.Get(), VK_NULL_HANDLE);
+    EXPECT_EQ(moved_semaphore.Value(), 1u);
+    TimelineSemaphore assigned(device);
+    assigned = std::move(moved_semaphore);
+    EXPECT_EQ(moved_semaphore.Get(), VK_NULL_HANDLE);
+    EXPECT_EQ(assigned.Value(), 1u);
+  }
 
   Buffer buffer(
       device, 4096,
@@ -543,6 +555,21 @@ TEST(VulkanDeviceTest, CreatesDeviceAndExercisesMovesAndSync) {
     subgroup_device.WaitIdle();
   }
   device.WaitIdle();
+}
+
+TEST(VulkanCompatTest, NoSgShadersHaveNoSubgroupRequirement) {
+  const std::array<KernelId, 6> nosg_kernels = {
+      KernelId::kHeadsWdlMlhNoSg,     KernelId::kHeadsWdlMlhF32NoSg,
+      KernelId::kLayernormNoSg,       KernelId::kLayernormF32NoSg,
+      KernelId::kAttnQkSoftmaxNoSg,   KernelId::kAttnQkSoftmaxF32NoSg,
+  };
+  for (KernelId kernel : nosg_kernels) {
+    const ShaderInfo& info = GetShaderInfo(kernel);
+    EXPECT_FALSE(info.uses_subgroups) << info.name;
+    EXPECT_FALSE(info.pin_subgroup_size) << info.name;
+    EXPECT_GT(info.word_count, 0u) << info.name;
+    EXPECT_GE(info.shared_bytes, 512u) << info.name;
+  }
 }
 
 }  // namespace

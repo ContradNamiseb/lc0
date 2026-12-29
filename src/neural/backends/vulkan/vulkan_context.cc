@@ -169,7 +169,9 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
   VkPhysicalDeviceMaintenance4Properties maint4_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
   subgroup_props.pNext = &maint3_props;
-  maint3_props.pNext = &maint4_props;
+  if (device_.HasMaintenance4()) {
+    maint3_props.pNext = &maint4_props;
+  }
   VkPhysicalDeviceProperties2 props2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   props2.pNext = &subgroup_props;
@@ -185,7 +187,7 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
     arena_cap =
         std::min<uint64_t>(arena_cap, maint3_props.maxMemoryAllocationSize);
   }
-  if (maint4_props.maxBufferSize > 0) {
+  if (device_.HasMaintenance4() && maint4_props.maxBufferSize > 0) {
     arena_cap = std::min<uint64_t>(arena_cap, maint4_props.maxBufferSize);
   }
   limits_.max_arena_range = arena_cap & ~(limits_.arena_alignment - 1);
@@ -193,10 +195,28 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
     throw Exception("Vulkan arena range limit is zero.");
   }
   limits_.subgroup_size = subgroup_props.subgroupSize;
+  limits_.subgroup_supported_operations = subgroup_props.supportedOperations;
   limits_.max_compute_workgroup_subgroups =
       device_.MaxComputeWorkgroupSubgroups();
   limits_.has_subgroup_size_control = device_.HasSubgroupSizeControl();
   limits_.has_compute_full_subgroups = device_.HasComputeFullSubgroups();
+  const bool can_provide_supported_sg =
+      IsSupportedSubgroupSize(limits_.subgroup_size) ||
+      (limits_.has_subgroup_size_control &&
+       (device_.RequiredSubgroupSizeStages() & VK_SHADER_STAGE_COMPUTE_BIT) !=
+           0 &&
+       ((8u >= device_.MinSubgroupSize() && 8u <= device_.MaxSubgroupSize()) ||
+        (16u >= device_.MinSubgroupSize() &&
+         16u <= device_.MaxSubgroupSize()) ||
+        (32u >= device_.MinSubgroupSize() &&
+         32u <= device_.MaxSubgroupSize()) ||
+        (64u >= device_.MinSubgroupSize() &&
+         64u <= device_.MaxSubgroupSize())));
+  limits_.has_subgroup_arithmetic =
+      (subgroup_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+      (subgroup_props.supportedOperations &
+       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      can_provide_supported_sg;
   limits_.has_shader_float16 = device_.HasShaderFloat16();
   limits_.has_storage_buffer_16bit = device_.HasStorageBuffer16BitAccess();
   limits_.has_integer_dot_product = device_.HasIntegerDotProduct();
@@ -219,10 +239,35 @@ VulkanContext::VulkanContext(const Instance& instance, int gpu_id, bool verbose)
          << ", maxComputeWorkGroupInvocations="
          << limits.maxComputeWorkGroupInvocations
          << ", subgroupSize=" << limits_.subgroup_size
+         << ", subgroupArithmetic="
+         << (limits_.has_subgroup_arithmetic ? "true" : "false")
          << ", maxComputeWorkgroupSubgroups="
          << limits_.max_compute_workgroup_subgroups << ", subgroupSizeControl="
          << (limits_.has_subgroup_size_control ? "true" : "false")
+         << ", sync2=" << (device_.HasSynchronization2() ? "true" : "false")
          << ", nativeFp16=" << (HasNativeFp16() ? "true" : "false");
+  }
+}
+
+KernelId VulkanContext::ResolveKernel(KernelId kernel) const {
+  if (limits_.has_subgroup_arithmetic) return kernel;
+  switch (kernel) {
+    case KernelId::kHeadsWdlMlh:
+      return KernelId::kHeadsWdlMlhNoSg;
+    case KernelId::kHeadsWdlMlhF32:
+      return KernelId::kHeadsWdlMlhF32NoSg;
+    case KernelId::kLayernorm:
+    case KernelId::kLayernormF16:
+      return KernelId::kLayernormNoSg;
+    case KernelId::kLayernormF32:
+    case KernelId::kLayernormF32Fast:
+      return KernelId::kLayernormF32NoSg;
+    case KernelId::kAttnQkSoftmax:
+      return KernelId::kAttnQkSoftmaxNoSg;
+    case KernelId::kAttnQkSoftmaxF32:
+      return KernelId::kAttnQkSoftmaxF32NoSg;
+    default:
+      return kernel;
   }
 }
 
@@ -285,8 +330,16 @@ void VulkanContext::ValidateKernel(KernelId kernel,
                     " storage buffers per stage; kernel " + info.name +
                     " needs " + std::to_string(info.binding_count) + ".");
   }
+  if (info.uses_subgroups && !limits_.has_subgroup_arithmetic) {
+    throw Exception(
+        "Kernel " + std::string(info.name) +
+        " requires Vulkan compute subgroup arithmetic (subgroupSize=" +
+        std::to_string(limits_.subgroup_size) +
+        "); device does not support it.");
+  }
   if (required_subgroup_size == 0) {
-    if (!IsSupportedSubgroupSize(limits_.subgroup_size)) {
+    if (info.uses_subgroups &&
+        !IsSupportedSubgroupSize(limits_.subgroup_size)) {
       throw Exception(
           "Device cannot provide a supported default subgroup "
           "size (got " +

@@ -25,8 +25,10 @@
 // (16 bytes).
 // Grid: ceil(NB / (128/SG)), local_size_x = 128.
 #version 450
+#ifndef NO_SUBGROUPS
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 #include "lc0_common.glsl"
 
 layout(local_size_x = 128) in;
@@ -48,12 +50,15 @@ layout(std430, set = 0, binding = 7) writeonly buffer MLH { float mlh_el[]; };
 
 void main() {
   if (pc.NB == 0u || pc.KV == 0u) return;
-  const uint SG = gl_SubgroupSize;
-  const uint lane = gl_SubgroupInvocationID;
-  const uint sg = gl_SubgroupID;
+  const uint SG = LC0_SG_SIZE;
+  const uint lane = LC0_SG_LANE;
+  const uint sg = LC0_SG_ID;
   const uint nsub = gl_WorkGroupSize.x / SG;
   const uint n = gl_WorkGroupID.x * nsub + sg;
-  if (n >= pc.NB) return;  // subgroup-uniform; no barriers follow
+  const bool active_row = n < pc.NB;
+#ifndef NO_SUBGROUPS
+  if (!active_row) return;  // subgroup-uniform; no barriers follow
+#endif
 
   const bool classical_val = (pc.WDL_SOFTMAX & 2u) != 0u;
   const bool do_wdl_softmax = (pc.WDL_SOFTMAX & 1u) != 0u;
@@ -62,59 +67,63 @@ void main() {
   float pd = 0.0f;
   float pl = 0.0f;
   const uint kwv = pc.KV;
-  if (classical_val) {
-    for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
-      const uint b = n * kwv + cv * 8u;
-      const uint wb = cv * 8u;
-      const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
-      const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
-      const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
-      const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
-      pw += dot(h0, ww) + dot(h1, ww1);
-    }
-  } else {
-    for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
-      const uint b = n * kwv + cv * 8u;
-      const uint wb = cv * 8u;
-      const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
-      const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
-      const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
-      const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
-      const vec4 wd = vec4(wv_el[kwv + wb + 0u], wv_el[kwv + wb + 1u], wv_el[kwv + wb + 2u], wv_el[kwv + wb + 3u]);
-      const vec4 wd1 = vec4(wv_el[kwv + wb + 4u], wv_el[kwv + wb + 5u], wv_el[kwv + wb + 6u], wv_el[kwv + wb + 7u]);
-      const vec4 wl = vec4(wv_el[2u * kwv + wb + 0u], wv_el[2u * kwv + wb + 1u], wv_el[2u * kwv + wb + 2u], wv_el[2u * kwv + wb + 3u]);
-      const vec4 wl1 = vec4(wv_el[2u * kwv + wb + 4u], wv_el[2u * kwv + wb + 5u], wv_el[2u * kwv + wb + 6u], wv_el[2u * kwv + wb + 7u]);
-      pw += dot(h0, ww) + dot(h1, ww1);
-      pd += dot(h0, wd) + dot(h1, wd1);
-      pl += dot(h0, wl) + dot(h1, wl1);
+  if (active_row) {
+    if (classical_val) {
+      for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
+        const uint b = n * kwv + cv * 8u;
+        const uint wb = cv * 8u;
+        const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
+        const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
+        const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
+        const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
+        pw += dot(h0, ww) + dot(h1, ww1);
+      }
+    } else {
+      for (uint cv = lane; cv < (pc.KV >> 3u); cv += SG) {
+        const uint b = n * kwv + cv * 8u;
+        const uint wb = cv * 8u;
+        const vec4 h0 = vec4(hv_el[b + 0u], hv_el[b + 1u], hv_el[b + 2u], hv_el[b + 3u]);
+        const vec4 h1 = vec4(hv_el[b + 4u], hv_el[b + 5u], hv_el[b + 6u], hv_el[b + 7u]);
+        const vec4 ww = vec4(wv_el[wb + 0u], wv_el[wb + 1u], wv_el[wb + 2u], wv_el[wb + 3u]);
+        const vec4 ww1 = vec4(wv_el[wb + 4u], wv_el[wb + 5u], wv_el[wb + 6u], wv_el[wb + 7u]);
+        const vec4 wd = vec4(wv_el[kwv + wb + 0u], wv_el[kwv + wb + 1u], wv_el[kwv + wb + 2u], wv_el[kwv + wb + 3u]);
+        const vec4 wd1 = vec4(wv_el[kwv + wb + 4u], wv_el[kwv + wb + 5u], wv_el[kwv + wb + 6u], wv_el[kwv + wb + 7u]);
+        const vec4 wl = vec4(wv_el[2u * kwv + wb + 0u], wv_el[2u * kwv + wb + 1u], wv_el[2u * kwv + wb + 2u], wv_el[2u * kwv + wb + 3u]);
+        const vec4 wl1 = vec4(wv_el[2u * kwv + wb + 4u], wv_el[2u * kwv + wb + 5u], wv_el[2u * kwv + wb + 6u], wv_el[2u * kwv + wb + 7u]);
+        pw += dot(h0, ww) + dot(h1, ww1);
+        pd += dot(h0, wd) + dot(h1, wd1);
+        pl += dot(h0, wl) + dot(h1, wl1);
+      }
     }
   }
 
   float mv = 0.0f;
   if (pc.KM != 0u) {
     float pm = 0.0f;
-    const uint kwm = pc.KM;
-    for (uint cv = lane; cv < (pc.KM >> 3u); cv += SG) {
-      const uint b = n * kwm + cv * 8u;
-      const uint wb = cv * 8u;
-      const vec4 m0 = vec4(hm_el[b + 0u], hm_el[b + 1u], hm_el[b + 2u], hm_el[b + 3u]);
-      const vec4 m1 = vec4(hm_el[b + 4u], hm_el[b + 5u], hm_el[b + 6u], hm_el[b + 7u]);
-      const vec4 wm = vec4(wm_el[wb + 0u], wm_el[wb + 1u], wm_el[wb + 2u], wm_el[wb + 3u]);
-      const vec4 wm1 = vec4(wm_el[wb + 4u], wm_el[wb + 5u], wm_el[wb + 6u], wm_el[wb + 7u]);
-      pm += dot(m0, wm) + dot(m1, wm1);
+    if (active_row) {
+      const uint kwm = pc.KM;
+      for (uint cv = lane; cv < (pc.KM >> 3u); cv += SG) {
+        const uint b = n * kwm + cv * 8u;
+        const uint wb = cv * 8u;
+        const vec4 m0 = vec4(hm_el[b + 0u], hm_el[b + 1u], hm_el[b + 2u], hm_el[b + 3u]);
+        const vec4 m1 = vec4(hm_el[b + 4u], hm_el[b + 5u], hm_el[b + 6u], hm_el[b + 7u]);
+        const vec4 wm = vec4(wm_el[wb + 0u], wm_el[wb + 1u], wm_el[wb + 2u], wm_el[wb + 3u]);
+        const vec4 wm1 = vec4(wm_el[wb + 4u], wm_el[wb + 5u], wm_el[wb + 6u], wm_el[wb + 7u]);
+        pm += dot(m0, wm) + dot(m1, wm1);
+      }
     }
-    mv = subgroupAdd(pm) + bm_el[0];
+    mv = lc0_subgroup_add(pm) + bm_el[0];
   }
 
-  const float w = subgroupAdd(pw) + bv_el[0];
+  const float w = lc0_subgroup_add(pw) + bv_el[0];
   float d = 0.0f;
   float l = 0.0f;
   if (!classical_val) {
-    d = subgroupAdd(pd) + bv_el[1];
-    l = subgroupAdd(pl) + bv_el[2];
+    d = lc0_subgroup_add(pd) + bv_el[1];
+    l = lc0_subgroup_add(pl) + bv_el[2];
   }
 
-  if (lane == 0u) {
+  if (active_row && lane == 0u) {
     if (classical_val) {
       wdl_el[n] = tanh(w);
     } else if (do_wdl_softmax) {

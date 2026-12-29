@@ -93,4 +93,60 @@ uint packHalf2x16Clamped(vec2 v) {
   return packHalf2x16(v);
 }
 
+#ifdef NO_SUBGROUPS
+// Emulate a 16-lane subgroup reduction in workgroup shared memory for Vulkan
+// 1.1 devices without VK_SUBGROUP_FEATURE_ARITHMETIC_BIT or with subgroupSize
+// < 8 (e.g. ARM Mali-G71 Bifrost SG=4). Assumes local_size_x == 128 (8 virtual
+// groups of 16 lanes). Every invocation in the workgroup must reach each
+// reduction call uniformly.
+#define LC0_SG_SIZE 16u
+#define LC0_SG_LANE (gl_LocalInvocationIndex & 15u)
+#define LC0_SG_ID (gl_LocalInvocationIndex >> 4u)
+shared float lc0_sg_red[128];
+
+float lc0_subgroup_add(float val) {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint lane = tid & 15u;
+  const uint base = tid & ~15u;
+  lc0_sg_red[tid] = val;
+  barrier();
+  if (lane < 8u) lc0_sg_red[tid] += lc0_sg_red[tid + 8u];
+  barrier();
+  if (lane < 4u) lc0_sg_red[tid] += lc0_sg_red[tid + 4u];
+  barrier();
+  if (lane < 2u) lc0_sg_red[tid] += lc0_sg_red[tid + 2u];
+  barrier();
+  if (lane == 0u) lc0_sg_red[base] += lc0_sg_red[base + 1u];
+  barrier();
+  const float result = lc0_sg_red[base];
+  barrier();
+  return result;
+}
+
+float lc0_subgroup_max(float val) {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint lane = tid & 15u;
+  const uint base = tid & ~15u;
+  lc0_sg_red[tid] = val;
+  barrier();
+  if (lane < 8u) lc0_sg_red[tid] = max(lc0_sg_red[tid], lc0_sg_red[tid + 8u]);
+  barrier();
+  if (lane < 4u) lc0_sg_red[tid] = max(lc0_sg_red[tid], lc0_sg_red[tid + 4u]);
+  barrier();
+  if (lane < 2u) lc0_sg_red[tid] = max(lc0_sg_red[tid], lc0_sg_red[tid + 2u]);
+  barrier();
+  if (lane == 0u) lc0_sg_red[base] = max(lc0_sg_red[base], lc0_sg_red[base + 1u]);
+  barrier();
+  const float result = lc0_sg_red[base];
+  barrier();
+  return result;
+}
+#else
+#define LC0_SG_SIZE gl_SubgroupSize
+#define LC0_SG_LANE gl_SubgroupInvocationID
+#define LC0_SG_ID gl_SubgroupID
+#define lc0_subgroup_add(v) subgroupAdd(v)
+#define lc0_subgroup_max(v) subgroupMax(v)
+#endif
+
 #endif

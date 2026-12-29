@@ -40,8 +40,10 @@
 // Build: glslc --target-env=vulkan1.3 -O -I . -o built/attn_qk_softmax.spv
 //          attn_qk_softmax.comp
 #version 450
+#ifndef NO_SUBGROUPS
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 #include "lc0_common.glsl"
 
 #ifndef MAXD
@@ -73,14 +75,14 @@ float safe_logit(float x) {
 }
 
 void main() {
-  const uint SG = gl_SubgroupSize;
+  const uint SG = LC0_SG_SIZE;
   // All invocations in a workgroup have the same subgroup size, so this
   // early return is workgroup-uniform and safe before the barrier.
   if (!((SG == 8u) || (SG == 16u) || (SG == 32u))) return;
   const uint D = pc.D;
   if (D == 0u || (D & 7u) != 0u) return;  // uniform guard
-  const uint lane = gl_SubgroupInvocationID;
-  const uint sg = gl_SubgroupID;
+  const uint lane = LC0_SG_LANE;
+  const uint sg = LC0_SG_ID;
   const uint nsub = gl_WorkGroupSize.x / SG;
   const uint bhn = gl_WorkGroupID.x;
   const bool live = bhn < pc.NB * pc.H;
@@ -139,32 +141,42 @@ void main() {
     barrier();                                    // safe to overwrite K chunk
   }
 
-  if (!live || s >= 64u) return;                 // after final barrier
+  const bool active_row = live && s < 64u;
+#ifndef NO_SUBGROUPS
+  if (!active_row) return;  // after final barrier
+#endif
 
   float mx = -1.0e38f;
-  for (uint i = 0u; i < 2u * npairs; ++i) {
-    float a = sc[i] * pc.SCALE;
-    if ((pc.FLAGS & 1u) != 0u) {
-      const uint kk = i >> 1u;
-      const uint j = (kk * SG + lane) * 2u + (i & 1u);
-      const uint b = (bhn * 64u + s) * 32u + (j >> 1u);
-      const vec2 bv = unpackHalf2x16(bias_el[b]);
-      a += ((j & 1u) != 0u) ? bv.y : bv.x;
+  if (active_row) {
+    for (uint i = 0u; i < 2u * npairs; ++i) {
+      float a = sc[i] * pc.SCALE;
+      if ((pc.FLAGS & 1u) != 0u) {
+        const uint kk = i >> 1u;
+        const uint j = (kk * SG + lane) * 2u + (i & 1u);
+        const uint b = (bhn * 64u + s) * 32u + (j >> 1u);
+        const vec2 bv = unpackHalf2x16(bias_el[b]);
+        a += ((j & 1u) != 0u) ? bv.y : bv.x;
+      }
+      a = safe_logit(a);
+      sc[i] = a;
+      mx = max(mx, a);
     }
-    a = safe_logit(a);
-    sc[i] = a;
-    mx = max(mx, a);
   }
-  mx = subgroupMax(mx);
+  mx = lc0_subgroup_max(mx);
   float sum = 0.0f;
-  for (uint i = 0u; i < 2u * npairs; ++i) {
-    sc[i] = exp(sc[i] - mx);
-    sum += sc[i];
+  if (active_row) {
+    for (uint i = 0u; i < 2u * npairs; ++i) {
+      sc[i] = exp(sc[i] - mx);
+      sum += sc[i];
+    }
   }
-  sum = 1.0f / subgroupAdd(sum);
-  for (uint kk = 0u; kk < npairs; ++kk) {
-    const uint j0 = (kk * SG + lane) * 2u;
-    p_el[(bhn * 64u + s) * 32u + (j0 >> 1)] =
-        packHalf2x16Clamped(vec2(sc[2u * kk] * sum, sc[2u * kk + 1u] * sum));
+  const float total = lc0_subgroup_add(sum);
+  if (active_row) {
+    const float inv_sum = 1.0f / total;
+    for (uint kk = 0u; kk < npairs; ++kk) {
+      const uint j0 = (kk * SG + lane) * 2u;
+      p_el[(bhn * 64u + s) * 32u + (j0 >> 1)] = packHalf2x16Clamped(
+          vec2(sc[2u * kk] * inv_sum, sc[2u * kk + 1u] * inv_sum));
+    }
   }
 }

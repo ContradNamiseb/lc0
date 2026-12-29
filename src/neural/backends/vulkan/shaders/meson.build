@@ -25,7 +25,7 @@ glslc = find_program('glslc', 'glslc.exe', required: true)
 spv_header_script = meson.project_source_root() / 'scripts' / 'spv_header.py'
 
 glslc_common = [
-  '--target-env=vulkan1.3', '-O', '-fshader-stage=compute',
+  '--target-env=vulkan1.1', '-O', '-fshader-stage=compute',
   '-I', meson.current_source_dir(),
 ]
 
@@ -87,6 +87,12 @@ vulkan_shaders = [
   ['attn_fused_f32', 'attn_fused_f32', ['-DD=32'], 'kAttnFusedF32Spv'],
   ['layernorm_f32_fast', 'layernorm_f32_fast', [], 'kLayernormF32FastSpv'],
   ['policy_attn_qk_f32_fast', 'policy_attn_qk_f32_fast', [], 'kPolicyAttnQkF32FastSpv'],
+  ['heads_wdl_mlh_nosg', 'heads_wdl_mlh', ['-DNO_SUBGROUPS=1'], 'kHeadsWdlMlhNoSgSpv'],
+  ['heads_wdl_mlh_f32_nosg', 'heads_wdl_mlh_f32', ['-DNO_SUBGROUPS=1'], 'kHeadsWdlMlhF32NoSgSpv'],
+  ['layernorm_nosg', 'layernorm', ['-DNO_SUBGROUPS=1'], 'kLayernormNoSgSpv'],
+  ['layernorm_f32_nosg', 'layernorm_f32', ['-DNO_SUBGROUPS=1'], 'kLayernormF32NoSgSpv'],
+  ['attn_qk_softmax_nosg', 'attn_qk_softmax', ['-DNO_SUBGROUPS=1'], 'kAttnQkSoftmaxNoSgSpv'],
+  ['attn_qk_softmax_f32_nosg', 'attn_qk_softmax_f32', ['-DNO_SUBGROUPS=1'], 'kAttnQkSoftmaxF32NoSgSpv'],
 ]
 
 foreach shader : vulkan_shaders
