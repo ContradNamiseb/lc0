@@ -60,11 +60,16 @@ class VulkanNetwork final : public Network {
   const NetworkCapabilities& GetCapabilities() const override {
     return capabilities_;
   }
+  // Diagnostic/test-only helper used by vk_attention_body_test.cc
+  // (MemoryBudgetAtBatch256) to verify VRAM footprint.
   VulkanMemoryBudget GetMemoryBudget() const;
   std::unique_ptr<NetworkComputation> NewComputation() override;
   bool IsCpu() const override { return false; }
   int GetMiniBatchSize() const override { return opt_batch_size_; }
   int GetThreads() const override { return 2; }
+  // lczero::Network interface override (matching CUDA/ONNX/XLA); currently
+  // exercised by vk_conv_test.cc, vk_conv_attn_test.cc, and
+  // vk_attention_body_test.cc.
   int GetPreferredBatchStep() const override;
   uint32_t SubgroupSize() const { return subgroup_size_; }
 

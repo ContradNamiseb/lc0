@@ -1260,6 +1260,8 @@ VulkanNetwork<DataType>::~VulkanNetwork() {
   }
 }
 
+// Diagnostic/test-only helper used by vk_attention_body_test.cc
+// (MemoryBudgetAtBatch256) to verify VRAM footprint.
 template <typename DataType>
 VulkanMemoryBudget VulkanNetwork<DataType>::GetMemoryBudget() const {
   const IoArenaPlan io_plan =
@@ -1272,6 +1274,9 @@ VulkanMemoryBudget VulkanNetwork<DataType>::GetMemoryBudget() const {
   return budget;
 }
 
+// lczero::Network interface override (matching CUDA/ONNX/XLA); currently
+// exercised by vk_conv_test.cc, vk_conv_attn_test.cc, and
+// vk_attention_body_test.cc.
 template <typename DataType>
 int VulkanNetwork<DataType>::GetPreferredBatchStep() const {
   if (opt_batch_size_ < 7) return 1;
