@@ -1274,6 +1274,18 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib, dependencies: gtest),
     args: '--gtest_output=xml:instamove_test.xml', timeout: 90)
 
+  test('ClassicCheckBoostingTest',
+    executable('classic_check_boosting_test',
+               'src/search/classic/check_boosting_test.cc',
+               'src/search/classic/params.cc',
+               'src/search/classic/search.cc',
+               'src/search/classic/stoppers/stoppers.cc',
+               'src/search/classic/stoppers/timemgr.cc',
+               'src/utils/histogram.cc',
+               pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: gtest),
+    args: '--gtest_output=xml:classic_check_boosting_test.xml', timeout: 90)
+
   if get_option('build_backends') and get_option('vulkan')
     vk_common_test_deps = [gtest, vulkan_header_dep]
     if host_machine.system() != 'windows'

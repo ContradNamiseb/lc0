@@ -154,8 +154,10 @@ class Move {
     return Move((from.as_idx() << 6) | to.as_idx() | kEnPassant);
   }
 
-  bool operator==(const Move& other) const = default;
-  bool operator!=(const Move& other) const = default;
+  bool operator==(const Move& other) const {
+    return (data_ & ~kCheckMask) == (other.data_ & ~kCheckMask);
+  }
+  bool operator!=(const Move& other) const { return !(*this == other); }
 
   // Mirrors the ranks of the move.
   void Flip() { data_ ^= kFlipMask; }
@@ -169,10 +171,15 @@ class Move {
   }
   bool is_castling() const { return (data_ & kSpecialMask) == kCastling; }
   bool is_en_passant() const { return (data_ & kSpecialMask) == kEnPassant; }
+  bool is_check() const { return (data_ & kCheckMask) != 0; }
+  void SetCheck(bool is_check) {
+    data_ = (data_ & ~kCheckMask) |
+            (is_check ? static_cast<uint16_t>(kCheckMask) : uint16_t{0});
+  }
   // TODO remove this once UciReponder starts using std::optional for ponder.
-  bool is_null() const { return data_ == 0; }
+  bool is_null() const { return (data_ & ~kCheckMask) == 0; }
 
-  uint16_t raw_data() const { return data_; }
+  uint16_t raw_data() const { return data_ & ~kCheckMask; }
 
  private:
   explicit constexpr Move(uint16_t data) : data_(data) {}
@@ -183,7 +190,7 @@ class Move {
   // - bits  12-13: if is_promotion:  promotion piece type
   //                if !is_promotion: SpecialMove
   // - bit   14:   is_promotion flag
-  // - bit   15:   reserved (potentially for side-to-move)
+  // - bit   15:   gives-check flag
   // Castling is always encoded as a "king takes rook" move.
   uint16_t data_ = 0;
 
@@ -196,6 +203,7 @@ class Move {
     kEnPassant   = 0b0010000000000000,
     kPromotion   = 0b0100000000000000,
     kPieceMask   = 0b0011000000000000,
+    kCheckMask   = 0b1000000000000000,
     // If/when we have side-to-move bit, also flip it here.
     kFlipMask    = 0b0000111000111000,
     // clang-format on

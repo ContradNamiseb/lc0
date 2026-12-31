@@ -305,13 +305,16 @@ class SearchParams : public BaseSearchParams {
     return options_.Get<int>(kMaxPrefetchBatchId);
   }
   int GetSolidTreeThreshold() const { return kSolidTreeThreshold; }
+  bool GetUseCheckBoosting() const { return kUseCheckBoosting; }
 
   // Search parameter IDs.
   static const OptionId kMaxPrefetchBatchId;
   static const OptionId kSolidTreeThresholdId;
+  static const OptionId kUseCheckBoostingId;
 
  private:
   const int kSolidTreeThreshold;
+  const bool kUseCheckBoosting;
 };
 }  // namespace classic
 }  // namespace lczero

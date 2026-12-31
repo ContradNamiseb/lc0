@@ -2328,6 +2328,43 @@ TEST(ChessBoard, MultiCheckDefensiveHandling) {
   }
 }
 
+TEST(ChessBoard, GivesCheckAndMoveCheckBit) {
+  // Direct check, discovered check, promotion check, and non-check moves.
+  ChessBoard board;
+  board.SetFromFen("4k3/1P6/8/8/8/8/4B3/4R2K w - - 0 1");
+  const MoveList moves = board.GenerateLegalMoves();
+  auto find_move = [&](std::string_view uci) -> Move {
+    const Move target = board.ParseMove(uci);
+    for (const Move& m : moves) {
+      if (m == target) return m;
+    }
+    return Move();
+  };
+
+  // Discovered check by moving bishop off e-file: Be2-b5+ (also direct), Be2-f3+ (discovered).
+  const Move discovered = find_move("e2f3");
+  ASSERT_FALSE(discovered.is_null());
+  EXPECT_TRUE(discovered.is_check());
+  EXPECT_EQ(discovered, board.ParseMove("e2f3"));
+  EXPECT_EQ(discovered.raw_data(), board.ParseMove("e2f3").raw_data());
+
+  // Promotion checks: b7b8q+ and b7b8r+ give check; b7b8b and b7b8n do not.
+  EXPECT_TRUE(find_move("b7b8q").is_check());
+  EXPECT_TRUE(find_move("b7b8r").is_check());
+  EXPECT_FALSE(find_move("b7b8b").is_check());
+  EXPECT_FALSE(find_move("b7b8n").is_check());
+
+  // Non-checking king move: Kh1-g1.
+  const Move quiet = find_move("h1g1");
+  ASSERT_FALSE(quiet.is_null());
+  EXPECT_FALSE(quiet.is_check());
+
+  // Flip preserves the check bit.
+  Move flipped = discovered;
+  flipped.Flip();
+  EXPECT_TRUE(flipped.is_check());
+}
+
 }  // namespace lczero
 
 int main(int argc, char** argv) {

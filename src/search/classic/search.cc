@@ -476,10 +476,12 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
   }
   std::sort(edges.begin(), edges.end());
 
+  const bool use_check_boosting = params_.GetUseCheckBoosting();
   auto print = [](auto* oss, auto pre, auto v, auto post, auto w, int p = 0) {
     *oss << pre << std::setw(w) << std::setprecision(p) << v << post;
   };
-  auto print_head = [&](auto* oss, auto label, int i, auto n, auto f, auto p) {
+  auto print_head = [&](auto* oss, auto label, int i, auto n, auto f, auto p,
+                        auto c) {
     *oss << std::fixed;
     print(oss, "", label, " ", 5);
     print(oss, "(", i, ") ", 4);
@@ -487,6 +489,9 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
     print(oss, "N: ", n, " ", 7);
     print(oss, "(+", f, ") ", 2);
     print(oss, "(P: ", p * 100, "%) ", 5, p >= 0.99995f ? 1 : 2);
+    if (use_check_boosting) {
+      print(oss, "C: ", c, " ", 4);
+    }
   };
   auto print_stats = [&](auto* oss, const auto* n) {
     const auto sign = n == node ? -1 : 1;
@@ -506,6 +511,9 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
       print(oss, "(WL: ", wl, ") ", 8, 5);
       print(oss, "(D: ", d, ") ", 5, 3);
       print(oss, "(M: ", n->GetM(), ") ", 4, 1);
+      if (use_check_boosting) {
+        print(oss, "(Check: ", n->GetCheck(), ") ", 3, 5);
+      }
       print(oss, "(Q: ", wl + draw_score * d, ") ", 8, 5);
     } else {
       *oss << "(WL:  -.-----) (D: -.---) (M:  -.-) ";
@@ -555,7 +563,7 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
     // TODO: should this be displaying transformed index?
     print_head(&oss, edge.GetMove(is_black_to_move).ToString(true),
                MoveToNNIndex(edge.GetMove(), 0), edge.GetN(),
-               edge.GetNInFlight(), edge.GetP());
+               edge.GetNInFlight(), edge.GetP(), edge.GetCheck());
     print_stats(&oss, edge.node());
     print(&oss, "(U: ", edge.GetU(U_coeff), ") ", 6, 5);
     print(&oss, "(S: ", Q + edge.GetU(U_coeff) + M, ") ", 8, 5);
@@ -566,7 +574,7 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
   // Include stats about the node in similar format to its children above.
   std::ostringstream oss;
   print_head(&oss, "node ", node->GetNumEdges(), node->GetN(),
-             node->GetNInFlight(), node->GetVisitedPolicy());
+             node->GetNInFlight(), node->GetVisitedPolicy(), node->GetCheck());
   print_stats(&oss, node);
   print_tail(&oss, node);
   infos.emplace_back(oss.str());
@@ -1589,6 +1597,7 @@ void SearchWorker::PickNodesToExtendTask(
   // These 2 are 'filled pre-emptively'.
   std::array<float, 256> current_pol;
   std::array<float, 256> current_util;
+  std::array<bool, 256> visited;
 
   // These 3 are 'filled on demand'.
   std::array<float, 256> current_score;
@@ -1678,6 +1687,7 @@ void SearchWorker::PickNodesToExtendTask(
       // Which we are putting off until after policy is copied so we can create
       // visited policy without having to cache it in the node (allowing the
       // node to stay at 64 bytes).
+      const bool use_check_boosting = params_.GetUseCheckBoosting();
       int max_needed = node->GetNumEdges();
       if (!is_root_node || root_move_filter.empty()) {
         max_needed = std::min(max_needed, node->GetNStarted() + cur_limit + 2);
@@ -1685,6 +1695,9 @@ void SearchWorker::PickNodesToExtendTask(
       node->CopyPolicy(max_needed, current_pol.data());
       for (int i = 0; i < max_needed; i++) {
         current_util[i] = std::numeric_limits<float>::lowest();
+      }
+      if (use_check_boosting) {
+        std::fill_n(visited.begin(), max_needed, false);
       }
       // Root depth is 1 here, while for GetDrawScore() it's 0-based, that's why
       // the weirdness.
@@ -1698,9 +1711,14 @@ void SearchWorker::PickNodesToExtendTask(
         visited_pol += node->GetEdgeToNode(child)->GetP();
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        if (use_check_boosting) {
+          visited[index] = true;
+        }
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      const float parent_q =
+          use_check_boosting ? -node->GetQ(-draw_score) : 0.0f;
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();
@@ -1732,6 +1750,26 @@ void SearchWorker::PickNodesToExtendTask(
           int nstarted = current_nstarted[idx];
           const float util = current_util[idx];
           if (idx > cache_filled_idx) {
+            if (use_check_boosting) {
+              if (!visited[idx] && cur_iters[idx].GetCheck()) {
+                const float raw_policy = current_pol[idx];
+                current_pol[idx] =
+                    std::min(raw_policy * 1.5f, raw_policy + 0.05f);
+              } else if (visited[idx] && nstarted < 32) {
+                const bool has_tactic = cur_iters[idx].HasCheckTactic();
+                bool is_safe_visited_check = false;
+                if (!has_tactic && cur_iters[idx].GetCheck()) {
+                  const float child_q = cur_iters[idx].GetQ(fpu, draw_score);
+                  is_safe_visited_check =
+                      (child_q > parent_q + 0.05f && child_q > -0.10f);
+                }
+                if (has_tactic || is_safe_visited_check) {
+                  const float raw_policy = current_pol[idx];
+                  current_pol[idx] =
+                      std::min(raw_policy * 1.25f, raw_policy + 0.03f);
+                }
+              }
+            }
             current_score[idx] =
                 current_pol[idx] * puct_mult / (1 + nstarted) + util;
             cache_filled_idx++;
@@ -2228,6 +2266,8 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float m_delta = 0.0f;
   uint32_t solid_threshold =
       static_cast<uint32_t>(params_.GetSolidTreeThreshold());
+  const bool use_check_boosting = params_.GetUseCheckBoosting();
+  int check_tactic_plies_remaining = 0;
   for (Node *n = node, *p; n != search_->root_node_->GetParent(); n = p) {
     p = n->GetParent();
 
@@ -2253,6 +2293,16 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
     // Nothing left to do without ancestors to update.
     if (!p) break;
+
+    if (use_check_boosting) {
+      if (n->GetCheck() && p->GetN() > 0 && v > -p->GetWL() + 0.10f) {
+        check_tactic_plies_remaining = 2;
+      }
+      if (check_tactic_plies_remaining > 0 && !p->IsTerminal()) {
+        p->SetHasCheckTactic(true);
+        --check_tactic_plies_remaining;
+      }
+    }
 
     bool old_update_parent_bounds = update_parent_bounds;
     // If parent already is terminal further adjustment is not required.

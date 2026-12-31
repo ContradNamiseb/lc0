@@ -539,6 +539,9 @@ const OptionId SearchParams::kSolidTreeThresholdId{
     "solid-tree-threshold", "SolidTreeThreshold",
     "Only nodes with at least this number of visits will be considered for "
     "solidification for improved cache locality."};
+const OptionId SearchParams::kUseCheckBoostingId{
+    "use-check-boosting", "UseCheckBoosting",
+    "Whether to use check boosting."};
 
 void BaseSearchParams::Populate(OptionsParser* options) {
   // Here the uci optimized defaults" are set.
@@ -637,6 +640,7 @@ void SearchParams::Populate(OptionsParser* options) {
   BaseSearchParams::Populate(options);
   options->Add<IntOption>(kMaxPrefetchBatchId, 0, 1024) = DEFAULT_MAX_PREFETCH;
   options->Add<IntOption>(kSolidTreeThresholdId, 1, 2000000000) = 100;
+  options->Add<BoolOption>(kUseCheckBoostingId) = false;
 }
 
 BaseSearchParams::BaseSearchParams(const OptionsDict& options)
@@ -729,6 +733,7 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
 
 SearchParams::SearchParams(const OptionsDict& options)
     : BaseSearchParams(options),
-      kSolidTreeThreshold(options.Get<int>(kSolidTreeThresholdId)) {}
+      kSolidTreeThreshold(options.Get<int>(kSolidTreeThresholdId)),
+      kUseCheckBoosting(options.Get<bool>(kUseCheckBoostingId)) {}
 }  // namespace classic
 }  // namespace lczero

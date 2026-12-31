@@ -95,6 +95,7 @@ class Edge {
   // (but can be changed by adding Dirichlet noise). Must be in [0,1].
   float GetP() const;
   void SetP(float val);
+  bool GetCheck() const { return move_.is_check(); }
 
   // Debug information about the edge.
   std::string DebugString() const;
@@ -138,7 +139,8 @@ class Node {
         terminal_type_(Terminal::NonTerminal),
         lower_bound_(GameResult::BLACK_WON),
         upper_bound_(GameResult::WHITE_WON),
-        solid_children_(false) {}
+        solid_children_(false),
+        has_check_tactic_(false) {}
 
   // We have a custom destructor, but its behavior does not need to be emulated
   // during move operations so default is fine.
@@ -171,6 +173,13 @@ class Node {
   float GetWL() const { return wl_; }
   float GetD() const { return d_; }
   float GetM() const { return m_; }
+  bool GetCheck() const {
+    return (parent_ && parent_->edges_)
+               ? parent_->GetEdgeToNode(this)->GetCheck()
+               : false;
+  }
+  bool HasCheckTactic() const { return has_check_tactic_; }
+  void SetHasCheckTactic(bool has_tactic) { has_check_tactic_ = has_tactic; }
 
   // Returns whether the node is known to be draw/lose/win.
   bool IsTerminal() const { return terminal_type_ != Terminal::NonTerminal; }
@@ -328,6 +337,8 @@ class Node {
   GameResult upper_bound_ : 2;
   // Whether the child_ is actually an array of equal length to edges.
   bool solid_children_ : 1;
+  // Whether a surprise checking tactic was backed up into this subtree.
+  bool has_check_tactic_ : 1;
 
   // TODO(mooskagh) Unfriend NodeTree.
   friend class NodeTree;
@@ -399,6 +410,8 @@ class EdgeAndNode {
 
   // Edge related getters.
   float GetP() const { return edge_->GetP(); }
+  bool GetCheck() const { return edge_ ? edge_->GetCheck() : false; }
+  bool HasCheckTactic() const { return node_ ? node_->HasCheckTactic() : false; }
   Move GetMove(bool flip = false) const {
     return edge_ ? edge_->GetMove(flip) : Move();
   }

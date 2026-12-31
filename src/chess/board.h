@@ -98,6 +98,8 @@ class ChessBoard {
   bool IsUnderAttack(Square square) const;
   // Generates the king attack info used for legal move detection.
   KingAttackInfo GenerateKingAttackInfo() const;
+  // Returns whether a move gives check to the opponent's king.
+  bool GivesCheck(Move move) const;
   // Checks if "our" (white) king is under check.
   bool IsUnderCheck() const { return IsUnderAttack(our_king_); }
 
