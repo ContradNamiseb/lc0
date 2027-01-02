@@ -58,6 +58,11 @@ option('blas',
        value: true,
        description: 'Enable BLAS backend')
 
+option('blas_avx',
+       type: 'boolean',
+       value: true,
+       description: 'Enable standalone handwritten AVX-512/AVX2 FP32 kernels for BLAS backend')
+
 option('ispc',
        type: 'boolean',
        value: true,

@@ -875,6 +875,40 @@ TEST(BlasAvxFp32Test, SelectSimdIsaForCapsAutoAndExplicit) {
   EXPECT_STREQ(SimdIsaName(SimdIsa::kAvx512), "AVX-512");
   EXPECT_STREQ(SimdIsaName(SimdIsa::kAvx2), "AVX2");
   EXPECT_STREQ(SimdIsaName(SimdIsa::kNone), "none");
+
+  EXPECT_STREQ(RuntimeCpuSimdCapsName(both_caps), "AVX-512 + AVX2+FMA");
+  EXPECT_STREQ(RuntimeCpuSimdCapsName(avx2_caps), "AVX2+FMA");
+  EXPECT_STREQ(RuntimeCpuSimdCapsName(none_caps), "none");
+
+  // Fallback helper warns and falls back cleanly instead of throwing on
+  // unavailable explicit AVX tiers.
+  const SimdSelectionResult fallback_to_avx2 =
+      SelectSimdIsaWithFallbackForCaps("avx512", avx2_caps, true, true);
+  EXPECT_EQ(fallback_to_avx2.selected_isa, SimdIsa::kAvx2);
+  EXPECT_NE(fallback_to_avx2.warning.find("not supported by this CPU"),
+            std::string::npos);
+
+  const SimdSelectionResult unbuilt_avx512_fallback =
+      SelectSimdIsaWithFallbackForCaps("avx512", both_caps, false, true);
+  EXPECT_EQ(unbuilt_avx512_fallback.selected_isa, SimdIsa::kAvx2);
+  EXPECT_NE(
+      unbuilt_avx512_fallback.warning.find("not compiled into this binary"),
+      std::string::npos);
+
+  const SimdSelectionResult unbuilt_avx2_fallback =
+      SelectSimdIsaWithFallbackForCaps("avx2", both_caps, false, false);
+  EXPECT_EQ(unbuilt_avx2_fallback.selected_isa, SimdIsa::kNone);
+  EXPECT_NE(unbuilt_avx2_fallback.warning.find("not compiled into this binary"),
+            std::string::npos);
+
+  const SimdSelectionResult unsupported_avx2_fallback =
+      SelectSimdIsaWithFallbackForCaps("avx2", none_caps, false, true);
+  EXPECT_EQ(unsupported_avx2_fallback.selected_isa, SimdIsa::kNone);
+  EXPECT_NE(unsupported_avx2_fallback.warning.find("not supported by this CPU"),
+            std::string::npos);
+
+  EXPECT_THROW(SelectSimdIsaWithFallbackForCaps("sse4", both_caps, true, true),
+               Exception);
 }
 
 // ---- AlignedBuffer tests ----

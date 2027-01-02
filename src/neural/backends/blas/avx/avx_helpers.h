@@ -54,19 +54,43 @@ struct CpuSimdCaps {
   bool avx512 = false;
 };
 
+// Result of resolving a user SIMD request with graceful fallback.
+struct SimdSelectionResult {
+  SimdIsa selected_isa = SimdIsa::kNone;
+  std::string warning;
+};
+
 // Runtime x86-64 ISA detection (CPUID + XGETBV). Safe on all architectures.
+const CpuSimdCaps& GetCpuSimdCaps();
 bool CpuSupportsAvx512Fp32();
 bool CpuSupportsAvx2Fp32();
+
+// Compiled-in standalone FP32 SIMD tier queries and diagnostic formatters.
+bool CompiledAvx512Fp32();
+bool CompiledAvx2Fp32();
+const char* CompiledAvxFp32TiersName();
+const char* RuntimeCpuSimdCapsName(const CpuSimdCaps& cpu_caps);
 
 // Pure helpers used by host detection and unit tests.
 SimdIsa SelectSimdIsaForCaps(const std::string& requested,
                              const CpuSimdCaps& cpu_caps, bool compiled_avx512,
                              bool compiled_avx2);
 
+// Like SelectSimdIsaForCaps, except unavailable explicit "avx512"/"avx2"
+// requests return a fallback tier with a descriptive warning instead of
+// throwing. Unknown option values still throw Exception.
+SimdSelectionResult SelectSimdIsaWithFallbackForCaps(
+    const std::string& requested, const CpuSimdCaps& cpu_caps,
+    bool compiled_avx512, bool compiled_avx2);
+
 // Resolves a user option ("auto", "avx512", "avx2", or "none") to an
 // executable FP32 SIMD ISA, throwing Exception if an explicit ISA is
 // unavailable.
 SimdIsa SelectSimdIsa(const std::string& requested);
+
+// Resolves a user option ("auto", "avx512", "avx2", or "none") with warning
+// and clean fallback when an explicit tier is not built or unsupported.
+SimdSelectionResult SelectSimdIsaWithFallback(const std::string& requested);
 
 const char* SimdIsaName(SimdIsa isa);
 

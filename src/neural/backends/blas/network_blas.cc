@@ -330,9 +330,16 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
                                      kHardMaxBatchSize);
   threads_ = std::max(1, options.GetOrDefault<int>("threads", 1));
   // Keep Eigen purely reference (SimdIsa::kNone) for --backend=check parity.
-  const std::string simd_option = options.GetOrDefault<std::string>(
-      "simd", use_eigen ? "none" : "auto");
-  simd_isa_ = use_eigen ? SimdIsa::kNone : SelectSimdIsa(simd_option);
+  const std::string requested_simd_option =
+      options.GetOrDefault<std::string>("simd", use_eigen ? "none" : "auto");
+  SimdSelectionResult simd_selection;
+  if (!use_eigen) {
+    simd_selection = SelectSimdIsaWithFallback(requested_simd_option);
+    if (!simd_selection.warning.empty()) {
+      CERR << simd_selection.warning;
+    }
+  }
+  simd_isa_ = simd_selection.selected_isa;
   if (!use_eigen && threads_ > 1) {
     thread_pool_ = std::make_unique<BlasThreadPool>(threads_);
   }
@@ -517,16 +524,22 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
          << EIGEN_MAJOR_VERSION << "." << EIGEN_MINOR_VERSION;
     CERR << "Eigen max batch size is " << max_batch_size_ << ".";
   } else {
+    const CpuSimdCaps runtime_cpu_caps = GetCpuSimdCaps();
+    const char* compiled_avx_tiers = CompiledAvxFp32TiersName();
+    const char* runtime_cpu_simd = RuntimeCpuSimdCapsName(runtime_cpu_caps);
+    [[maybe_unused]] const char* blas_vendor = "none";
 #ifdef USE_OPENBLAS
     int num_procs = openblas_get_num_procs();
     openblas_set_num_threads(threads_);
     const char* core_name = openblas_get_corename();
     const char* config = openblas_get_config();
+    blas_vendor = "OpenBLAS";
     CERR << "BLAS vendor: OpenBLAS.";
     CERR << "OpenBLAS [" << config << "].";
     CERR << "OpenBLAS found " << num_procs << " " << core_name << " core(s).";
 #elif defined(USE_MKL)
     mkl_set_num_threads(threads_);
+    blas_vendor = "MKL";
     CERR << "BLAS vendor: MKL.";
     constexpr int len = 256;
     char versionbuf[len];
@@ -537,20 +550,38 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     CERR << "MKL platform: " << version.Platform
          << ", processor: " << version.Processor << ".";
 #elif defined(USE_DNNL)
+    blas_vendor = "DNNL";
     const dnnl_version_t* ver = dnnl_version();
     CERR << "BLAS functions from DNNL version " << ver->major << "."
          << ver->minor << "." << ver->patch;
 #elif defined(USE_ACCELERATE)
+    blas_vendor = "Apple vecLib";
     CERR << "BLAS vendor: Apple vecLib.";
-#endif
-#ifndef USE_BLAS
+#elif defined(USE_BLAS_AVX)
     CERR << "BLAS vendor: Standalone AVX FP32 (handwritten kernels).";
 #endif
-#if defined(USE_BLAS_AVX) || !defined(USE_BLAS)
-    CERR << "BLAS FP32 SIMD ISA: " << SimdIsaName(simd_isa_) << ".";
+    CERR << "BLAS standalone AVX FP32 compiled tiers: " << compiled_avx_tiers
+         << ".";
+    CERR << "BLAS runtime CPU SIMD support: " << runtime_cpu_simd << ".";
+    std::string selected_execution_path;
+    if (simd_isa_ != SimdIsa::kNone) {
+      selected_execution_path = std::string("standalone ") +
+                                SimdIsaName(simd_isa_) +
+                                " FP32 kernels (requested simd=" +
+                                requested_simd_option + ")";
+    } else {
+#ifdef USE_BLAS
+      selected_execution_path = std::string("standard BLAS (") + blas_vendor +
+                                ", requested simd=" + requested_simd_option +
+                                ")";
+#else
+      selected_execution_path = "scalar FP32 fallback (requested simd=" +
+                                requested_simd_option + ")";
 #endif
+    }
+    CERR << "BLAS selected execution path: " << selected_execution_path << ".";
 #if defined(USE_OPENBLAS) || defined(USE_MKL) || defined(USE_DNNL) || \
-    defined(USE_BLAS_AVX) || !defined(USE_BLAS)
+    defined(USE_BLAS_AVX)
     CERR << "BLAS computation threads: " << threads_ << ".";
 #endif
     CERR << "BLAS max batch size is " << max_batch_size_ << ".";

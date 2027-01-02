@@ -123,9 +123,14 @@ CpuSimdCaps DetectCpuSimdCaps() {
   return caps;
 }
 
-const CpuSimdCaps& GetCpuSimdCaps() {
-  static const CpuSimdCaps caps = DetectCpuSimdCaps();
-  return caps;
+std::string DescribeUnavailableReason(bool compiled, bool cpu_supported) {
+  if (!compiled && !cpu_supported) {
+    return "not compiled into this binary and not supported by this CPU";
+  }
+  if (!compiled) {
+    return "not compiled into this binary";
+  }
+  return "not supported by this CPU";
 }
 
 void NchwToNhwcScalar(size_t batch_size, size_t channels, const float* input,
@@ -232,6 +237,11 @@ void WaitForNewGeneration(const std::atomic<uint64_t>& generation,
 
 }  // namespace
 
+const CpuSimdCaps& GetCpuSimdCaps() {
+  static const CpuSimdCaps cpu_caps = DetectCpuSimdCaps();
+  return cpu_caps;
+}
+
 bool CpuSupportsAvx512Fp32() {
 #ifdef LC0_HAS_AVX512_FP32
   return GetCpuSimdCaps().avx512;
@@ -246,6 +256,24 @@ bool CpuSupportsAvx2Fp32() {
 #else
   return false;
 #endif
+}
+
+bool CompiledAvx512Fp32() { return kCompiledAvx512Fp32; }
+
+bool CompiledAvx2Fp32() { return kCompiledAvx2Fp32; }
+
+const char* CompiledAvxFp32TiersName() {
+  if (kCompiledAvx512Fp32 && kCompiledAvx2Fp32) return "AVX-512 + AVX2";
+  if (kCompiledAvx512Fp32) return "AVX-512";
+  if (kCompiledAvx2Fp32) return "AVX2";
+  return "disabled at build time";
+}
+
+const char* RuntimeCpuSimdCapsName(const CpuSimdCaps& cpu_caps) {
+  if (cpu_caps.avx512 && cpu_caps.avx2_fma) return "AVX-512 + AVX2+FMA";
+  if (cpu_caps.avx512) return "AVX-512";
+  if (cpu_caps.avx2_fma) return "AVX2+FMA";
+  return "none";
 }
 
 SimdIsa SelectSimdIsaForCaps(const std::string& requested,
@@ -277,9 +305,50 @@ SimdIsa SelectSimdIsaForCaps(const std::string& requested,
                   "' (expected auto, avx512, avx2, or none).");
 }
 
+SimdSelectionResult SelectSimdIsaWithFallbackForCaps(
+    const std::string& requested, const CpuSimdCaps& cpu_caps,
+    bool compiled_avx512, bool compiled_avx2) {
+  const bool can_avx512 = compiled_avx512 && cpu_caps.avx512;
+  const bool can_avx2 = compiled_avx2 && cpu_caps.avx2_fma;
+  if (requested.empty() || requested == "auto") {
+    const SimdIsa selected_isa =
+        can_avx512 ? SimdIsa::kAvx512
+                   : (can_avx2 ? SimdIsa::kAvx2 : SimdIsa::kNone);
+    return {selected_isa, ""};
+  }
+  if (requested == "none" || requested == "off" || requested == "false") {
+    return {SimdIsa::kNone, ""};
+  }
+  if (requested == "avx512") {
+    if (can_avx512) return {SimdIsa::kAvx512, ""};
+    const SimdIsa fallback_isa = can_avx2 ? SimdIsa::kAvx2 : SimdIsa::kNone;
+    const char* fallback_name = fallback_isa == SimdIsa::kNone
+                                    ? "standard BLAS/Eigen/scalar fallback"
+                                    : SimdIsaName(fallback_isa);
+    return {fallback_isa,
+            "Warning: simd=avx512 requested, but AVX-512 FP32 kernels are " +
+                DescribeUnavailableReason(compiled_avx512, cpu_caps.avx512) +
+                "; falling back to " + fallback_name + "."};
+  }
+  if (requested == "avx2") {
+    if (can_avx2) return {SimdIsa::kAvx2, ""};
+    return {SimdIsa::kNone,
+            "Warning: simd=avx2 requested, but AVX2+FMA FP32 kernels are " +
+                DescribeUnavailableReason(compiled_avx2, cpu_caps.avx2_fma) +
+                "; falling back to standard BLAS/Eigen/scalar fallback."};
+  }
+  throw Exception("Unknown simd option '" + requested +
+                  "' (expected auto, avx512, avx2, or none).");
+}
+
 SimdIsa SelectSimdIsa(const std::string& requested) {
   return SelectSimdIsaForCaps(requested, GetCpuSimdCaps(), kCompiledAvx512Fp32,
                               kCompiledAvx2Fp32);
+}
+
+SimdSelectionResult SelectSimdIsaWithFallback(const std::string& requested) {
+  return SelectSimdIsaWithFallbackForCaps(
+      requested, GetCpuSimdCaps(), kCompiledAvx512Fp32, kCompiledAvx2Fp32);
 }
 
 const char* SimdIsaName(SimdIsa isa) {

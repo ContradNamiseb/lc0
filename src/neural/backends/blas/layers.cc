@@ -55,15 +55,18 @@ using ConstEigenStridedMatrixMap =
                Eigen::OuterStride<>>;
 
 inline bool UseCustomFp32Gemm(SimdIsa simd_isa) {
-#ifdef USE_BLAS
+#if defined(USE_BLAS) && defined(USE_BLAS_AVX)
   return simd_isa != SimdIsa::kNone;
+#elif defined(USE_BLAS)
+  (void)simd_isa;
+  return false;
 #else
   (void)simd_isa;
   return true;
 #endif
 }
 
-#ifndef USE_BLAS
+#if !defined(USE_BLAS) && defined(USE_BLAS_AVX)
 void RunStridedMhaQk(size_t batch_size, size_t heads, size_t head_dim,
                      size_t d_model, float scaling, bool has_smolgen,
                      const float* q_all, const float* k_all, float* qk_all,
@@ -134,7 +137,7 @@ void RunStridedMhaAttnV(size_t batch_size, size_t heads, size_t head_dim,
     run_heads(0, total_heads, 0);
   }
 }
-#endif  // !USE_BLAS
+#endif  // !USE_BLAS && USE_BLAS_AVX
 
 void RunPrepAttentionInputPeMap(size_t batch_size, size_t input_channels,
                                 size_t pe_channels, const float* input_nchw,
@@ -184,7 +187,8 @@ void RunPrepAttentionInputPeMap(size_t batch_size, size_t input_channels,
   }
 }
 
-void RunApplyInputGating(size_t batch_size, size_t embedding_size,
+[[maybe_unused]] void RunApplyInputGating(size_t batch_size,
+                                          size_t embedding_size,
                          float* flow_nhwc, const float* mult_nhwc,
                          const float* add_nhwc, BlasThreadPool* pool,
                          SimdIsa simd_isa) {
@@ -222,7 +226,7 @@ void RunApplyInputGating(size_t batch_size, size_t embedding_size,
   }
 }
 
-bool HasFusedMha32(SimdIsa simd_isa) {
+[[maybe_unused]] bool HasFusedMha32(SimdIsa simd_isa) {
 #ifdef LC0_HAS_AVX512_FP32
   if (simd_isa == SimdIsa::kAvx512) return true;
 #endif
@@ -233,7 +237,8 @@ bool HasFusedMha32(SimdIsa simd_isa) {
   return false;
 }
 
-void RunMhaAttentionHead32(size_t d_model, float scaling, const float* q_board,
+[[maybe_unused]] void RunMhaAttentionHead32(size_t d_model, float scaling,
+                                            const float* q_board,
                            const float* k_board, const float* v_board,
                            const float* smolgen_bias, size_t head_index,
                            float* attn_board, SimdIsa simd_isa) {
@@ -262,7 +267,8 @@ void RunMhaAttentionHead32(size_t d_model, float scaling, const float* q_board,
   (void)simd_isa;
 }
 
-bool RunSoftmax64Simd(size_t rows, float* data, BlasThreadPool* pool,
+[[maybe_unused]] bool RunSoftmax64Simd(size_t rows, float* data,
+                                       BlasThreadPool* pool,
                       SimdIsa simd_isa) {
   bool supported = false;
 #ifdef LC0_HAS_AVX512_FP32
@@ -306,7 +312,8 @@ bool RunSoftmax64Simd(size_t rows, float* data, BlasThreadPool* pool,
   return true;
 }
 
-bool RunAttentionPolicyPromoSimd(size_t policy_d_model, const float* k_board,
+[[maybe_unused]] bool RunAttentionPolicyPromoSimd(size_t policy_d_model,
+                                                  const float* k_board,
                                  const float* ip4_pol_w, float* logits_board,
                                  SimdIsa simd_isa) {
 #ifdef LC0_HAS_AVX512_FP32
@@ -778,7 +785,7 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
   if (!used_fused_mha) {
     // matmul(Q, K) for all heads per batch.
     bool used_custom_qk = false;
-#ifndef USE_BLAS
+#if !defined(USE_BLAS) && defined(USE_BLAS_AVX)
     if constexpr (!use_eigen) {
       RunStridedMhaQk(batch_size, heads, static_cast<size_t>(head_dim), d_model,
                       scaling, mha.has_smolgen, buffer2.data(), buffer3.data(),
@@ -853,7 +860,7 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
 
     // matmul(softmax(QK), V) for all heads per batch.
     bool used_custom_attnv = false;
-#ifndef USE_BLAS
+#if !defined(USE_BLAS) && defined(USE_BLAS_AVX)
     if constexpr (!use_eigen) {
       RunStridedMhaAttnV(batch_size, heads, static_cast<size_t>(head_dim),
                          d_model, buffer4.data(), buffer3.data(),

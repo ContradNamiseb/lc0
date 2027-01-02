@@ -410,7 +410,7 @@ if get_option('build_backends')
     'src/neural/backends/blas/winograd_convolution3.cc'
     ]
 
-    if host_machine.cpu_family() == 'x86_64'
+    if get_option('blas_avx') and host_machine.cpu_family() == 'x86_64'
       avx512_fp32_args = cc.get_argument_syntax() == 'msvc' ? ['/arch:AVX512'] : ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl']
       avx512_fp32_check = '''
         #include <immintrin.h>
@@ -440,6 +440,12 @@ if get_option('build_backends')
       if is_variable('blas_avx512_fp32_file') or is_variable('blas_avx2_fp32_file')
         add_project_arguments('-DUSE_BLAS_AVX', language : 'cpp')
       endif
+
+      blas_avx_test_files = [
+        'src/neural/backends/blas/avx/avx_fp32_test.cc',
+        'src/neural/backends/blas/avx/avx_helpers.cc',
+        'src/neural/backends/shared/activation.cc',
+      ]
     endif
 
     shared_files = [
@@ -450,18 +456,14 @@ if get_option('build_backends')
     files += blas_files
     has_backends = true
 
-    blas_avx_test_files = [
-      'src/neural/backends/blas/avx/avx_fp32_test.cc',
-      'src/neural/backends/blas/avx/avx_helpers.cc',
-      'src/neural/backends/shared/activation.cc',
-    ]
-
     if get_option('ispc') and ispc.found()
       files += iscp_gen.process('src/neural/backends/blas/winograd_transform.ispc')
       files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
       files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
-      blas_avx_test_files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
-      blas_avx_test_files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
+      if is_variable('blas_avx_test_files')
+        blas_avx_test_files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
+        blas_avx_test_files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
+      endif
       add_project_arguments('-DUSE_ISPC', language : 'cpp')
     endif
 
@@ -1157,22 +1159,24 @@ configure_file(output : 'default_backend.h',
 backend_objects = []
 blas_simd_objects = []
 
-if is_variable('blas_avx512_fp32_file')
-  blas_avx512_fp32_sl = static_library(
-      'blas_avx512_fp32', blas_avx512_fp32_file,
-      cpp_args: blas_avx512_fp32_args,
-      include_directories: includes,
-      install: false, build_by_default: false)
-  blas_simd_objects += blas_avx512_fp32_sl.extract_objects(blas_avx512_fp32_file)
-endif
+if get_option('blas_avx') and host_machine.cpu_family() == 'x86_64'
+  if is_variable('blas_avx512_fp32_file')
+    blas_avx512_fp32_sl = static_library(
+        'blas_avx512_fp32', blas_avx512_fp32_file,
+        cpp_args: blas_avx512_fp32_args,
+        include_directories: includes,
+        install: false, build_by_default: false)
+    blas_simd_objects += blas_avx512_fp32_sl.extract_objects(blas_avx512_fp32_file)
+  endif
 
-if is_variable('blas_avx2_fp32_file')
-  blas_avx2_fp32_sl = static_library(
-      'blas_avx2_fp32', blas_avx2_fp32_file,
-      cpp_args: blas_avx2_fp32_args,
-      include_directories: includes,
-      install: false, build_by_default: false)
-  blas_simd_objects += blas_avx2_fp32_sl.extract_objects(blas_avx2_fp32_file)
+  if is_variable('blas_avx2_fp32_file')
+    blas_avx2_fp32_sl = static_library(
+        'blas_avx2_fp32', blas_avx2_fp32_file,
+        cpp_args: blas_avx2_fp32_args,
+        include_directories: includes,
+        install: false, build_by_default: false)
+    blas_simd_objects += blas_avx2_fp32_sl.extract_objects(blas_avx2_fp32_file)
+  endif
 endif
 
 backend_objects += blas_simd_objects
@@ -1289,7 +1293,7 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib, dependencies: gtest),
     args: '--gtest_output=xml:instamove_test.xml', timeout: 90)
 
-  if is_variable('blas_avx_test_files')
+  if get_option('blas_avx') and host_machine.cpu_family() == 'x86_64' and is_variable('blas_avx_test_files')
     test('BlasAvxFp32Test',
       executable('blas_avx_fp32_test', blas_avx_test_files,
         include_directories: includes, link_with: lc0_lib,
