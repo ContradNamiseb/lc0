@@ -46,20 +46,37 @@ template <bool use_eigen>
 class Workspace {
  public:
   Workspace(size_t max_convolution_input_channels,
-            size_t max_convolution_output_channels);
+            size_t max_convolution_output_channels,
+            bool use_batched_gemm = true);
 
   // The Winograd convolution scratch, big enough for `batch_size`.
   WinogradConvolution3<use_eigen>& Winograd(size_t batch_size);
+
+  bool use_batched_gemm() const { return use_batched_gemm_; }
+
+  void EnsureBatchGemmCapacity(size_t count) {
+    if (batch_gemm_a.size() < count) {
+      batch_gemm_a.resize(count);
+      batch_gemm_b.resize(count);
+      batch_gemm_c.resize(count);
+    }
+  }
 
   // The tensors the network passes between layers; the first holds the
   // encoded planes.
   std::vector<float> tensors[3];
   // Scratch for the layers' temporaries.
   std::vector<float> buffers[4];
+  // Retained pointer arrays for grouped batched GEMM (zero per-call heap
+  // allocations once grown to the largest batch_size * heads).
+  std::vector<const float*> batch_gemm_a;
+  std::vector<const float*> batch_gemm_b;
+  std::vector<float*> batch_gemm_c;
 
  private:
   const size_t max_convolution_input_channels_;
   const size_t max_convolution_output_channels_;
+  const bool use_batched_gemm_;
   size_t winograd_batch_size_ = 0;
   std::unique_ptr<WinogradConvolution3<use_eigen>> winograd_;
 };
@@ -188,11 +205,9 @@ class EncoderBlock {
                ActivationFunction ffn_activation, float alpha,
                float default_epsilon);
 
-  // The result is left in `flow`. The other buffers are scratch; the vectors
-  // may be swapped with `flow`.
-  void Eval(size_t batch_size, std::vector<float>& flow,
-            std::vector<float>& buffer2, std::vector<float>& buffer3,
-            std::vector<float>& buffer4) const;
+  // The result is left in `workspace.buffers[0]`. The remaining workspace
+  // buffers are scratch; vectors may be swapped with `workspace.buffers[0]`.
+  void Eval(size_t batch_size, Workspace<use_eigen>& workspace) const;
 
  private:
   const MultiHeadWeights::EncoderLayer& weights_;

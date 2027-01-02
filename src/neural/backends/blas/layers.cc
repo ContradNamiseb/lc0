@@ -75,9 +75,11 @@ void GrowBuffer(std::vector<float>& buffer, size_t size) {
 
 template <bool use_eigen>
 Workspace<use_eigen>::Workspace(size_t max_convolution_input_channels,
-                                size_t max_convolution_output_channels)
+                                size_t max_convolution_output_channels,
+                                bool use_batched_gemm)
     : max_convolution_input_channels_(max_convolution_input_channels),
-      max_convolution_output_channels_(max_convolution_output_channels) {}
+      max_convolution_output_channels_(max_convolution_output_channels),
+      use_batched_gemm_(use_batched_gemm) {}
 
 template <bool use_eigen>
 WinogradConvolution3<use_eigen>& Workspace<use_eigen>::Winograd(
@@ -85,7 +87,7 @@ WinogradConvolution3<use_eigen>& Workspace<use_eigen>::Winograd(
   if (batch_size > winograd_batch_size_) {
     winograd_ = std::make_unique<WinogradConvolution3<use_eigen>>(
         batch_size, max_convolution_input_channels_,
-        max_convolution_output_channels_);
+        max_convolution_output_channels_, use_batched_gemm_);
     winograd_batch_size_ = batch_size;
   }
   return *winograd_;
@@ -257,10 +259,12 @@ EncoderBlock<use_eigen>::EncoderBlock(
 }
 
 template <bool use_eigen>
-void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
-                                   std::vector<float>& buffer2,
-                                   std::vector<float>& buffer3,
-                                   std::vector<float>& buffer4) const {
+void EncoderBlock<use_eigen>::Eval(size_t batch_size,
+                                   Workspace<use_eigen>& workspace) const {
+  std::vector<float>& flow = workspace.buffers[0];
+  std::vector<float>& buffer2 = workspace.buffers[1];
+  std::vector<float>& buffer3 = workspace.buffers[2];
+  std::vector<float>& buffer4 = workspace.buffers[3];
   const auto& mha = weights_.mha;
   const auto& ffn = weights_.ffn;
   const size_t d_model = mha.q_b.size();
@@ -331,44 +335,97 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
       mha.k_w.data(), mha.k_b.data(), ACTIVATION_NONE, buffer3.data());
 
   // MHA (Q, K, V)
-  const int head_dim = static_cast<int>(d_model / heads);
+  const size_t head_dim = d_model / heads;
+  const int head_dim_int = static_cast<int>(head_dim);
   const int row_stride = static_cast<int>(d_model);  // heads * head_dim
-  const float scaling = 1.0f / sqrtf(static_cast<float>(head_dim));
+  const float scaling = 1.0f / sqrtf(static_cast<float>(head_dim_int));
 
   // MHA is done per batch since there's a fourth dimension introduced.
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    const size_t batch_start = batch * kSquares * d_model;
-
-    float* qk = &buffer4[batch * kSquares * kSquares * heads];
-
-    const float* q = &buffer2[batch_start];
-    const float* k = &buffer3[batch_start];
-
-    // matmul(Q, K) for all heads per batch.
-    for (size_t head = 0; head < heads; head++) {
-      const float* q_head = &q[head * head_dim];
-      const float* k_head = &k[head * head_dim];
-      float* qk_head = &qk[head * kSquares * kSquares];
+  bool used_batched_qk = false;
+#ifdef USE_MKL_BATCHED_GEMM
+  if constexpr (!use_eigen) {
+    const size_t total_gemms = batch_size * heads;
+    if (workspace.use_batched_gemm() && total_gemms > 1) {
+      // Q, K, V, and attention outputs use NHWC [batch][square][head][head_dim]
+      // layout: adjacent heads are separated by `head_dim` within a board,
+      // while adjacent boards are separated by `kSquares * d_model` (= 64 *
+      // heads * head_dim). Because these offsets are 2D-strided rather than
+      // 1D-strided, pointer-array cblas_sgemm_batch batches all `batch_size *
+      // heads` GEMMs into one MKL call, whereas 1D cblas_sgemm_batch_strided
+      // could only batch one board at a time. Pointer arrays are retained in
+      // `workspace` so there are zero per-call heap allocations.
+      workspace.EnsureBatchGemmCapacity(total_gemms);
+      const float** a_array = workspace.batch_gemm_a.data();
+      const float** b_array = workspace.batch_gemm_b.data();
+      float** c_array = workspace.batch_gemm_c.data();
+      size_t gemm_index = 0;
+      for (size_t batch = 0; batch < batch_size; batch++) {
+        const size_t batch_start = batch * kSquares * d_model;
+        const float* q = &buffer2[batch_start];
+        const float* k = &buffer3[batch_start];
+        float* qk = &buffer4[batch * kSquares * kSquares * heads];
+        for (size_t head = 0; head < heads; head++) {
+          a_array[gemm_index] = &q[head * head_dim];
+          b_array[gemm_index] = &k[head * head_dim];
+          c_array[gemm_index] = &qk[head * kSquares * kSquares];
+          gemm_index++;
+        }
+      }
+      const CBLAS_TRANSPOSE trans_a = CblasNoTrans;
+      const CBLAS_TRANSPOSE trans_b = CblasTrans;
+      const BlasInt m = kSquares;
+      const BlasInt n = kSquares;
+      const BlasInt k_dim = static_cast<BlasInt>(head_dim);
+      const BlasInt lda = static_cast<BlasInt>(d_model);
+      const BlasInt ldb = static_cast<BlasInt>(d_model);
+      const BlasInt ldc = kSquares;
+      const float alpha = scaling;
       const float beta = mha.has_smolgen ? 1.0f : 0.0f;
-      if (use_eigen) {
-        auto qk_mat = EigenMatrixMap<float>(qk_head, kSquares, kSquares);
-        qk_mat.noalias() =
-            beta * qk_mat +
-            scaling *
-                ConstEigenStridedMatrixMap<float>(
-                    k_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride))
-                    .transpose() *
-                ConstEigenStridedMatrixMap<float>(
-                    q_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride));
-      } else {
-#ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
-                    head_dim, scaling, q_head, row_stride, k_head, row_stride,
-                    beta, qk_head, kSquares);
-#else
-        // Should never get here.
-        throw Exception("Blas backend internal error");
+      const BlasInt group_size = static_cast<BlasInt>(total_gemms);
+      cblas_sgemm_batch(CblasRowMajor, &trans_a, &trans_b, &m, &n, &k_dim,
+                        &alpha, a_array, &lda, b_array, &ldb, &beta, c_array,
+                        &ldc, 1, &group_size);
+      used_batched_qk = true;
+    }
+  }
 #endif
+  if (!used_batched_qk) {
+    for (size_t batch = 0; batch < batch_size; batch++) {
+      const size_t batch_start = batch * kSquares * d_model;
+
+      float* qk = &buffer4[batch * kSquares * kSquares * heads];
+
+      const float* q = &buffer2[batch_start];
+      const float* k = &buffer3[batch_start];
+
+      // matmul(Q, K) for all heads per batch.
+      for (size_t head = 0; head < heads; head++) {
+        const float* q_head = &q[head * head_dim];
+        const float* k_head = &k[head * head_dim];
+        float* qk_head = &qk[head * kSquares * kSquares];
+        const float beta = mha.has_smolgen ? 1.0f : 0.0f;
+        if constexpr (use_eigen) {
+          auto qk_mat = EigenMatrixMap<float>(qk_head, kSquares, kSquares);
+          qk_mat.noalias() =
+              beta * qk_mat +
+              scaling *
+                  ConstEigenStridedMatrixMap<float>(
+                      k_head, head_dim_int, kSquares,
+                      Eigen::OuterStride<>(row_stride))
+                      .transpose() *
+                  ConstEigenStridedMatrixMap<float>(
+                      q_head, head_dim_int, kSquares,
+                      Eigen::OuterStride<>(row_stride));
+        } else {
+#ifdef USE_BLAS
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares,
+                      kSquares, head_dim_int, scaling, q_head, row_stride,
+                      k_head, row_stride, beta, qk_head, kSquares);
+#else
+          // Should never get here.
+          throw Exception("Blas backend internal error");
+#endif
+        }
       }
     }
   }
@@ -392,32 +449,78 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
       batch_size * kSquares, embedding_size_, d_model, flow.data(),
       mha.v_w.data(), mha.v_b.data(), ACTIVATION_NONE, buffer3.data());
 
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    const size_t batch_start = batch * kSquares * d_model;
-    // matmul(softmax(QK), V) for all heads per batch.
-    float* attention = &buffer2[batch_start];
-    const float* v = &buffer3[batch_start];
-    const float* batch_qk = &buffer4[batch * kSquares * kSquares * heads];
-    for (size_t head = 0; head < heads; head++) {
-      const float* qk_head = &batch_qk[head * kSquares * kSquares];
-      const float* v_head = &v[head * head_dim];
-      float* attn_head = &attention[head * head_dim];
-      if (use_eigen) {
-        auto attn_mat = EigenStridedMatrixMap<float>(
-            attn_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride));
-        attn_mat.noalias() =
-            ConstEigenStridedMatrixMap<float>(v_head, head_dim, kSquares,
-                                              Eigen::OuterStride<>(row_stride)) *
-            ConstEigenMatrixMap<float>(qk_head, kSquares, kSquares);
-      } else {
-#ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, kSquares,
-                    head_dim, kSquares, 1.0f, qk_head, kSquares, v_head,
-                    row_stride, 0.0f, attn_head, row_stride);
-#else
-        // Should never get here.
-        throw Exception("Blas backend internal error");
+  bool used_batched_attn_v = false;
+#ifdef USE_MKL_BATCHED_GEMM
+  if constexpr (!use_eigen) {
+    const size_t total_gemms = batch_size * heads;
+    if (workspace.use_batched_gemm() && total_gemms > 1) {
+      // Same 2D-strided NHWC layout as Q*K^T: batch all `batch_size * heads`
+      // Attn*V multiplications into a single grouped batched GEMM call.
+      workspace.EnsureBatchGemmCapacity(total_gemms);
+      const float** a_array = workspace.batch_gemm_a.data();
+      const float** b_array = workspace.batch_gemm_b.data();
+      float** c_array = workspace.batch_gemm_c.data();
+      size_t gemm_index = 0;
+      for (size_t batch = 0; batch < batch_size; batch++) {
+        const size_t batch_start = batch * kSquares * d_model;
+        float* attention = &buffer2[batch_start];
+        const float* v = &buffer3[batch_start];
+        const float* batch_qk = &buffer4[batch * kSquares * kSquares * heads];
+        for (size_t head = 0; head < heads; head++) {
+          a_array[gemm_index] = &batch_qk[head * kSquares * kSquares];
+          b_array[gemm_index] = &v[head * head_dim];
+          c_array[gemm_index] = &attention[head * head_dim];
+          gemm_index++;
+        }
+      }
+      const CBLAS_TRANSPOSE trans_a = CblasNoTrans;
+      const CBLAS_TRANSPOSE trans_b = CblasNoTrans;
+      const BlasInt m = kSquares;
+      const BlasInt n = static_cast<BlasInt>(head_dim);
+      const BlasInt k_dim = kSquares;
+      const BlasInt lda = kSquares;
+      const BlasInt ldb = static_cast<BlasInt>(d_model);
+      const BlasInt ldc = static_cast<BlasInt>(d_model);
+      const float alpha = 1.0f;
+      const float beta = 0.0f;
+      const BlasInt group_size = static_cast<BlasInt>(total_gemms);
+      cblas_sgemm_batch(CblasRowMajor, &trans_a, &trans_b, &m, &n, &k_dim,
+                        &alpha, a_array, &lda, b_array, &ldb, &beta, c_array,
+                        &ldc, 1, &group_size);
+      used_batched_attn_v = true;
+    }
+  }
 #endif
+  if (!used_batched_attn_v) {
+    for (size_t batch = 0; batch < batch_size; batch++) {
+      const size_t batch_start = batch * kSquares * d_model;
+      // matmul(softmax(QK), V) for all heads per batch.
+      float* attention = &buffer2[batch_start];
+      const float* v = &buffer3[batch_start];
+      const float* batch_qk = &buffer4[batch * kSquares * kSquares * heads];
+      for (size_t head = 0; head < heads; head++) {
+        const float* qk_head = &batch_qk[head * kSquares * kSquares];
+        const float* v_head = &v[head * head_dim];
+        float* attn_head = &attention[head * head_dim];
+        if constexpr (use_eigen) {
+          auto attn_mat = EigenStridedMatrixMap<float>(
+              attn_head, head_dim_int, kSquares,
+              Eigen::OuterStride<>(row_stride));
+          attn_mat.noalias() =
+              ConstEigenStridedMatrixMap<float>(
+                  v_head, head_dim_int, kSquares,
+                  Eigen::OuterStride<>(row_stride)) *
+              ConstEigenMatrixMap<float>(qk_head, kSquares, kSquares);
+        } else {
+#ifdef USE_BLAS
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, kSquares,
+                      head_dim_int, kSquares, 1.0f, qk_head, kSquares, v_head,
+                      row_stride, 0.0f, attn_head, row_stride);
+#else
+          // Should never get here.
+          throw Exception("Blas backend internal error");
+#endif
+        }
       }
     }
   }
@@ -607,7 +710,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
 
   // Attention body encoders.
   for (const auto& encoder : encoders_) {
-    encoder.Eval(batch_size, flow, buffer2, buffer3, buffer4);
+    encoder.Eval(batch_size, workspace);
   }
 
   std::memcpy(output, flow.data(),
@@ -645,7 +748,6 @@ void AttentionPolicyHead<use_eigen>::Eval(
   std::vector<float>& flow = workspace.buffers[0];
   std::vector<float>& buffer2 = workspace.buffers[1];
   std::vector<float>& buffer3 = workspace.buffers[2];
-  std::vector<float>& buffer4 = workspace.buffers[3];
 
   const float* embedding_input = input;
   if (!attention_body_) {
@@ -666,7 +768,7 @@ void AttentionPolicyHead<use_eigen>::Eval(
       flow.data());
 
   for (const auto& encoder : encoders_) {
-    encoder.Eval(batch_size, flow, buffer2, buffer3, buffer4);
+    encoder.Eval(batch_size, workspace);
   }
 
   const size_t policy_d_model = weights_.ip2_pol_b.size();
@@ -685,26 +787,70 @@ void AttentionPolicyHead<use_eigen>::Eval(
       buffer3.data());
   const int policy_d_model_int = static_cast<int>(policy_d_model);
   const float scaling = 1.0f / sqrtf(static_cast<float>(policy_d_model_int));
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    const float* q_batch = &buffer2[batch * kSquares * policy_d_model];
-    const float* k_batch = &buffer3[batch * kSquares * policy_d_model];
-    float* logits_batch = output + batch * kAttentionPolicyOutputs;
-    if (use_eigen) {
-      auto logits_mat = EigenMatrixMap<float>(logits_batch, kSquares, kSquares);
-      logits_mat.noalias() =
-          scaling *
-          ConstEigenMatrixMap<float>(k_batch, policy_d_model_int, kSquares)
-              .transpose() *
-          ConstEigenMatrixMap<float>(q_batch, policy_d_model_int, kSquares);
-    } else {
-#ifdef USE_BLAS
-      cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
-                  policy_d_model_int, scaling, q_batch, policy_d_model_int,
-                  k_batch, policy_d_model_int, 0.0f, logits_batch, kSquares);
+  bool used_batched_policy_qk = false;
+#if defined(USE_MKL_STRIDED_BATCHED_GEMM) || defined(USE_MKL_BATCHED_GEMM)
+  if constexpr (!use_eigen) {
+    if (workspace.use_batched_gemm() && batch_size > 1) {
+      const BlasInt m = kSquares;
+      const BlasInt n = kSquares;
+      const BlasInt k_dim = static_cast<BlasInt>(policy_d_model);
+      const BlasInt lda = k_dim;
+      const BlasInt ldb = k_dim;
+      const BlasInt ldc = kSquares;
+#ifdef USE_MKL_STRIDED_BATCHED_GEMM
+      const BlasInt stride_a = static_cast<BlasInt>(kSquares * policy_d_model);
+      const BlasInt stride_b = static_cast<BlasInt>(kSquares * policy_d_model);
+      const BlasInt stride_c = static_cast<BlasInt>(kAttentionPolicyOutputs);
+      cblas_sgemm_batch_strided(
+          CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k_dim, scaling,
+          buffer2.data(), lda, stride_a, buffer3.data(), ldb, stride_b, 0.0f,
+          output, ldc, stride_c, static_cast<BlasInt>(batch_size));
 #else
-      // Should never get here.
-      throw Exception("Blas backend internal error");
+      workspace.EnsureBatchGemmCapacity(batch_size);
+      const float** a_array = workspace.batch_gemm_a.data();
+      const float** b_array = workspace.batch_gemm_b.data();
+      float** c_array = workspace.batch_gemm_c.data();
+      for (size_t batch = 0; batch < batch_size; batch++) {
+        a_array[batch] = &buffer2[batch * kSquares * policy_d_model];
+        b_array[batch] = &buffer3[batch * kSquares * policy_d_model];
+        c_array[batch] = output + batch * kAttentionPolicyOutputs;
+      }
+      const CBLAS_TRANSPOSE trans_a = CblasNoTrans;
+      const CBLAS_TRANSPOSE trans_b = CblasTrans;
+      const float alpha = scaling;
+      const float beta = 0.0f;
+      const BlasInt group_size = static_cast<BlasInt>(batch_size);
+      cblas_sgemm_batch(CblasRowMajor, &trans_a, &trans_b, &m, &n, &k_dim,
+                        &alpha, a_array, &lda, b_array, &ldb, &beta, c_array,
+                        &ldc, 1, &group_size);
 #endif
+      used_batched_policy_qk = true;
+    }
+  }
+#endif
+  if (!used_batched_policy_qk) {
+    for (size_t batch = 0; batch < batch_size; batch++) {
+      const float* q_batch = &buffer2[batch * kSquares * policy_d_model];
+      const float* k_batch = &buffer3[batch * kSquares * policy_d_model];
+      float* logits_batch = output + batch * kAttentionPolicyOutputs;
+      if constexpr (use_eigen) {
+        auto logits_mat =
+            EigenMatrixMap<float>(logits_batch, kSquares, kSquares);
+        logits_mat.noalias() =
+            scaling *
+            ConstEigenMatrixMap<float>(k_batch, policy_d_model_int, kSquares)
+                .transpose() *
+            ConstEigenMatrixMap<float>(q_batch, policy_d_model_int, kSquares);
+      } else {
+#ifdef USE_BLAS
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
+                    policy_d_model_int, scaling, q_batch, policy_d_model_int,
+                    k_batch, policy_d_model_int, 0.0f, logits_batch, kSquares);
+#else
+        // Should never get here.
+        throw Exception("Blas backend internal error");
+#endif
+      }
     }
   }
   // Promotion offset calculation.

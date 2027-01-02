@@ -308,6 +308,37 @@ if get_option('build_backends')
       add_project_arguments(['-DUSE_MKL', '-DUSE_BLAS'], language : 'cpp')
       deps += [ mkl_lib ]
 
+      if get_option('mkl_batched_gemm')
+        add_project_arguments('-DUSE_MKL_BATCHED_GEMM', language : 'cpp')
+
+        mkl_probe_deps = [ mkl_lib, dependency('threads') ]
+        math_lib = cc.find_library('m', required: false)
+        if math_lib.found()
+          mkl_probe_deps += [ math_lib ]
+        endif
+        if cc.links('''
+            #include <mkl.h>
+            int main(int argc, char**) {
+              MKL_INT dim = static_cast<MKL_INT>(argc);
+              MKL_INT stride = 1;
+              MKL_INT batch_size = 1;
+              const float a = 1.0f;
+              const float b = 1.0f;
+              float c = 0.0f;
+              cblas_sgemm_batch_strided(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                                        dim, dim, dim, 1.0f, &a, dim, stride,
+                                        &b, dim, stride, 0.0f, &c, dim, stride,
+                                        batch_size);
+              return static_cast<int>(c);
+            }
+            ''',
+            include_directories: includes,
+            dependencies: mkl_probe_deps,
+            name: 'MKL cblas_sgemm_batch_strided')
+          add_project_arguments('-DUSE_MKL_STRIDED_BATCHED_GEMM', language : 'cpp')
+        endif
+      endif
+
     elif get_option('dnnl') and dnnl_lib.found()
       add_project_arguments(['-DUSE_DNNL', '-DUSE_BLAS'], language : 'cpp')
       includes += include_directories(get_option('dnnl_dir') + '/include')

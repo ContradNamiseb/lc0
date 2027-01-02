@@ -128,6 +128,11 @@ option('mkl',
        value: false,
        description: 'Enable MKL BLAS support')
 
+option('mkl_batched_gemm',
+       type: 'boolean',
+       value: true,
+       description: 'Enable MKL batched GEMM (grouped and strided) for BLAS backend')
+
 option('dnnl',
        type: 'boolean',
        value: false,

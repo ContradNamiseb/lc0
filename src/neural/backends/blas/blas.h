@@ -29,10 +29,16 @@
 
 #ifdef USE_MKL
 #include <mkl.h>
+namespace lczero {
+using BlasInt = MKL_INT;
+}  // namespace lczero
 #else
 
 #ifdef USE_OPENBLAS
 #include <cblas.h>
+namespace lczero {
+using BlasInt = blasint;
+}  // namespace lczero
 
 // Specific openblas routines.
 extern "C" {
@@ -47,11 +53,17 @@ char* openblas_get_config(void);
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
 #define USE_ACCELERATE
+namespace lczero {
+using BlasInt = int;
+}  // namespace lczero
 
 #else
 
 #ifdef USE_DNNL
 #include <dnnl.h>
+namespace lczero {
+using BlasInt = dnnl_dim_t;
+}  // namespace lczero
 
 // Implement the cblas subset needed using dnnl_sgemm().
 extern "C" {
