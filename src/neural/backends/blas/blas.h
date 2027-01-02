@@ -52,6 +52,7 @@ char* openblas_get_config(void);
 
 #ifdef USE_DNNL
 #include <dnnl.h>
+#include <omp.h>
 
 // Implement the cblas subset needed using dnnl_sgemm().
 extern "C" {
@@ -95,3 +96,42 @@ static inline float cblas_sdot(dnnl_dim_t N, const float *x, dnnl_dim_t incx,
 #endif  // USE_OPENBLAS
 
 #endif  // USE_MKL
+
+namespace lczero {
+namespace blas_backend {
+
+// Nesting-safe, exception-safe RAII guard that pins MKL or DNNL (OpenMP) to 1
+// thread on the calling worker thread while inside a BlasThreadPool parallel
+// region.
+class BlasLocalSingleThreadGuard {
+ public:
+  explicit BlasLocalSingleThreadGuard(bool enable) : active_(enable) {
+    if (!active_) return;
+#if defined(USE_MKL)
+    previous_threads_ = mkl_set_num_threads_local(1);
+#elif defined(USE_DNNL)
+    previous_threads_ = omp_get_max_threads();
+    omp_set_num_threads(1);
+#endif
+  }
+
+  ~BlasLocalSingleThreadGuard() {
+    if (!active_) return;
+#if defined(USE_MKL)
+    mkl_set_num_threads_local(previous_threads_);
+#elif defined(USE_DNNL)
+    omp_set_num_threads(previous_threads_);
+#endif
+  }
+
+  BlasLocalSingleThreadGuard(const BlasLocalSingleThreadGuard&) = delete;
+  BlasLocalSingleThreadGuard& operator=(const BlasLocalSingleThreadGuard&) =
+      delete;
+
+ private:
+  bool active_ = false;
+  [[maybe_unused]] int previous_threads_ = 0;
+};
+
+}  // namespace blas_backend
+}  // namespace lczero

@@ -94,20 +94,101 @@ WinogradConvolution3<use_eigen>& Workspace<use_eigen>::Winograd(
 template <bool use_eigen>
 ConvLayer<use_eigen>::ConvLayer(const MultiHeadWeights::ConvBlock& weights,
                                 size_t input_channels, size_t filter_size,
-                                ActivationFunction activation)
+                                ActivationFunction activation,
+                                const std::vector<float>* raw_int8_weights,
+                                float plane109_scale, bool dynamic_int8_nhwc,
+                                bool convert_output_to_nchw)
     : BaseLayer<use_eigen>(weights.biases.size() * kSquares),
       weights_(weights),
       input_channels_(input_channels),
       output_channels_(weights.biases.size()),
       filter_size_(filter_size),
-      activation_(activation) {
+      activation_(activation),
+      plane109_scale_(plane109_scale),
+      convert_output_to_nchw_(convert_output_to_nchw) {
   assert(filter_size == 1 || filter_size == 3);
+#ifdef USE_AVX512_VNNI
+  if (dynamic_int8_nhwc) {
+    if (filter_size != 3 || !CpuSupportsAvx512Vnni() ||
+        raw_int8_weights == nullptr ||
+        raw_int8_weights->size() != output_channels_ * input_channels_ * 9) {
+      throw Exception(
+          "Dynamic INT8 NHWC ConvLayer requires 3x3 weights matching "
+          "output_channels * input_channels * 9 and AVX-512 VNNI support.");
+    }
+    dynamic_int8_conv_.emplace(raw_int8_weights->data(), output_channels_,
+                               input_channels_);
+    return;
+  }
+  if (raw_int8_weights != nullptr && filter_size == 3 &&
+      CpuSupportsAvx512Vnni() &&
+      raw_int8_weights->size() == output_channels_ * input_channels_ * 9) {
+    const size_t row_len = input_channels_ * 9;
+    std::vector<int8_t> int8_weights(raw_int8_weights->size(), 0);
+    std::vector<float> int8_scales(output_channels_, 0.0f);
+    const float inv_plane109_scale =
+        (plane109_scale_ > 0.0f) ? (1.0f / plane109_scale_) : 1.0f;
+    for (size_t output_channel = 0; output_channel < output_channels_;
+         ++output_channel) {
+      const float* src = raw_int8_weights->data() + output_channel * row_len;
+      float max_abs = 0.0f;
+      for (size_t channel = 0; channel < input_channels_; ++channel) {
+        const float mul = (channel == 109) ? inv_plane109_scale : 1.0f;
+        for (size_t tap = 0; tap < 9; ++tap) {
+          max_abs = std::max(max_abs, std::abs(src[channel * 9 + tap] * mul));
+        }
+      }
+      if (max_abs == 0.0f) continue;
+      int8_scales[output_channel] = max_abs / 127.0f;
+      const float inverse_scale = 127.0f / max_abs;
+      int8_t* dst = int8_weights.data() + output_channel * row_len;
+      for (size_t channel = 0; channel < input_channels_; ++channel) {
+        const float mul = (channel == 109) ? inv_plane109_scale : 1.0f;
+        for (size_t tap = 0; tap < 9; ++tap) {
+          const float q_float = std::clamp(
+              src[channel * 9 + tap] * mul * inverse_scale, -127.0f, 127.0f);
+          dst[channel * 9 + tap] = static_cast<int8_t>(std::lround(q_float));
+        }
+      }
+    }
+    int8_conv_.emplace(int8_weights, int8_scales, 1.0f / 255.0f, uint8_t{0},
+                       /*is_conv3x3=*/true,
+                       /*allow_nr48=*/(output_channels_ % 48 == 0));
+  }
+#else
+  (void)raw_int8_weights;
+  if (dynamic_int8_nhwc) {
+    throw Exception("Dynamic INT8 NHWC ConvLayer requires AVX-512 VNNI.");
+  }
+#endif
 }
 
 template <bool use_eigen>
 void ConvLayer<use_eigen>::Eval(size_t batch_size, float* output,
                                 const float* input,
                                 Workspace<use_eigen>& workspace) const {
+  if (dynamic_int8_conv_) {
+    if (convert_output_to_nchw_) {
+      workspace.int8.nhwc_output.Resize(batch_size * kSquares *
+                                        output_channels_);
+      dynamic_int8_conv_->ForwardNhwc(
+          batch_size, input, weights_.biases.data(), activation_,
+          workspace.int8.nhwc_output.data(), workspace.int8);
+      NhwcToNchwLayout(batch_size, output_channels_,
+                       workspace.int8.nhwc_output.data(), output,
+                       workspace.int8.pool);
+    } else {
+      dynamic_int8_conv_->ForwardNhwc(batch_size, input, weights_.biases.data(),
+                                      activation_, output, workspace.int8);
+    }
+    return;
+  }
+  if (int8_conv_) {
+    int8_conv_->Convolve3NchwToNhwc(batch_size, input, plane109_scale_, output,
+                                    workspace.int8, weights_.biases.data(),
+                                    activation_);
+    return;
+  }
   if (filter_size_ == 3) {
     workspace.Winograd(batch_size)
         .Forward(batch_size, input_channels_, output_channels_, input,
@@ -124,11 +205,34 @@ void ConvLayer<use_eigen>::Eval(size_t batch_size, float* output,
 template <bool use_eigen>
 ResidualBlock<use_eigen>::ResidualBlock(
     const MultiHeadWeights::Residual& weights, size_t channels,
-    ActivationFunction activation)
+    ActivationFunction activation, bool use_int8, bool nhwc_layout,
+    const Int8Weights::Residual* int8_weights)
     : BaseLayer<use_eigen>(channels * kSquares),
       weights_(weights),
       channels_(channels),
-      activation_(activation) {}
+      activation_(activation),
+      nhwc_layout_(nhwc_layout) {
+  if (!use_int8 || int8_weights == nullptr) return;
+  const auto& conv1 = int8_weights->conv1;
+  const auto& conv2 = int8_weights->conv2;
+  const bool allow_nr48 = nhwc_layout_ && conv1.has_int8 && conv2.has_int8;
+  if (conv1.has_int8) {
+    conv1_int8_.emplace(conv1.weights_i8, conv1.w_scales, conv1.act_scale,
+                        conv1.act_zp, /*is_conv3x3=*/true, allow_nr48);
+  }
+  if (conv2.has_int8) {
+    conv2_int8_.emplace(conv2.weights_i8, conv2.w_scales, conv2.act_scale,
+                        conv2.act_zp, /*is_conv3x3=*/true, allow_nr48);
+  }
+  if (allow_nr48 && weights.has_se && !weights.se.w1.empty() &&
+      !weights.se.w2.empty()) {
+    const size_t se_fc_outputs = weights.se.b1.size();
+    se_w1_transposed_ =
+        TransposeMatrixFp32(weights.se.w1.data(), se_fc_outputs, channels_);
+    se_w2_transposed_ =
+        TransposeMatrixFp32(weights.se.w2.data(), 2 * channels_, se_fc_outputs);
+  }
+}
 
 template <bool use_eigen>
 void ResidualBlock<use_eigen>::Eval(size_t batch_size, float* output,
@@ -137,20 +241,53 @@ void ResidualBlock<use_eigen>::Eval(size_t batch_size, float* output,
   const size_t tensor_size = batch_size * channels_ * kSquares;
   // The skip connection is added into `output` in place.
   if (output != input) std::memcpy(output, input, tensor_size * sizeof(float));
+
+  const auto& conv1 = weights_.conv1;
+  const auto& conv2 = weights_.conv2;
+  if (nhwc_layout_ && conv1_int8_ && conv2_int8_) {
+    ResidualSeParams se_params;
+    if (weights_.has_se) {
+      se_params.has_se = true;
+      se_params.se_fc_outputs = weights_.se.b1.size();
+      se_params.w1 = weights_.se.w1.data();
+      se_params.b1 = weights_.se.b1.data();
+      se_params.w2 = weights_.se.w2.data();
+      se_params.b2 = weights_.se.b2.data();
+      if (!se_w1_transposed_.empty() && !se_w2_transposed_.empty()) {
+        se_params.w1_transposed = se_w1_transposed_.data();
+        se_params.w2_transposed = se_w2_transposed_.data();
+      }
+    }
+    Int8Layer::RunResidualBlockNhwc(batch_size, channels_, output, *conv1_int8_,
+                                    conv1.biases.data(), *conv2_int8_,
+                                    conv2.biases.data(), activation_, se_params,
+                                    workspace.int8);
+    return;
+  }
+
   std::vector<float>& conv1_output = workspace.buffers[0];
   std::vector<float>& conv2_output = workspace.buffers[1];
   GrowBuffer(conv1_output, tensor_size);
   GrowBuffer(conv2_output, tensor_size);
-  auto& winograd = workspace.Winograd(batch_size);
 
-  const auto& conv1 = weights_.conv1;
-  const auto& conv2 = weights_.conv2;
-  winograd.Forward(batch_size, channels_, channels_, output,
-                   conv1.weights.data(), conv1_output.data());
+  if (conv1_int8_) {
+    conv1_int8_->Convolve3(batch_size, output, conv1_output.data(),
+                           workspace.int8);
+  } else {
+    workspace.Winograd(batch_size)
+        .Forward(batch_size, channels_, channels_, output, conv1.weights.data(),
+                 conv1_output.data());
+  }
   BiasActivate(batch_size, channels_, conv1_output.data(), conv1.biases.data(),
                activation_);
-  winograd.Forward(batch_size, channels_, channels_, conv1_output.data(),
-                   conv2.weights.data(), conv2_output.data());
+  if (conv2_int8_) {
+    conv2_int8_->Convolve3(batch_size, conv1_output.data(), conv2_output.data(),
+                           workspace.int8);
+  } else {
+    workspace.Winograd(batch_size)
+        .Forward(batch_size, channels_, channels_, conv1_output.data(),
+                 conv2.weights.data(), conv2_output.data());
+  }
 
   if (weights_.has_se) {
     // No activation here: the SE unit adds the bias and the skip connection
@@ -240,7 +377,9 @@ EncoderBlock<use_eigen>::EncoderBlock(
     const MultiHeadWeights::EncoderLayer& weights,
     const std::vector<float>& smolgen_global_weights, size_t embedding_size,
     size_t heads, ActivationFunction smolgen_activation,
-    ActivationFunction ffn_activation, float alpha, float default_epsilon)
+    ActivationFunction ffn_activation, float alpha, float default_epsilon,
+    bool use_int8, const DynamicInt8Weights* smolgen_global_int8,
+    const Int8Weights::EncoderLayer* int8_weights)
     : weights_(weights),
       smolgen_global_weights_(smolgen_global_weights),
       embedding_size_(embedding_size),
@@ -248,19 +387,66 @@ EncoderBlock<use_eigen>::EncoderBlock(
       smolgen_activation_(smolgen_activation),
       ffn_activation_(ffn_activation),
       alpha_(alpha),
-      default_epsilon_(default_epsilon) {
+      default_epsilon_(default_epsilon),
+      use_avx512_int8_(
+#ifdef USE_AVX512_VNNI
+          use_int8 && CpuSupportsAvx512Vnni()
+#else
+          false
+#endif
+              ),
+      smolgen_global_int8_(smolgen_global_int8) {
   const size_t d_model = weights_.mha.q_b.size();
   if (embedding_size_ == 0 || heads_ == 0 || d_model == 0 ||
       d_model % heads_ != 0) {
     throw Exception("Invalid encoder dimensions in BLAS backend.");
   }
+  if (!use_avx512_int8_ || int8_weights == nullptr) return;
+  const auto& mha = weights.mha;
+  const auto& mha_i8 = int8_weights->mha;
+  if (mha_i8.has_qkv_int8) {
+    q_int8_.emplace(mha_i8.q_w_i8, mha_i8.q_w_scales, mha_i8.qkv_act_scale,
+                    mha_i8.qkv_act_zp);
+    k_int8_.emplace(mha_i8.k_w_i8, mha_i8.k_w_scales, mha_i8.qkv_act_scale,
+                    mha_i8.qkv_act_zp);
+    v_int8_.emplace(mha_i8.v_w_i8, mha_i8.v_w_scales, mha_i8.qkv_act_scale,
+                    mha_i8.qkv_act_zp);
+  }
+  if (mha_i8.has_dense_int8) {
+    dense_int8_.emplace(mha_i8.dense_w_i8, mha_i8.dense_w_scales,
+                        mha_i8.dense_act_scale, mha_i8.dense_act_zp);
+  }
+#ifdef USE_AVX512_VNNI
+  if ((mha_i8.has_qkv_int8 || mha_i8.has_dense_int8) && mha.has_smolgen) {
+    const size_t hidden_channels = mha.smolgen.compress.size() / embedding_size;
+    const size_t hidden_size = mha.smolgen.dense1_b.size();
+    const size_t generated_size = mha.smolgen.dense2_b.size();
+    smolgen_compress_int8_.emplace(mha.smolgen.compress.data(), hidden_channels,
+                                   embedding_size);
+    smolgen_dense1_int8_.emplace(mha.smolgen.dense1_w.data(), hidden_size,
+                                 kSquares * hidden_channels);
+    smolgen_dense2_int8_.emplace(mha.smolgen.dense2_w.data(), generated_size,
+                                 hidden_size);
+  }
+#endif
+  const auto& ffn_i8 = int8_weights->ffn;
+  if (ffn_i8.has_dense1_int8) {
+    ffn_dense1_int8_.emplace(ffn_i8.dense1_w_i8, ffn_i8.dense1_w_scales,
+                             ffn_i8.dense1_act_scale, ffn_i8.dense1_act_zp);
+  }
+  if (ffn_i8.has_dense2_int8) {
+    ffn_dense2_int8_.emplace(ffn_i8.dense2_w_i8, ffn_i8.dense2_w_scales,
+                             ffn_i8.dense2_act_scale, ffn_i8.dense2_act_zp);
+  }
 }
 
 template <bool use_eigen>
-void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
-                                   std::vector<float>& buffer2,
-                                   std::vector<float>& buffer3,
-                                   std::vector<float>& buffer4) const {
+bool EncoderBlock<use_eigen>::Eval(
+    size_t batch_size, std::vector<float>& flow, std::vector<float>& buffer2,
+    std::vector<float>& buffer3, std::vector<float>& buffer4,
+    Workspace<use_eigen>& workspace, bool qkv_already_quantized,
+    const Int8Layer* next_qkv_int8, bool smol_compress_already_quantized,
+    bool next_has_smol_compress, bool* next_smol_compress_quantized) const {
   const auto& mha = weights_.mha;
   const auto& ffn = weights_.ffn;
   const size_t d_model = mha.q_b.size();
@@ -271,6 +457,60 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
   const size_t generated_size =
       mha.has_smolgen ? mha.smolgen.dense2_b.size() : 0;
   const size_t heads = heads_;
+  BlasThreadPool* pool = workspace.pool;
+  Int8Scratch& int8_scratch = workspace.int8;
+
+  auto run_ln = [&](size_t ln_rows, size_t channels, float* data, float alpha,
+                    const float* skip, const float* gammas, const float* betas,
+                    float eps, uint8_t* quant_out = nullptr,
+                    float inv_scale = 0.0f, float zp = 0.0f,
+                    uint8_t* dyn_quantized = nullptr,
+                    float* dyn_scales = nullptr, float* dyn_mins = nullptr) {
+#ifdef USE_AVX512_VNNI
+    if (use_avx512_int8_ && (quant_out != nullptr || dyn_quantized != nullptr)) {
+      if (pool && pool->num_threads() > 1 && ln_rows >= 64) {
+        pool->ParallelFor(
+            ln_rows, 16,
+            [&](size_t row_begin, size_t row_end, size_t /*tid*/) {
+              LayerNorm2DWithSkipAndQuantizeAvx512(
+                  row_end - row_begin, channels, data + row_begin * channels,
+                  alpha, skip ? skip + row_begin * channels : nullptr, gammas,
+                  betas, eps,
+                  quant_out ? quant_out + row_begin * channels : nullptr,
+                  inv_scale, zp,
+                  dyn_quantized ? dyn_quantized + row_begin * channels
+                                : nullptr,
+                  dyn_scales ? dyn_scales + row_begin : nullptr,
+                  dyn_mins ? dyn_mins + row_begin : nullptr);
+            });
+      } else {
+        LayerNorm2DWithSkipAndQuantizeAvx512(
+            ln_rows, channels, data, alpha, skip, gammas, betas, eps, quant_out,
+            inv_scale, zp, dyn_quantized, dyn_scales, dyn_mins);
+      }
+      return;
+    }
+#endif
+    (void)quant_out;
+    (void)inv_scale;
+    (void)zp;
+    (void)dyn_quantized;
+    (void)dyn_scales;
+    (void)dyn_mins;
+    if (pool && pool->num_threads() > 1 && ln_rows >= 64) {
+      pool->ParallelFor(ln_rows, 16,
+                        [&](size_t row_begin, size_t row_end, size_t /*tid*/) {
+                          LayerNorm2DWithSkipConnection(
+                              row_end - row_begin, channels,
+                              data + row_begin * channels, alpha,
+                              skip ? skip + row_begin * channels : nullptr,
+                              gammas, betas, eps);
+                        });
+    } else {
+      LayerNorm2DWithSkipConnection(ln_rows, channels, data, alpha, skip,
+                                    gammas, betas, eps);
+    }
+  };
 
   GrowBuffer(flow, batch_size * std::max(embedding_size_, d_model) * kSquares);
   GrowBuffer(buffer2, batch_size * std::max(std::max(d_model, hidden_channels) *
@@ -289,178 +529,404 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size, std::vector<float>& flow,
     float* qk = buffer4.data();
 
     // Compress.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * kSquares, embedding_size_, hidden_channels, flow.data(),
-        mha.smolgen.compress.data(), (const float*)nullptr, ACTIVATION_NONE,
-        buffer2.data());
+    if (smolgen_compress_int8_) {
+      if (smol_compress_already_quantized) {
+        smolgen_compress_int8_->ForwardPrepared(batch_size * kSquares, nullptr,
+                                                ACTIVATION_NONE, buffer2.data(),
+                                                int8_scratch);
+      } else {
+        smolgen_compress_int8_->Forward(batch_size * kSquares, flow.data(),
+                                        nullptr, ACTIVATION_NONE,
+                                        buffer2.data(), int8_scratch);
+      }
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * kSquares, embedding_size_, hidden_channels, flow.data(),
+          mha.smolgen.compress.data(), (const float*)nullptr, ACTIVATION_NONE,
+          buffer2.data());
+    }
 
     // Dense 1.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size, kSquares * hidden_channels, hidden_size, buffer2.data(),
-        mha.smolgen.dense1_w.data(), mha.smolgen.dense1_b.data(),
-        smolgen_activation_, buffer3.data());
-    // Layer Norm.
-    LayerNorm2DWithSkipConnection(
-        batch_size, hidden_size, buffer3.data(), 1.0f, (const float*)nullptr,
-        mha.smolgen.ln1_gammas.data(), mha.smolgen.ln1_betas.data(), 1e-3f);
+    if (smolgen_dense1_int8_) {
+      smolgen_dense1_int8_->Forward(
+          batch_size, buffer2.data(), mha.smolgen.dense1_b.data(),
+          smolgen_activation_, buffer3.data(), int8_scratch);
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size, kSquares * hidden_channels, hidden_size, buffer2.data(),
+          mha.smolgen.dense1_w.data(), mha.smolgen.dense1_b.data(),
+          smolgen_activation_, buffer3.data());
+    }
 
-    // Dense 2.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size, hidden_size, generated_size, buffer3.data(),
-        mha.smolgen.dense2_w.data(), mha.smolgen.dense2_b.data(),
-        smolgen_activation_, buffer2.data());
-    // Layer Norm.
-    LayerNorm2DWithSkipConnection(
-        batch_size, generated_size, buffer2.data(), 1.0f, (const float*)nullptr,
-        mha.smolgen.ln2_gammas.data(), mha.smolgen.ln2_betas.data(), 1e-3f);
+    // Layer Norm 1 + Dense 2.
+    if (smolgen_dense2_int8_) {
+#ifdef USE_AVX512_VNNI
+      int8_scratch.quantized_input2.Resize(batch_size * hidden_size);
+      if (int8_scratch.dynamic_scales.size() < batch_size) {
+        int8_scratch.dynamic_scales.resize(batch_size);
+      }
+      if (int8_scratch.dynamic_mins.size() < batch_size) {
+        int8_scratch.dynamic_mins.resize(batch_size);
+      }
+      LayerNormAndDynamicQuantizeAvx512(
+          batch_size, hidden_size, hidden_size, buffer3.data(),
+          mha.smolgen.ln1_gammas.data(), mha.smolgen.ln1_betas.data(), 1e-3f,
+          int8_scratch.quantized_input2.data(),
+          int8_scratch.dynamic_scales.data(), int8_scratch.dynamic_mins.data());
+      smolgen_dense2_int8_->ForwardPrepared(
+          batch_size, mha.smolgen.dense2_b.data(), smolgen_activation_,
+          buffer2.data(), int8_scratch);
+#endif
+    } else {
+      run_ln(batch_size, hidden_size, buffer3.data(), 1.0f, nullptr,
+             mha.smolgen.ln1_gammas.data(), mha.smolgen.ln1_betas.data(),
+             1e-3f);
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size, hidden_size, generated_size, buffer3.data(),
+          mha.smolgen.dense2_w.data(), mha.smolgen.dense2_b.data(),
+          smolgen_activation_, buffer2.data());
+    }
 
-    // Global smolgen weights.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * heads, generated_size / heads, kSquares * kSquares,
-        buffer2.data(), smolgen_global_weights_.data(), (const float*)nullptr,
-        ACTIVATION_NONE, qk);
+    // Layer Norm 2 + Global smolgen weights.
+    if (smolgen_global_int8_) {
+#ifdef USE_AVX512_VNNI
+      const size_t total_heads = batch_size * heads;
+      const size_t gen_per_head = generated_size / heads;
+      int8_scratch.quantized_input2.Resize(batch_size * generated_size);
+      if (int8_scratch.dynamic_scales.size() < total_heads) {
+        int8_scratch.dynamic_scales.resize(total_heads);
+      }
+      if (int8_scratch.dynamic_mins.size() < total_heads) {
+        int8_scratch.dynamic_mins.resize(total_heads);
+      }
+      auto run_ln2_dyn = [&](size_t batch_begin, size_t batch_end,
+                             size_t /*tid*/) {
+        LayerNormAndDynamicQuantizeAvx512(
+            batch_end - batch_begin, generated_size, gen_per_head,
+            buffer2.data() + batch_begin * generated_size,
+            mha.smolgen.ln2_gammas.data(), mha.smolgen.ln2_betas.data(), 1e-3f,
+            int8_scratch.quantized_input2.data() + batch_begin * generated_size,
+            int8_scratch.dynamic_scales.data() + batch_begin * heads,
+            int8_scratch.dynamic_mins.data() + batch_begin * heads);
+      };
+      if (pool && pool->num_threads() > 1 && batch_size >= 2 &&
+          batch_size * generated_size >= 8192) {
+        pool->ParallelFor(batch_size, 1, run_ln2_dyn);
+      } else {
+        run_ln2_dyn(0, batch_size, 0);
+      }
+      smolgen_global_int8_->ForwardPrepared(total_heads, nullptr,
+                                            ACTIVATION_NONE, qk, int8_scratch);
+#endif
+    } else {
+      run_ln(batch_size, generated_size, buffer2.data(), 1.0f, nullptr,
+             mha.smolgen.ln2_gammas.data(), mha.smolgen.ln2_betas.data(),
+             1e-3f);
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * heads, generated_size / heads, kSquares * kSquares,
+          buffer2.data(), smolgen_global_weights_.data(), (const float*)nullptr,
+          ACTIVATION_NONE, qk);
+    }
+  }
+
+  // Q, K, V share the same input tensor `flow` and (qkv_act_scale, qkv_act_zp),
+  // so quantize `flow` once and reuse across all three projections (or reuse
+  // the fused quantized output written by the preceding LayerNorm).
+  const size_t rows = batch_size * kSquares;
+  const uint8_t* qkv_quantized = nullptr;
+  if (q_int8_) {
+    if (!qkv_already_quantized) {
+      int8_scratch.quantized_input.Resize(rows * embedding_size_);
+      q_int8_->QuantizeInput(rows * embedding_size_, flow.data(),
+                             int8_scratch.quantized_input.data(), pool);
+    }
+    qkv_quantized = int8_scratch.quantized_input.data();
   }
 
   // Q
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size_, d_model, flow.data(),
-      mha.q_w.data(), mha.q_b.data(), ACTIVATION_NONE, buffer2.data());
+  if (q_int8_) {
+    q_int8_->Forward(rows, qkv_quantized, mha.q_b.data(), ACTIVATION_NONE,
+                     buffer2.data(), int8_scratch);
+  } else {
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        rows, embedding_size_, d_model, flow.data(), mha.q_w.data(),
+        mha.q_b.data(), ACTIVATION_NONE, buffer2.data());
+  }
   // K
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size_, d_model, flow.data(),
-      mha.k_w.data(), mha.k_b.data(), ACTIVATION_NONE, buffer3.data());
+  if (k_int8_) {
+    k_int8_->Forward(rows, qkv_quantized, mha.k_b.data(), ACTIVATION_NONE,
+                     buffer3.data(), int8_scratch);
+  } else {
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        rows, embedding_size_, d_model, flow.data(), mha.k_w.data(),
+        mha.k_b.data(), ACTIVATION_NONE, buffer3.data());
+  }
 
-  // MHA (Q, K, V)
+  // MHA (Q, K, V) using stock BLAS / Eigen.
   const int head_dim = static_cast<int>(d_model / heads);
   const int row_stride = static_cast<int>(d_model);  // heads * head_dim
   const float scaling = 1.0f / sqrtf(static_cast<float>(head_dim));
+  const bool parallel_batches =
+      pool && pool->num_threads() > 1 && batch_size > 1;
 
-  // MHA is done per batch since there's a fourth dimension introduced.
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    const size_t batch_start = batch * kSquares * d_model;
+  auto run_qk_batches = [&](size_t batch_begin, size_t batch_end,
+                            size_t /*tid*/) {
+    BlasLocalSingleThreadGuard blas_guard(parallel_batches);
+    for (size_t batch = batch_begin; batch < batch_end; batch++) {
+      const size_t batch_start = batch * kSquares * d_model;
+      float* qk = &buffer4[batch * kSquares * kSquares * heads];
+      const float* q = &buffer2[batch_start];
+      const float* k = &buffer3[batch_start];
 
-    float* qk = &buffer4[batch * kSquares * kSquares * heads];
-
-    const float* q = &buffer2[batch_start];
-    const float* k = &buffer3[batch_start];
-
-    // matmul(Q, K) for all heads per batch.
-    for (size_t head = 0; head < heads; head++) {
-      const float* q_head = &q[head * head_dim];
-      const float* k_head = &k[head * head_dim];
-      float* qk_head = &qk[head * kSquares * kSquares];
-      const float beta = mha.has_smolgen ? 1.0f : 0.0f;
-      if (use_eigen) {
-        auto qk_mat = EigenMatrixMap<float>(qk_head, kSquares, kSquares);
-        qk_mat.noalias() =
-            beta * qk_mat +
-            scaling *
-                ConstEigenStridedMatrixMap<float>(
-                    k_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride))
-                    .transpose() *
-                ConstEigenStridedMatrixMap<float>(
-                    q_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride));
-      } else {
+      // matmul(Q, K) for all heads per batch.
+      for (size_t head = 0; head < heads; head++) {
+        const float* q_head = &q[head * head_dim];
+        const float* k_head = &k[head * head_dim];
+        float* qk_head = &qk[head * kSquares * kSquares];
+        const float beta = mha.has_smolgen ? 1.0f : 0.0f;
+        if (use_eigen) {
+          auto qk_mat = EigenMatrixMap<float>(qk_head, kSquares, kSquares);
+          qk_mat.noalias() =
+              beta * qk_mat +
+              scaling *
+                  ConstEigenStridedMatrixMap<float>(
+                      k_head, head_dim, kSquares,
+                      Eigen::OuterStride<>(row_stride))
+                      .transpose() *
+                  ConstEigenStridedMatrixMap<float>(
+                      q_head, head_dim, kSquares,
+                      Eigen::OuterStride<>(row_stride));
+        } else {
 #ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
-                    head_dim, scaling, q_head, row_stride, k_head, row_stride,
-                    beta, qk_head, kSquares);
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares,
+                      kSquares, head_dim, scaling, q_head, row_stride, k_head,
+                      row_stride, beta, qk_head, kSquares);
 #else
-        // Should never get here.
-        throw Exception("Blas backend internal error");
+          // Should never get here.
+          throw Exception("Blas backend internal error");
 #endif
+        }
       }
     }
+  };
+  if (parallel_batches) {
+    pool->ParallelFor(batch_size, 1, run_qk_batches);
+  } else {
+    run_qk_batches(0, batch_size, 0);
   }
 
   // Apply Softmax.
   float* qk = buffer4.data();
-  for (size_t row_offset = 0;
-       row_offset < batch_size * heads * kSquares * kSquares;
-       row_offset += kSquares) {
+  const size_t total_heads = batch_size * heads;
+  auto run_softmax = [&](size_t head_begin, size_t head_end, size_t /*tid*/) {
+    for (size_t linear_head = head_begin; linear_head < head_end;
+         ++linear_head) {
+      float* head_qk = qk + linear_head * kSquares * kSquares;
+      for (size_t square = 0; square < kSquares; ++square) {
 #if defined(USE_ISPC)
-    if (!use_eigen) {
-      ispc::SoftmaxActivation(kSquares, qk + row_offset, qk + row_offset);
-      continue;
-    }
+        if (!use_eigen) {
+          ispc::SoftmaxActivation(kSquares, head_qk + square * kSquares,
+                                  head_qk + square * kSquares);
+          continue;
+        }
 #endif
-    SoftmaxActivation(kSquares, qk + row_offset, qk + row_offset);
-  }
-
-  // V
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size_, d_model, flow.data(),
-      mha.v_w.data(), mha.v_b.data(), ACTIVATION_NONE, buffer3.data());
-
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    const size_t batch_start = batch * kSquares * d_model;
-    // matmul(softmax(QK), V) for all heads per batch.
-    float* attention = &buffer2[batch_start];
-    const float* v = &buffer3[batch_start];
-    const float* batch_qk = &buffer4[batch * kSquares * kSquares * heads];
-    for (size_t head = 0; head < heads; head++) {
-      const float* qk_head = &batch_qk[head * kSquares * kSquares];
-      const float* v_head = &v[head * head_dim];
-      float* attn_head = &attention[head * head_dim];
-      if (use_eigen) {
-        auto attn_mat = EigenStridedMatrixMap<float>(
-            attn_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride));
-        attn_mat.noalias() =
-            ConstEigenStridedMatrixMap<float>(v_head, head_dim, kSquares,
-                                              Eigen::OuterStride<>(row_stride)) *
-            ConstEigenMatrixMap<float>(qk_head, kSquares, kSquares);
-      } else {
-#ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, kSquares,
-                    head_dim, kSquares, 1.0f, qk_head, kSquares, v_head,
-                    row_stride, 0.0f, attn_head, row_stride);
-#else
-        // Should never get here.
-        throw Exception("Blas backend internal error");
-#endif
+        SoftmaxActivation(kSquares, head_qk + square * kSquares,
+                          head_qk + square * kSquares);
       }
     }
+  };
+  if (pool && pool->num_threads() > 1 && total_heads >= 4) {
+    pool->ParallelFor(total_heads, 1, run_softmax);
+  } else {
+    run_softmax(0, total_heads, 0);
+  }
+
+  // V (reuses `qkv_quantized` from Q and K).
+  if (v_int8_) {
+    v_int8_->Forward(rows, qkv_quantized, mha.v_b.data(), ACTIVATION_NONE,
+                     buffer3.data(), int8_scratch);
+  } else {
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        rows, embedding_size_, d_model, flow.data(), mha.v_w.data(),
+        mha.v_b.data(), ACTIVATION_NONE, buffer3.data());
+  }
+
+  auto run_sv_batches = [&](size_t batch_begin, size_t batch_end,
+                            size_t /*tid*/) {
+    BlasLocalSingleThreadGuard blas_guard(parallel_batches);
+    for (size_t batch = batch_begin; batch < batch_end; batch++) {
+      const size_t batch_start = batch * kSquares * d_model;
+      // matmul(softmax(QK), V) for all heads per batch.
+      float* attention = &buffer2[batch_start];
+      const float* v = &buffer3[batch_start];
+      const float* batch_qk = &buffer4[batch * kSquares * kSquares * heads];
+      for (size_t head = 0; head < heads; head++) {
+        const float* qk_head = &batch_qk[head * kSquares * kSquares];
+        const float* v_head = &v[head * head_dim];
+        float* attn_head = &attention[head * head_dim];
+        if (use_eigen) {
+          auto attn_mat = EigenStridedMatrixMap<float>(
+              attn_head, head_dim, kSquares, Eigen::OuterStride<>(row_stride));
+          attn_mat.noalias() =
+              ConstEigenStridedMatrixMap<float>(
+                  v_head, head_dim, kSquares,
+                  Eigen::OuterStride<>(row_stride)) *
+              ConstEigenMatrixMap<float>(qk_head, kSquares, kSquares);
+        } else {
+#ifdef USE_BLAS
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, kSquares,
+                      head_dim, kSquares, 1.0f, qk_head, kSquares, v_head,
+                      row_stride, 0.0f, attn_head, row_stride);
+#else
+          // Should never get here.
+          throw Exception("Blas backend internal error");
+#endif
+        }
+      }
+    }
+  };
+  if (parallel_batches) {
+    pool->ParallelFor(batch_size, 1, run_sv_batches);
+  } else {
+    run_sv_batches(0, batch_size, 0);
   }
 
   // Fully connected final MHA layer.
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, d_model, embedding_size_, buffer2.data(),
-      mha.dense_w.data(), mha.dense_b.data(), ACTIVATION_NONE, buffer3.data());
+  if (dense_int8_) {
+    dense_int8_->Forward(rows, buffer2.data(), mha.dense_b.data(),
+                         ACTIVATION_NONE, buffer3.data(), int8_scratch);
+  } else {
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        rows, d_model, embedding_size_, buffer2.data(), mha.dense_w.data(),
+        mha.dense_b.data(), ACTIVATION_NONE, buffer3.data());
+  }
 
-  // Layer Norm + skip connection.
-  LayerNorm2DWithSkipConnection(batch_size * kSquares, embedding_size_,
-                                buffer3.data(), alpha_, flow.data(),
-                                weights_.ln1_gammas.data(),
-                                weights_.ln1_betas.data(), default_epsilon_);
+  // Layer Norm + skip connection, fused with FFN1 input quantization on
+  // AVX-512 VNNI.
+  bool ffn1_prequantized = false;
+#ifdef USE_AVX512_VNNI
+  if (use_avx512_int8_ && ffn_dense1_int8_) {
+    int8_scratch.quantized_input.Resize(rows * embedding_size_);
+    run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
+           weights_.ln1_gammas.data(), weights_.ln1_betas.data(),
+           default_epsilon_, int8_scratch.quantized_input.data(),
+           ffn_dense1_int8_->inverse_input_scale(),
+           static_cast<float>(ffn_dense1_int8_->input_zero_point()));
+    ffn1_prequantized = true;
+  }
+#endif
+  if (!ffn1_prequantized) {
+    run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
+           weights_.ln1_gammas.data(), weights_.ln1_betas.data(),
+           default_epsilon_);
+  }
   std::swap(buffer3, flow);
 
-  // FFN.
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size_, ffn_hidden_size, flow.data(),
-      ffn.dense1_w.data(), ffn.dense1_b.data(), ffn_activation_,
-      buffer4.data());
+  // FFN: on AVX-512 VNNI when both FFN layers are INT8, fuse FFN1 activation +
+  // requantization directly into `quantized_input2` so FFN2 skips FP32 buffer4
+  // write/read and the wide QuantizeInput pass completely.
+#ifdef USE_AVX512_VNNI
+  const bool fuse_ffn_pair = ffn_dense1_int8_ && ffn_dense2_int8_;
+#else
+  const bool fuse_ffn_pair = false;
+#endif
+  if (fuse_ffn_pair) {
+    if (!ffn1_prequantized) {
+      int8_scratch.quantized_input.Resize(rows * embedding_size_);
+      ffn_dense1_int8_->QuantizeInput(rows * embedding_size_, flow.data(),
+                                      int8_scratch.quantized_input.data(),
+                                      pool);
+    }
+    int8_scratch.quantized_input2.Resize(rows * ffn_hidden_size);
+    ffn_dense1_int8_->ForwardQuantized(
+        rows, int8_scratch.quantized_input.data(), ffn.dense1_b.data(),
+        ffn_activation_, ffn_dense2_int8_->inverse_input_scale(),
+        ffn_dense2_int8_->input_zero_point(),
+        int8_scratch.quantized_input2.data(), int8_scratch);
+    ffn_dense2_int8_->Forward(rows, int8_scratch.quantized_input2.data(),
+                              ffn.dense2_b.data(), ACTIVATION_NONE,
+                              buffer3.data(), int8_scratch);
+  } else {
+    if (ffn_dense1_int8_) {
+      if (ffn1_prequantized) {
+        ffn_dense1_int8_->Forward(rows, int8_scratch.quantized_input.data(),
+                                  ffn.dense1_b.data(), ffn_activation_,
+                                  buffer4.data(), int8_scratch);
+      } else {
+        ffn_dense1_int8_->Forward(rows, flow.data(), ffn.dense1_b.data(),
+                                  ffn_activation_, buffer4.data(),
+                                  int8_scratch);
+      }
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          rows, embedding_size_, ffn_hidden_size, flow.data(),
+          ffn.dense1_w.data(), ffn.dense1_b.data(), ffn_activation_,
+          buffer4.data());
+    }
 
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, ffn_hidden_size, ffn.dense2_b.size(),
-      buffer4.data(), ffn.dense2_w.data(), ffn.dense2_b.data(), ACTIVATION_NONE,
-      buffer3.data());
+    if (ffn_dense2_int8_) {
+      ffn_dense2_int8_->Forward(rows, buffer4.data(), ffn.dense2_b.data(),
+                                ACTIVATION_NONE, buffer3.data(), int8_scratch);
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          rows, ffn_hidden_size, ffn.dense2_b.size(), buffer4.data(),
+          ffn.dense2_w.data(), ffn.dense2_b.data(), ACTIVATION_NONE,
+          buffer3.data());
+    }
+  }
 
-  // Layer Norm + skip connection.
-  LayerNorm2DWithSkipConnection(batch_size * kSquares, embedding_size_,
-                                buffer3.data(), alpha_, flow.data(),
-                                weights_.ln2_gammas.data(),
-                                weights_.ln2_betas.data(), default_epsilon_);
+  // Layer Norm + skip connection, optionally fused with next encoder's QKV
+  // and smolgen_compress input quantization.
+  bool next_qkv_quantized = false;
+  if (next_smol_compress_quantized) *next_smol_compress_quantized = false;
+#ifdef USE_AVX512_VNNI
+  if (use_avx512_int8_ && next_qkv_int8) {
+    int8_scratch.quantized_input.Resize(rows * embedding_size_);
+    uint8_t* dyn_quantized = nullptr;
+    float* dyn_scales = nullptr;
+    float* dyn_mins = nullptr;
+    if (next_has_smol_compress && next_smol_compress_quantized &&
+        embedding_size_ == 256) {
+      int8_scratch.quantized_input2.Resize(rows * embedding_size_);
+      if (int8_scratch.dynamic_scales.size() < rows) {
+        int8_scratch.dynamic_scales.resize(rows);
+      }
+      if (int8_scratch.dynamic_mins.size() < rows) {
+        int8_scratch.dynamic_mins.resize(rows);
+      }
+      dyn_quantized = int8_scratch.quantized_input2.data();
+      dyn_scales = int8_scratch.dynamic_scales.data();
+      dyn_mins = int8_scratch.dynamic_mins.data();
+      *next_smol_compress_quantized = true;
+    }
+    run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
+           weights_.ln2_gammas.data(), weights_.ln2_betas.data(),
+           default_epsilon_, int8_scratch.quantized_input.data(),
+           next_qkv_int8->inverse_input_scale(),
+           static_cast<float>(next_qkv_int8->input_zero_point()), dyn_quantized,
+           dyn_scales, dyn_mins);
+    next_qkv_quantized = true;
+  }
+#else
+  (void)next_qkv_int8;
+  (void)next_has_smol_compress;
+#endif
+  if (!next_qkv_quantized) {
+    run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
+           weights_.ln2_gammas.data(), weights_.ln2_betas.data(),
+           default_epsilon_);
+  }
   std::swap(buffer3, flow);
+  return next_qkv_quantized;
 }
 
 template <bool use_eigen>
-AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
-                                        size_t input_channels,
-                                        bool has_residual_tower,
-                                        bool is_pe_dense_embedding,
-                                        ActivationFunction default_activation,
-                                        ActivationFunction smolgen_activation,
-                                        ActivationFunction ffn_activation)
+AttentionBody<use_eigen>::AttentionBody(
+    const MultiHeadWeights& weights, size_t input_channels,
+    bool has_residual_tower, bool is_pe_dense_embedding,
+    ActivationFunction default_activation,
+    ActivationFunction smolgen_activation, ActivationFunction ffn_activation,
+    bool use_int8, const Int8Weights* int8_weights)
     : BaseLayer<use_eigen>(weights.ip_emb_b.size() * kSquares),
       weights_(weights),
       input_channels_(input_channels),
@@ -472,15 +938,72 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
       is_pe_dense_embedding_(is_pe_dense_embedding),
       default_activation_(default_activation),
       ffn_activation_(ffn_activation),
-      alpha_(static_cast<float>(pow(2.0 * weights.encoder.size(), -0.25))) {
+      alpha_(static_cast<float>(pow(2.0 * weights.encoder.size(), -0.25))),
+      use_avx512_int8_(
+#ifdef USE_AVX512_VNNI
+          use_int8 && CpuSupportsAvx512Vnni()
+#else
+          false
+#endif
+      ) {
   if (embedding_size_ == 0) {
     throw Exception("Attention body embedding size must be positive.");
   }
-  for (const auto& layer : weights.encoder) {
-    encoders_.emplace_back(layer, weights.smolgen_w, embedding_size_,
-                           weights.encoder_head_count, smolgen_activation,
-                           ffn_activation, alpha_,
-                           is_pe_dense_embedding ? 1e-3f : 1e-6f);
+  const DynamicInt8Weights* smolgen_global_ptr = nullptr;
+#ifdef USE_AVX512_VNNI
+  if (use_avx512_int8_ && int8_weights != nullptr &&
+      !weights.smolgen_w.empty()) {
+    bool any_int8_smolgen = false;
+    size_t gen_per_head = 0;
+    for (size_t i = 0;
+         i < weights.encoder.size() && i < int8_weights->encoder.size(); ++i) {
+      const auto& layer = weights.encoder[i];
+      const auto& enc_i8 = int8_weights->encoder[i];
+      if ((enc_i8.mha.has_qkv_int8 || enc_i8.mha.has_dense_int8) &&
+          layer.mha.has_smolgen) {
+        any_int8_smolgen = true;
+        gen_per_head =
+            layer.mha.smolgen.dense2_b.size() / weights.encoder_head_count;
+        break;
+      }
+    }
+    if (any_int8_smolgen && gen_per_head > 0 &&
+        weights.smolgen_w.size() == kSquares * kSquares * gen_per_head) {
+      smolgen_global_int8_.emplace(weights.smolgen_w.data(),
+                                   kSquares * kSquares, gen_per_head);
+      smolgen_global_ptr = &(*smolgen_global_int8_);
+    }
+    bool any_int8_enc = false;
+    for (const auto& enc_i8 : int8_weights->encoder) {
+      if (enc_i8.mha.has_qkv_int8 || enc_i8.mha.has_dense_int8 ||
+          enc_i8.ffn.has_dense1_int8 || enc_i8.ffn.has_dense2_int8) {
+        any_int8_enc = true;
+        break;
+      }
+    }
+    if (any_int8_enc && is_pe_dense_embedding &&
+        !weights.ip_emb_ffn.dense1_b.empty()) {
+      const auto& ffn = weights.ip_emb_ffn;
+      const size_t ffn_hidden_size = ffn.dense1_b.size();
+      ip_emb_ffn_d1_int8_.emplace(ffn.dense1_w.data(), ffn_hidden_size,
+                                  embedding_size_);
+      ip_emb_ffn_d2_int8_.emplace(ffn.dense2_w.data(), ffn.dense2_b.size(),
+                                  ffn_hidden_size);
+    }
+  }
+#else
+  (void)use_avx512_int8_;
+#endif
+  for (size_t i = 0; i < weights.encoder.size(); ++i) {
+    const Int8Weights::EncoderLayer* enc_i8 =
+        (int8_weights != nullptr && i < int8_weights->encoder.size())
+            ? &int8_weights->encoder[i]
+            : nullptr;
+    encoders_.emplace_back(weights.encoder[i], weights.smolgen_w,
+                           embedding_size_, weights.encoder_head_count,
+                           smolgen_activation, ffn_activation, alpha_,
+                           is_pe_dense_embedding ? 1e-3f : 1e-6f, use_int8,
+                           smolgen_global_ptr, enc_i8);
   }
 }
 
@@ -579,35 +1102,92 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
   }
 
   // FFN in embedding for new encoding.
+  bool qkv_quantized = false;
   if (is_pe_dense_embedding_) {
     const auto& ffn = weights_.ip_emb_ffn;
     const size_t ffn_hidden_size = ffn.dense1_b.size();
     GrowBuffer(buffer3, batch_size * kSquares * ffn_hidden_size);
     GrowBuffer(buffer2, batch_size * kSquares * ffn.dense2_b.size());
     // FFN dense 1.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * kSquares, embedding_size_, ffn_hidden_size, flow.data(),
-        ffn.dense1_w.data(), ffn.dense1_b.data(), ffn_activation_,
-        buffer3.data());
+    if (ip_emb_ffn_d1_int8_) {
+      ip_emb_ffn_d1_int8_->Forward(batch_size * kSquares, flow.data(),
+                                   ffn.dense1_b.data(), ffn_activation_,
+                                   buffer3.data(), workspace.int8);
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * kSquares, embedding_size_, ffn_hidden_size, flow.data(),
+          ffn.dense1_w.data(), ffn.dense1_b.data(), ffn_activation_,
+          buffer3.data());
+    }
 
     // FFN dense 2.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * kSquares, ffn_hidden_size, ffn.dense2_b.size(),
-        buffer3.data(), ffn.dense2_w.data(), ffn.dense2_b.data(),
-        ACTIVATION_NONE, buffer2.data());
+    if (ip_emb_ffn_d2_int8_) {
+      ip_emb_ffn_d2_int8_->Forward(batch_size * kSquares, buffer3.data(),
+                                   ffn.dense2_b.data(), ACTIVATION_NONE,
+                                   buffer2.data(), workspace.int8);
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * kSquares, ffn_hidden_size, ffn.dense2_b.size(),
+          buffer3.data(), ffn.dense2_w.data(), ffn.dense2_b.data(),
+          ACTIVATION_NONE, buffer2.data());
+    }
 
-    // Layer Norm.
-    LayerNorm2DWithSkipConnection(batch_size * kSquares, ffn.dense2_b.size(),
-                                  buffer2.data(), alpha_, flow.data(),
-                                  weights_.ip_emb_ffn_ln_gammas.data(),
-                                  weights_.ip_emb_ffn_ln_betas.data(), 1e-3f);
+    // Layer Norm (optionally fused with encoder[0]'s QKV quantization).
+#ifdef USE_AVX512_VNNI
+    const Int8Layer* first_qkv =
+        !encoders_.empty() ? encoders_[0].q_int8() : nullptr;
+    if (use_avx512_int8_ && first_qkv &&
+        ffn.dense2_b.size() == embedding_size_) {
+      const size_t ln_rows = batch_size * kSquares;
+      const size_t ln_channels = ffn.dense2_b.size();
+      workspace.int8.quantized_input.Resize(ln_rows * ln_channels);
+      uint8_t* q_out = workspace.int8.quantized_input.data();
+      const float inv_s = first_qkv->inverse_input_scale();
+      const float zp = static_cast<float>(first_qkv->input_zero_point());
+      if (workspace.pool && workspace.pool->num_threads() > 1 &&
+          ln_rows >= 64) {
+        workspace.pool->ParallelFor(
+            ln_rows, 16,
+            [&](size_t row_begin, size_t row_end, size_t /*tid*/) {
+              LayerNorm2DWithSkipAndQuantizeAvx512(
+                  row_end - row_begin, ln_channels,
+                  buffer2.data() + row_begin * ln_channels, alpha_,
+                  flow.data() + row_begin * ln_channels,
+                  weights_.ip_emb_ffn_ln_gammas.data(),
+                  weights_.ip_emb_ffn_ln_betas.data(), 1e-3f,
+                  q_out + row_begin * ln_channels, inv_s, zp);
+            });
+      } else {
+        LayerNorm2DWithSkipAndQuantizeAvx512(
+            ln_rows, ln_channels, buffer2.data(), alpha_, flow.data(),
+            weights_.ip_emb_ffn_ln_gammas.data(),
+            weights_.ip_emb_ffn_ln_betas.data(), 1e-3f, q_out, inv_s, zp);
+      }
+      qkv_quantized = true;
+    }
+#endif
+    if (!qkv_quantized) {
+      LayerNorm2DWithSkipConnection(batch_size * kSquares, ffn.dense2_b.size(),
+                                    buffer2.data(), alpha_, flow.data(),
+                                    weights_.ip_emb_ffn_ln_gammas.data(),
+                                    weights_.ip_emb_ffn_ln_betas.data(), 1e-3f);
+    }
 
     std::swap(flow, buffer2);
   }
 
   // Attention body encoders.
-  for (const auto& encoder : encoders_) {
-    encoder.Eval(batch_size, flow, buffer2, buffer3, buffer4);
+  bool smol_quantized = false;
+  for (size_t i = 0; i < encoders_.size(); ++i) {
+    const Int8Layer* next_qkv =
+        (i + 1 < encoders_.size()) ? encoders_[i + 1].q_int8() : nullptr;
+    const bool next_smol = (i + 1 < encoders_.size()) &&
+                           encoders_[i + 1].has_smolgen_compress_int8();
+    bool next_smol_quantized = false;
+    qkv_quantized = encoders_[i].Eval(
+        batch_size, flow, buffer2, buffer3, buffer4, workspace, qkv_quantized,
+        next_qkv, smol_quantized, next_smol, &next_smol_quantized);
+    smol_quantized = next_smol_quantized;
   }
 
   std::memcpy(output, flow.data(),
@@ -619,22 +1199,45 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
     const MultiHeadWeights::PolicyHead& weights,
     const std::vector<float>& smolgen_global_weights, size_t input_channels,
     bool attention_body, ActivationFunction default_activation,
-    ActivationFunction smolgen_activation, ActivationFunction ffn_activation)
+    ActivationFunction smolgen_activation, ActivationFunction ffn_activation,
+    bool use_int8, bool input_is_nhwc)
     : BaseLayer<use_eigen>(kAttentionPolicyOutputs),
       weights_(weights),
       input_channels_(input_channels),
       attention_body_(attention_body),
-      default_activation_(default_activation) {
+      input_is_nhwc_(input_is_nhwc || attention_body),
+      default_activation_(default_activation),
+      use_avx512_int8_(
+#ifdef USE_AVX512_VNNI
+          use_int8 && CpuSupportsAvx512Vnni()
+#else
+          false
+#endif
+      ) {
   const size_t policy_embedding_size = weights.ip_pol_b.size();
   if (weights.ip2_pol_b.empty()) {
     throw Exception("Attention policy head d_model must be positive.");
   }
+#ifdef USE_AVX512_VNNI
+  if (use_avx512_int8_ && !weights.ip_pol_w.empty()) {
+    const size_t policy_d_model = weights.ip2_pol_b.size();
+    ip_pol_int8_.emplace(weights.ip_pol_w.data(), policy_embedding_size,
+                         input_channels_);
+    ip2_pol_int8_.emplace(weights.ip2_pol_w.data(), policy_d_model,
+                          policy_embedding_size);
+    ip3_pol_int8_.emplace(weights.ip3_pol_w.data(), policy_d_model,
+                          policy_embedding_size);
+  }
+#else
+  (void)use_avx512_int8_;
+#endif
   for (const auto& layer : weights.pol_encoder) {
     encoders_.emplace_back(
         layer, smolgen_global_weights, policy_embedding_size,
         weights.pol_encoder_head_count,
         attention_body ? smolgen_activation : ACTIVATION_NONE,
-        attention_body ? ffn_activation : ACTIVATION_SELU, 1.0f, 1e-6f);
+        attention_body ? ffn_activation : ACTIVATION_SELU, 1.0f, 1e-6f,
+        use_int8);
   }
 }
 
@@ -648,7 +1251,7 @@ void AttentionPolicyHead<use_eigen>::Eval(
   std::vector<float>& buffer4 = workspace.buffers[3];
 
   const float* embedding_input = input;
-  if (!attention_body_) {
+  if (!input_is_nhwc_) {
     GrowBuffer(buffer2, batch_size * kSquares * input_channels_);
     NchwToNhwc(batch_size, input_channels_, input, buffer2.data());
     embedding_input = buffer2.data();
@@ -656,87 +1259,127 @@ void AttentionPolicyHead<use_eigen>::Eval(
 
   const size_t policy_embedding_size = weights_.ip_pol_b.size();
   GrowBuffer(flow, batch_size * kSquares * policy_embedding_size);
-  // Policy Embedding.
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, input_channels_, policy_embedding_size,
-      embedding_input, weights_.ip_pol_w.data(), weights_.ip_pol_b.data(),
+  const ActivationFunction policy_activation =
       attention_body_
           ? default_activation_
-          : ACTIVATION_SELU,  // SELU activation hardcoded for apmish nets.
-      flow.data());
+          : ACTIVATION_SELU;  // SELU activation hardcoded for apmish nets.
+  // Policy Embedding.
+  if (ip_pol_int8_) {
+    ip_pol_int8_->Forward(batch_size * kSquares, embedding_input,
+                          weights_.ip_pol_b.data(), policy_activation,
+                          flow.data(), workspace.int8);
+  } else {
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        batch_size * kSquares, input_channels_, policy_embedding_size,
+        embedding_input, weights_.ip_pol_w.data(), weights_.ip_pol_b.data(),
+        policy_activation, flow.data());
+  }
 
   for (const auto& encoder : encoders_) {
-    encoder.Eval(batch_size, flow, buffer2, buffer3, buffer4);
+    encoder.Eval(batch_size, flow, buffer2, buffer3, buffer4, workspace);
   }
 
   const size_t policy_d_model = weights_.ip2_pol_b.size();
   GrowBuffer(buffer2, batch_size * kSquares * policy_d_model);
   GrowBuffer(buffer3, batch_size * kSquares * policy_d_model);
 
-  // Q
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, policy_embedding_size, policy_d_model, flow.data(),
-      weights_.ip2_pol_w.data(), weights_.ip2_pol_b.data(), ACTIVATION_NONE,
-      buffer2.data());
-  // K
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, policy_embedding_size, policy_d_model, flow.data(),
-      weights_.ip3_pol_w.data(), weights_.ip3_pol_b.data(), ACTIVATION_NONE,
-      buffer3.data());
-  const int policy_d_model_int = static_cast<int>(policy_d_model);
-  const float scaling = 1.0f / sqrtf(static_cast<float>(policy_d_model_int));
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    const float* q_batch = &buffer2[batch * kSquares * policy_d_model];
-    const float* k_batch = &buffer3[batch * kSquares * policy_d_model];
-    float* logits_batch = output + batch * kAttentionPolicyOutputs;
-    if (use_eigen) {
-      auto logits_mat = EigenMatrixMap<float>(logits_batch, kSquares, kSquares);
-      logits_mat.noalias() =
-          scaling *
-          ConstEigenMatrixMap<float>(k_batch, policy_d_model_int, kSquares)
-              .transpose() *
-          ConstEigenMatrixMap<float>(q_batch, policy_d_model_int, kSquares);
+  if (ip2_pol_int8_ && ip3_pol_int8_) {
+    ip2_pol_int8_->PrepareDynamicRows(batch_size * kSquares, flow.data(),
+                                      workspace.int8);
+    ip2_pol_int8_->ForwardPrepared(batch_size * kSquares,
+                                   weights_.ip2_pol_b.data(), ACTIVATION_NONE,
+                                   buffer2.data(), workspace.int8);
+    ip3_pol_int8_->ForwardPrepared(batch_size * kSquares,
+                                   weights_.ip3_pol_b.data(), ACTIVATION_NONE,
+                                   buffer3.data(), workspace.int8);
+  } else {
+    // Q
+    if (ip2_pol_int8_) {
+      ip2_pol_int8_->Forward(batch_size * kSquares, flow.data(),
+                             weights_.ip2_pol_b.data(), ACTIVATION_NONE,
+                             buffer2.data(), workspace.int8);
     } else {
-#ifdef USE_BLAS
-      cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
-                  policy_d_model_int, scaling, q_batch, policy_d_model_int,
-                  k_batch, policy_d_model_int, 0.0f, logits_batch, kSquares);
-#else
-      // Should never get here.
-      throw Exception("Blas backend internal error");
-#endif
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * kSquares, policy_embedding_size, policy_d_model,
+          flow.data(), weights_.ip2_pol_w.data(), weights_.ip2_pol_b.data(),
+          ACTIVATION_NONE, buffer2.data());
+    }
+    // K
+    if (ip3_pol_int8_) {
+      ip3_pol_int8_->Forward(batch_size * kSquares, flow.data(),
+                             weights_.ip3_pol_b.data(), ACTIVATION_NONE,
+                             buffer3.data(), workspace.int8);
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * kSquares, policy_embedding_size, policy_d_model,
+          flow.data(), weights_.ip3_pol_w.data(), weights_.ip3_pol_b.data(),
+          ACTIVATION_NONE, buffer3.data());
     }
   }
-  // Promotion offset calculation.
-  for (size_t batch = 0; batch < batch_size; batch++) {
-    float* logits = output + batch * kAttentionPolicyOutputs;
-    float promotion_offsets[4][8];
-    // This is so small that SGEMM seems slower.
-    for (int promo_idx = 0; promo_idx < 4; promo_idx++) {
-      for (int file = 0; file < 8; file++) {
-        float sum = 0;
-        for (size_t channel = 0; channel < policy_d_model; channel++) {
-          sum += buffer3[batch * kSquares * policy_d_model +
-                         (56 + file) * policy_d_model + channel] *
-                 weights_.ip4_pol_w[promo_idx * policy_d_model + channel];
+
+  const int policy_d_model_int = static_cast<int>(policy_d_model);
+  const float scaling = 1.0f / sqrtf(static_cast<float>(policy_d_model_int));
+  BlasThreadPool* pool = workspace.pool;
+  const bool parallel_batches =
+      pool && pool->num_threads() > 1 && batch_size > 1;
+  auto run_policy_qk = [&](size_t batch_begin, size_t batch_end,
+                           size_t /*tid*/) {
+    BlasLocalSingleThreadGuard blas_guard(parallel_batches);
+    for (size_t batch = batch_begin; batch < batch_end; batch++) {
+      const float* q_batch = &buffer2[batch * kSquares * policy_d_model];
+      const float* k_batch = &buffer3[batch * kSquares * policy_d_model];
+      float* logits_batch = output + batch * kAttentionPolicyOutputs;
+      if (use_eigen) {
+        auto logits_mat =
+            EigenMatrixMap<float>(logits_batch, kSquares, kSquares);
+        logits_mat.noalias() =
+            scaling *
+            ConstEigenMatrixMap<float>(k_batch, policy_d_model_int, kSquares)
+                .transpose() *
+            ConstEigenMatrixMap<float>(q_batch, policy_d_model_int, kSquares);
+      } else {
+#ifdef USE_BLAS
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
+                    policy_d_model_int, scaling, q_batch, policy_d_model_int,
+                    k_batch, policy_d_model_int, 0.0f, logits_batch, kSquares);
+#else
+        // Should never get here.
+        throw Exception("Blas backend internal error");
+#endif
+      }
+      // Promotion offset calculation.
+      float promotion_offsets[4][8];
+      // This is so small that SGEMM seems slower.
+      for (int promo_idx = 0; promo_idx < 4; promo_idx++) {
+        for (int file = 0; file < 8; file++) {
+          float sum = 0;
+          for (size_t channel = 0; channel < policy_d_model; channel++) {
+            sum += k_batch[(56 + file) * policy_d_model + channel] *
+                   weights_.ip4_pol_w[promo_idx * policy_d_model + channel];
+          }
+          promotion_offsets[promo_idx][file] = sum;
         }
-        promotion_offsets[promo_idx][file] = sum;
       }
-    }
-    for (int promo_idx = 0; promo_idx < 3; promo_idx++) {
-      for (int file = 0; file < 8; file++) {
-        promotion_offsets[promo_idx][file] += promotion_offsets[3][file];
+      for (int promo_idx = 0; promo_idx < 3; promo_idx++) {
+        for (int file = 0; file < 8; file++) {
+          promotion_offsets[promo_idx][file] += promotion_offsets[3][file];
+        }
       }
-    }
-    for (int rank_offset = 0; rank_offset < 8; rank_offset++) {  // y in cuda
-      for (int file = 0; file < 8; file++) {                     // w in cuda
-        for (int promo_idx = 0; promo_idx < 3; promo_idx++) {    // c in cuda
-          logits[64 * 64 + 24 * rank_offset + 3 * file + promo_idx] =
-              logits[(48 + rank_offset) * 64 + 56 + file] +
-              promotion_offsets[promo_idx][file];
+      for (int rank_offset = 0; rank_offset < 8; rank_offset++) {  // y in cuda
+        for (int file = 0; file < 8; file++) {                     // w in cuda
+          for (int promo_idx = 0; promo_idx < 3; promo_idx++) {    // c in cuda
+            logits_batch[64 * 64 + 24 * rank_offset + 3 * file + promo_idx] =
+                logits_batch[(48 + rank_offset) * 64 + 56 + file] +
+                promotion_offsets[promo_idx][file];
+          }
         }
       }
     }
+  };
+  if (parallel_batches) {
+    pool->ParallelFor(batch_size, 1, run_policy_qk);
+  } else {
+    run_policy_qk(0, batch_size, 0);
   }
 }
 

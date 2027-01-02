@@ -403,15 +403,39 @@ if get_option('build_backends')
     blas_files = [
     'src/neural/backends/blas/convolution1.cc',
     'src/neural/backends/blas/fully_connected_layer.cc',
+    'src/neural/backends/blas/int8/int8_helpers.cc',
+    'src/neural/backends/blas/int8/int8_layers.cc',
     'src/neural/backends/blas/layers.cc',
     'src/neural/backends/blas/se_unit.cc',
     'src/neural/backends/blas/network_blas.cc',
     'src/neural/backends/blas/winograd_convolution3.cc'
     ]
 
+    if host_machine.cpu_family() == 'x86_64'
+      avx512_vnni_args = cc.get_argument_syntax() == 'msvc' ? ['/arch:AVX512'] : ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl', '-mavx512vnni']
+      avx512_vnni_check = '''
+        #include <immintrin.h>
+        __m512i f(__m512i a, __m512i b, __m512i c) {
+          return _mm512_dpbusd_epi32(a, b, c);
+        }
+      '''
+      if cc.compiles(avx512_vnni_check, args: avx512_vnni_args, name: 'AVX-512 VNNI intrinsics')
+        add_project_arguments('-DUSE_AVX512_VNNI', language : 'cpp')
+        blas_vnni_avx512_file = 'src/neural/backends/blas/int8/int8_vnni_avx512.cc'
+        blas_vnni_avx512_args = avx512_vnni_args
+      endif
+    endif
+
     shared_files = [
     'src/neural/backends/shared/activation.cc',
     'src/neural/backends/shared/winograd_filter.cc',
+    ]
+
+    blas_int8_test_files = [
+      'src/neural/backends/blas/int8/int8_vnni_test.cc',
+      'src/neural/backends/blas/int8/int8_layers.cc',
+      'src/neural/backends/blas/int8/int8_helpers.cc',
+      'src/neural/backends/shared/activation.cc',
     ]
 
     files += blas_files
@@ -421,6 +445,7 @@ if get_option('build_backends')
       files += iscp_gen.process('src/neural/backends/blas/winograd_transform.ispc')
       files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
       files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
+      blas_int8_test_files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
       add_project_arguments('-DUSE_ISPC', language : 'cpp')
     endif
 
@@ -1114,6 +1139,18 @@ configure_file(output : 'default_backend.h',
 
 
 backend_objects = []
+blas_vnni_objects = []
+
+if is_variable('blas_vnni_avx512_file')
+  blas_vnni_avx512_sl = static_library(
+      'blas_vnni_avx512', [blas_vnni_avx512_file],
+      cpp_args: blas_vnni_avx512_args,
+      include_directories: includes,
+      install: false, build_by_default: false)
+  blas_vnni_objects += blas_vnni_avx512_sl.extract_objects(blas_vnni_avx512_file)
+endif
+
+backend_objects += blas_vnni_objects
 
 if is_variable('cuda_files')
   cudasl = static_library('cuda_backend', cuda_files + pb_files,
@@ -1186,6 +1223,15 @@ if get_option('gtest')
     'src/neural/network_legacy.cc', 'src/utils/weights_adapter.cc', pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]
   ), timeout: 90)
+
+  if is_variable('blas_vnni_avx512_file')
+    test('BlasInt8VnniTest',
+      executable('int8_vnni_test', blas_int8_test_files,
+        include_directories: includes, link_with: lc0_lib,
+        dependencies: [gtest, deps],
+        objects: blas_vnni_objects),
+      args: '--gtest_output=xml:int8_vnni_test.xml', timeout: 90)
+  endif
 
   test('HashCat',
     executable('hashcat_test', 'src/utils/hashcat_test.cc',

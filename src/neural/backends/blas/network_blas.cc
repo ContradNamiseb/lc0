@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <optional>
 
 #include "neural/backends/blas/blas.h"
 #include "neural/backends/blas/layers.h"
@@ -33,13 +34,85 @@
 #include "neural/tables/policy_map.h"
 #include "utils/numa.h"
 
-#ifdef USE_DNNL
-#include <omp.h>
-#endif
-
 namespace lczero {
 namespace blas_backend {
 namespace {
+
+enum class BlasPrecision { kFp32, kInt8 };
+
+// Number of layers stored with calibrated INT8 weights.
+size_t CountInt8Layers(const Int8Weights& weights) {
+  size_t layers = 0;
+  for (const auto& residual : weights.residual) {
+    layers += residual.conv1.has_int8 + residual.conv2.has_int8;
+  }
+  for (const auto& encoder : weights.encoder) {
+    layers += 3 * encoder.mha.has_qkv_int8 + encoder.mha.has_dense_int8 +
+              encoder.ffn.has_dense1_int8 + encoder.ffn.has_dense2_int8;
+  }
+  return layers;
+}
+
+bool IsInt8Layer(const pblczero::Weights::Layer& layer) {
+  return layer.encoding() == pblczero::Weights::Layer::INT8;
+}
+
+// Returns true iff every INT8-encoded weight tensor that MultiHeadWeights
+// would skip has valid calibrated INT8 weights in `int8_weights` (so no layer
+// can ever fall back to FP32 with an empty weights vector).
+bool CanSkipInt8Dequantize(const pblczero::Weights& proto_weights,
+                           const Int8Weights& int8_weights) {
+  if (int8_weights.residual.size() !=
+          static_cast<size_t>(proto_weights.residual_size()) ||
+      int8_weights.encoder.size() !=
+          static_cast<size_t>(proto_weights.encoder_size())) {
+    return false;
+  }
+  for (int i = 0; i < proto_weights.residual_size(); ++i) {
+    const auto& res = proto_weights.residual(i);
+    const auto& res_i8 = int8_weights.residual[i];
+    if (IsInt8Layer(res.conv1().weights()) && !res_i8.conv1.has_int8) {
+      return false;
+    }
+    if (IsInt8Layer(res.conv2().weights()) && !res_i8.conv2.has_int8) {
+      return false;
+    }
+  }
+  for (int i = 0; i < proto_weights.encoder_size(); ++i) {
+    const auto& enc = proto_weights.encoder(i);
+    const auto& enc_i8 = int8_weights.encoder[i];
+    const auto& mha = enc.mha();
+    const bool any_qkv_int8 = IsInt8Layer(mha.q_w()) ||
+                              IsInt8Layer(mha.k_w()) || IsInt8Layer(mha.v_w());
+    if (any_qkv_int8 && !enc_i8.mha.has_qkv_int8) {
+      return false;
+    }
+    if (IsInt8Layer(mha.dense_w()) && !enc_i8.mha.has_dense_int8) {
+      return false;
+    }
+    const auto& ffn = enc.ffn();
+    if (IsInt8Layer(ffn.dense1_w()) && !enc_i8.ffn.has_dense1_int8) {
+      return false;
+    }
+    if (IsInt8Layer(ffn.dense2_w()) && !enc_i8.ffn.has_dense2_int8) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<Int8Weights> LoadInt8WeightsIfEnabled(
+    const WeightsFile& file, const OptionsDict& options,
+    BlasPrecision precision) {
+  const bool int8_enabled = options.GetOrDefault<bool>("int8", true);
+  if (precision != BlasPrecision::kInt8 || !int8_enabled) {
+    return std::nullopt;
+  }
+  if (!CpuSupportsAvx512Vnni() || !WeightsHaveInt8(file.weights())) {
+    return std::nullopt;
+  }
+  return Int8Weights(file.weights());
+}
 
 template <bool use_eigen>
 class BlasNetwork;
@@ -101,7 +174,8 @@ class BlasComputation : public NetworkComputation {
 template <bool use_eigen>
 class BlasNetwork : public Network {
  public:
-  BlasNetwork(const WeightsFile& weights, const OptionsDict& options);
+  BlasNetwork(const WeightsFile& weights, const OptionsDict& options,
+              BlasPrecision precision);
 
   std::unique_ptr<NetworkComputation> NewComputation() override {
     return std::make_unique<BlasComputation<use_eigen>>(this, threads_);
@@ -146,6 +220,9 @@ class BlasNetwork : public Network {
   }
 
   NetworkCapabilities capabilities_;
+  // Declared before `weights_` so Int8Weights is loaded first and
+  // `skip_int8_dequantize` can safely skip redundant FP32 decoding.
+  std::optional<Int8Weights> int8_weights_;
   MultiHeadWeights weights_;
   size_t max_batch_size_;
   int threads_;
@@ -156,11 +233,19 @@ class BlasNetwork : public Network {
   bool attn_policy_;
   bool attn_body_;
   size_t num_residual_blocks_;
+  size_t residual_channels_ = 0;
+  bool use_nhwc_residual_tower_ = false;
+  bool use_int8_input_conv_ = false;
+  bool use_int8_conv_policy_ = false;
+  bool use_int8_vnni_ = false;
   size_t max_convolution_input_channels_ = 0;
   size_t max_convolution_output_channels_ = 0;
   size_t tensor_size_ = 0;
+  // Thread pool outlives all workspaces that hold a non-owning pointer to it.
+  std::unique_ptr<BlasThreadPool> thread_pool_;
   // The layers, in the order Forward() runs them. Declared after weights_,
-  // since the layers hold references into it.
+  // since the layers hold references into it. int8_weights_ is reset once the
+  // layers have packed their own copies.
   std::vector<std::unique_ptr<BaseLayer<use_eigen>>> network_;
   std::mutex workspaces_lock_;
   std::vector<std::unique_ptr<Workspace<use_eigen>>> free_workspaces_;
@@ -223,18 +308,55 @@ void BlasNetwork<use_eigen>::Forward(size_t batch_size, float* policies,
                                      float* values, float* error_values,
                                      float* moves_left_values,
                                      Workspace<use_eigen>& workspace) const {
+  // Pin MKL / DNNL (OpenMP) to 1 thread during AVX-512 VNNI INT8 passes so
+  // remaining small SGEMM calls do not contend with BlasThreadPool workers.
+  // Pure FP32 passes keep the BLAS global thread count untouched.
+  BlasLocalSingleThreadGuard blas_guard(use_int8_vnni_ &&
+                                        thread_pool_ != nullptr);
+
   float* tensors[3] = {workspace.tensors[0].data(), workspace.tensors[1].data(),
                        workspace.tensors[2].data()};
   size_t layer = 0;
 
   // The planes are in tensors[0]; `flow` is the body's output.
   int flow = 0;
+  bool deferred_nhwc_to_nchw = false;
   if (num_residual_blocks_ > 0) {
-    network_[layer++]->Eval(batch_size, tensors[1], tensors[0],
-                            workspace);  // input conv
-    for (size_t block = 0; block < num_residual_blocks_; block++) {
-      network_[layer++]->Eval(batch_size, tensors[1], tensors[1],
-                              workspace);  // residual block, in place
+    if (use_int8_input_conv_) {
+      // SmoothQuant-109 INT8 input conv writes NHWC directly into tensors[2].
+      network_[layer++]->Eval(batch_size, tensors[2], tensors[0], workspace);
+      for (size_t block = 0; block < num_residual_blocks_; block++) {
+        network_[layer++]->Eval(batch_size, tensors[2], tensors[2],
+                                workspace);  // residual block, in place NHWC
+      }
+      deferred_nhwc_to_nchw =
+          !attn_body_ && (attn_policy_ || use_int8_conv_policy_);
+      if (!deferred_nhwc_to_nchw) {
+        NhwcToNchwLayout(batch_size, residual_channels_, tensors[2], tensors[1],
+                         workspace.pool);
+      }
+    } else if (use_nhwc_residual_tower_) {
+      network_[layer++]->Eval(batch_size, tensors[1], tensors[0],
+                              workspace);  // input conv
+      NchwToNhwcLayout(batch_size, residual_channels_, tensors[1], tensors[2],
+                       workspace.pool);
+      for (size_t block = 0; block < num_residual_blocks_; block++) {
+        network_[layer++]->Eval(batch_size, tensors[2], tensors[2],
+                                workspace);  // residual block, in place NHWC
+      }
+      deferred_nhwc_to_nchw =
+          !attn_body_ && (attn_policy_ || use_int8_conv_policy_);
+      if (!deferred_nhwc_to_nchw) {
+        NhwcToNchwLayout(batch_size, residual_channels_, tensors[2], tensors[1],
+                         workspace.pool);
+      }
+    } else {
+      network_[layer++]->Eval(batch_size, tensors[1], tensors[0],
+                              workspace);  // input conv
+      for (size_t block = 0; block < num_residual_blocks_; block++) {
+        network_[layer++]->Eval(batch_size, tensors[1], tensors[1],
+                                workspace);  // residual block, in place
+      }
     }
     flow = 1;
   }
@@ -249,22 +371,46 @@ void BlasNetwork<use_eigen>::Forward(size_t batch_size, float* policies,
 
   // Policy head.
   if (attn_policy_) {
-    network_[layer++]->Eval(batch_size, spare1, body,
+    // When deferred_nhwc_to_nchw is true, `spare1` (`tensors[2]`) holds the
+    // NHWC tower output; write raw logits into `spare2` (`tensors[0]`).
+    const float* policy_input = deferred_nhwc_to_nchw ? spare1 : body;
+    float* policy_output = deferred_nhwc_to_nchw ? spare2 : spare1;
+    network_[layer++]->Eval(batch_size, policy_output, policy_input,
                             workspace);  // attention policy head
-    network_[layer++]->Eval(batch_size, policies, spare1,
+    network_[layer++]->Eval(batch_size, policies, policy_output,
                             workspace);  // policy map
   } else if (conv_policy_) {
-    network_[layer++]->Eval(batch_size, spare1, body,
-                            workspace);  // policy conv1
-    network_[layer++]->Eval(batch_size, spare2, spare1,
-                            workspace);  // policy conv2
-    network_[layer++]->Eval(batch_size, policies, spare2,
-                            workspace);  // policy map
+    if (use_int8_conv_policy_) {
+      // `spare1` (`tensors[2]`) holds the NHWC residual tower output.
+      // policy1: NHWC spare1 -> NHWC spare2; policy2: NHWC spare2 -> NCHW body,
+      // then PolicyMapLayer writes `policies` before we restore `body` from
+      // `spare1` for value/error/moves-left heads.
+      network_[layer++]->Eval(batch_size, spare2, spare1,
+                              workspace);  // policy conv1 (NHWC -> NHWC)
+      network_[layer++]->Eval(batch_size, body, spare2,
+                              workspace);  // policy conv2 (NHWC -> NCHW)
+      network_[layer++]->Eval(batch_size, policies, body,
+                              workspace);  // policy map
+    } else {
+      network_[layer++]->Eval(batch_size, spare1, body,
+                              workspace);  // policy conv1
+      network_[layer++]->Eval(batch_size, spare2, spare1,
+                              workspace);  // policy conv2
+      network_[layer++]->Eval(batch_size, policies, spare2,
+                              workspace);  // policy map
+    }
   } else {
     network_[layer++]->Eval(batch_size, spare1, body,
                             workspace);  // policy conv
     network_[layer++]->Eval(batch_size, policies, spare1,
                             workspace);  // policy dense
+  }
+
+  // Convert the saved NHWC residual tower output back to NCHW once for the
+  // stock FP32 value, error, and moves-left heads.
+  if (deferred_nhwc_to_nchw) {
+    NhwcToNchwLayout(batch_size, residual_channels_, spare1, body,
+                     workspace.pool);
   }
 
   // Value head.
@@ -291,11 +437,16 @@ template <bool use_eigen>
 std::unique_ptr<Workspace<use_eigen>> BlasNetwork<use_eigen>::GetWorkspace() {
   std::lock_guard<std::mutex> lock(workspaces_lock_);
   if (free_workspaces_.empty()) {
-    return std::make_unique<Workspace<use_eigen>>(
+    auto workspace = std::make_unique<Workspace<use_eigen>>(
         max_convolution_input_channels_, max_convolution_output_channels_);
+    workspace->pool = thread_pool_.get();
+    workspace->int8.pool = thread_pool_.get();
+    return workspace;
   }
   auto workspace = std::move(free_workspaces_.back());
   free_workspaces_.pop_back();
+  workspace->pool = thread_pool_.get();
+  workspace->int8.pool = thread_pool_.get();
   return workspace;
 }
 
@@ -308,11 +459,15 @@ void BlasNetwork<use_eigen>::ReleaseWorkspace(
 
 template <bool use_eigen>
 BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
-                                    const OptionsDict& options)
+                                    const OptionsDict& options,
+                                    BlasPrecision precision)
     : capabilities_{file.format().network_format().input(),
                     file.format().network_format().output(),
                     file.format().network_format().moves_left()},
-      weights_(file.weights()) {
+      int8_weights_(LoadInt8WeightsIfEnabled(file, options, precision)),
+      weights_(file.weights(),
+               int8_weights_.has_value() &&
+                   CanSkipInt8Dequantize(file.weights(), *int8_weights_)) {
   Numa::Init();
 
   const int requested_batch_size = options.GetOrDefault<int>("batch_size", 256);
@@ -380,39 +535,116 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
                     "' does not exist in this net.");
   }
 
+  auto& policy_weights = weights_.policy_heads.at(policy_head);
+  const bool proto_has_int8 = WeightsHaveInt8(file.weights());
+  const bool int8_opt = options.GetOrDefault<bool>("int8", true);
+  const BlasPrecision effective_precision =
+      int8_opt ? precision : BlasPrecision::kFp32;
+  const size_t int8_layers =
+      int8_weights_ ? CountInt8Layers(*int8_weights_) : 0;
+
+  bool use_int8 = false;
+  if (effective_precision == BlasPrecision::kInt8) {
+    if (!CpuSupportsAvx512Vnni()) {
+      CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+           << " requested, but AVX-512 VNNI is not available; falling back to "
+              "FP32.";
+    } else if (int8_layers == 0) {
+      CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+           << " requested, but the net has no INT8 layers; falling back to "
+              "FP32.";
+    } else {
+      use_int8 = true;
+    }
+  }
+  use_int8_vnni_ = use_int8 && int8_layers > 0;
+  if (threads_ > 1 && use_int8_vnni_) {
+    thread_pool_ = std::make_unique<BlasThreadPool>(threads_);
+  }
+
   // 1. Transform the 3x3 convolution filters for Winograd, in place.
   const size_t channels = weights_.input.biases.size();
+  residual_channels_ = channels;
   num_residual_blocks_ = weights_.residual.size();
   if (num_residual_blocks_ > 0) {
-    weights_.input.weights = WinogradFilterTransformF(weights_.input.weights,
-                                                      channels, kInputPlanes);
-    for (auto& residual : weights_.residual) {
-      residual.conv1.weights =
-          WinogradFilterTransformF(residual.conv1.weights, channels, channels);
-      residual.conv2.weights =
-          WinogradFilterTransformF(residual.conv2.weights, channels, channels);
+    bool all_res_int8 = use_int8_vnni_ && int8_weights_.has_value() &&
+                        int8_weights_->residual.size() == num_residual_blocks_;
+    if (all_res_int8) {
+      for (const auto& residual_i8 : int8_weights_->residual) {
+        if (!residual_i8.conv1.has_int8 || !residual_i8.conv2.has_int8) {
+          all_res_int8 = false;
+          break;
+        }
+      }
+    }
+    use_nhwc_residual_tower_ = all_res_int8;
+#ifdef USE_AVX512_VNNI
+    use_int8_input_conv_ =
+        use_nhwc_residual_tower_ && CpuSupportsAvx512Vnni();
+#endif
+
+    if (!use_int8_input_conv_) {
+      weights_.input.weights = WinogradFilterTransformF(weights_.input.weights,
+                                                        channels, kInputPlanes);
+    }
+    for (size_t i = 0; i < num_residual_blocks_; ++i) {
+      auto& residual = weights_.residual[i];
+      const bool conv1_int8 =
+          use_int8_vnni_ && int8_weights_.has_value() &&
+          i < int8_weights_->residual.size() &&
+          int8_weights_->residual[i].conv1.has_int8;
+      const bool conv2_int8 =
+          use_int8_vnni_ && int8_weights_.has_value() &&
+          i < int8_weights_->residual.size() &&
+          int8_weights_->residual[i].conv2.has_int8;
+      if (!conv1_int8) {
+        residual.conv1.weights = WinogradFilterTransformF(
+            residual.conv1.weights, channels, channels);
+      }
+      if (!conv2_int8) {
+        residual.conv2.weights = WinogradFilterTransformF(
+            residual.conv2.weights, channels, channels);
+      }
     }
     max_convolution_input_channels_ = std::max<size_t>(kInputPlanes, channels);
     max_convolution_output_channels_ = channels;
   }
-  auto& policy_weights = weights_.policy_heads.at(policy_head);
   if (conv_policy_) {
-    policy_weights.policy1.weights = WinogradFilterTransformF(
-        policy_weights.policy1.weights, channels, channels);
+#ifdef USE_AVX512_VNNI
+    use_int8_conv_policy_ =
+        use_nhwc_residual_tower_ && !attn_body_ && CpuSupportsAvx512Vnni();
+#endif
     const size_t policy_channels = policy_weights.policy.biases.size();
-    policy_weights.policy.weights = WinogradFilterTransformF(
-        policy_weights.policy.weights, policy_channels, channels);
+    if (!use_int8_conv_policy_) {
+      policy_weights.policy1.weights = WinogradFilterTransformF(
+          policy_weights.policy1.weights, channels, channels);
+      policy_weights.policy.weights = WinogradFilterTransformF(
+          policy_weights.policy.weights, policy_channels, channels);
+    }
     max_convolution_output_channels_ =
         std::max(max_convolution_output_channels_, policy_channels);
   }
 
   // 2. Build the network.
   if (num_residual_blocks_ > 0) {
-    AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        weights_.input, kInputPlanes, 3, default_activation));
-    for (const auto& residual : weights_.residual) {
-      AddLayer(std::make_unique<ResidualBlock<use_eigen>>(residual, channels,
-                                                          default_activation));
+    if (use_int8_input_conv_) {
+      const bool hectoplies =
+          nf.input() >= NF::INPUT_112_WITH_CANONICALIZATION_HECTOPLIES;
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          weights_.input, kInputPlanes, 3, default_activation,
+          &weights_.input.weights, hectoplies ? 1.0f : 0.01f));
+    } else {
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          weights_.input, kInputPlanes, 3, default_activation));
+    }
+    for (size_t i = 0; i < num_residual_blocks_; ++i) {
+      const Int8Weights::Residual* res_i8 =
+          (int8_weights_.has_value() && i < int8_weights_->residual.size())
+              ? &int8_weights_->residual[i]
+              : nullptr;
+      AddLayer(std::make_unique<ResidualBlock<use_eigen>>(
+          weights_.residual[i], channels, default_activation, use_int8_vnni_,
+          use_nhwc_residual_tower_, res_i8));
     }
   }
 
@@ -421,7 +653,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     AddLayer(std::make_unique<AttentionBody<use_eigen>>(
         weights_, num_residual_blocks_ > 0 ? channels : kInputPlanes,
         num_residual_blocks_ > 0, is_pe_dense_embedding, default_activation,
-        smolgen_activation, ffn_activation));
+        smolgen_activation, ffn_activation, use_int8_vnni_,
+        int8_weights_ ? &(*int8_weights_) : nullptr));
     body_channels = weights_.ip_emb_b.size();
   }
 
@@ -429,7 +662,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (attn_policy_) {
     AddLayer(std::make_unique<AttentionPolicyHead<use_eigen>>(
         policy_weights, weights_.smolgen_w, body_channels, attn_body_,
-        default_activation, smolgen_activation, ffn_activation));
+        default_activation, smolgen_activation, ffn_activation, use_int8_vnni_,
+        use_nhwc_residual_tower_ && !attn_body_));
     AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
         kAttnPolicyMap, kAttentionPolicyOutputs, kAttentionPolicyOutputs));
   } else if (conv_policy_) {
@@ -437,16 +671,30 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
       throw Exception(
           "Convolutional policy head is not supported with an attention body.");
     }
-    AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        policy_weights.policy1, channels, 3, default_activation));
-    const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        policy_weights.policy, channels, 3, ACTIVATION_NONE));
     // Number of used planes with convolutional policy. The real number of
     // planes is higher because of padding.
     constexpr size_t kPolicyUsedPlanes = 73;
-    AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
-        kConvPolicyMap, kPolicyUsedPlanes * kSquares,
-        policy_conv->GetOutputSize()));
+    if (use_int8_conv_policy_) {
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy1, channels, 3, default_activation,
+          &policy_weights.policy1.weights, 1.0f, /*dynamic_int8_nhwc=*/true,
+          /*convert_output_to_nchw=*/false));
+      const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy, channels, 3, ACTIVATION_NONE,
+          &policy_weights.policy.weights, 1.0f, /*dynamic_int8_nhwc=*/true,
+          /*convert_output_to_nchw=*/true));
+      AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
+          kConvPolicyMap, kPolicyUsedPlanes * kSquares,
+          policy_conv->GetOutputSize()));
+    } else {
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy1, channels, 3, default_activation));
+      const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy, channels, 3, ACTIVATION_NONE));
+      AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
+          kConvPolicyMap, kPolicyUsedPlanes * kSquares,
+          policy_conv->GetOutputSize()));
+    }
   } else {
     if (attn_body_) {
       throw Exception(
@@ -492,6 +740,9 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
         ACTIVATION_RELU));  // Specifically Relu
   }
 
+  // All INT8 layers have packed their own copies; release unpacked weights.
+  int8_weights_.reset();
+
   // 3. Size the three tensors: the planes and every layer's output must fit.
   tensor_size_ = kInputPlanes * kSquares;
   for (const auto& layer : network_) {
@@ -505,7 +756,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   } else {
 #ifdef USE_OPENBLAS
     int num_procs = openblas_get_num_procs();
-    openblas_set_num_threads(threads_);
+    openblas_set_num_threads((use_int8_vnni_ && threads_ > 1) ? 1 : threads_);
     const char* core_name = openblas_get_corename();
     const char* config = openblas_get_config();
     CERR << "BLAS vendor: OpenBLAS.";
@@ -534,13 +785,22 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
 #endif
     CERR << "BLAS max batch size is " << max_batch_size_ << ".";
   }
+
+  if (int8_layers > 0 && use_int8_vnni_) {
+    CERR << "Using W8A8 INT8 for " << int8_layers << " layers (AVX-512 VNNI).";
+  } else if (proto_has_int8 && effective_precision == BlasPrecision::kFp32) {
+    CERR << "The net has INT8 layers; running them in FP32 from the "
+            "dequantized weights ("
+         << (use_eigen ? "eigen" : "blas") << ").";
+  }
 }
 
-template <bool use_eigen>
+template <bool use_eigen, BlasPrecision precision>
 std::unique_ptr<Network> MakeBlasNetwork(const std::optional<WeightsFile>& w,
                                          const OptionsDict& options) {
   if (!w) {
     throw Exception("The " + std::string(use_eigen ? "eigen" : "blas") +
+                    (precision == BlasPrecision::kInt8 ? "-int8" : "") +
                     " backend requires a network file.");
   }
   const WeightsFile& weights = *w;
@@ -602,13 +862,55 @@ std::unique_ptr<Network> MakeBlasNetwork(const std::optional<WeightsFile>& w,
                       NF::InputEmbeddingFormat_Name(nf.input_embedding()) +
                       " is not supported by the BLAS backend.");
   }
-  return std::make_unique<BlasNetwork<use_eigen>>(weights, options);
+  return std::make_unique<BlasNetwork<use_eigen>>(weights, options, precision);
+}
+
+template <bool use_eigen>
+std::unique_ptr<Network> MakeBlasNetworkAuto(
+    const std::optional<WeightsFile>& w, const OptionsDict& options) {
+  const char* base = use_eigen ? "eigen" : "blas";
+  if (!w) {
+    throw Exception(std::string("The ") + base +
+                    "-auto backend requires a network file.");
+  }
+  const bool int8_opt = options.GetOrDefault<bool>("int8", true);
+  const bool has_int8 = WeightsHaveInt8(w->weights());
+  const bool int8_supported = CpuSupportsAvx512Vnni();
+  if (int8_opt && has_int8 && int8_supported) {
+    CERR << "Switched to [" << base << "-int8]...";
+    return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
+  }
+  if (!int8_opt) {
+    CERR << "Switched to [" << base << "] (int8=false)...";
+  } else if (has_int8 && !int8_supported) {
+    CERR << "AVX-512 VNNI is not available; falling back to [" << base
+         << "]...";
+  } else {
+    CERR << "Switched to [" << base << "]...";
+  }
+  return MakeBlasNetwork<use_eigen, BlasPrecision::kFp32>(w, options);
+}
+
+template <bool use_eigen>
+std::unique_ptr<Network> MakeBlasInt8Network(
+    const std::optional<WeightsFile>& w, const OptionsDict& options) {
+  return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
+}
+
+template <bool use_eigen>
+std::unique_ptr<Network> MakeBlasFp32Network(
+    const std::optional<WeightsFile>& w, const OptionsDict& options) {
+  return MakeBlasNetwork<use_eigen, BlasPrecision::kFp32>(w, options);
 }
 
 #ifdef USE_BLAS
-REGISTER_NETWORK("blas", MakeBlasNetwork<false>, 50)
+REGISTER_NETWORK("blas-auto", MakeBlasNetworkAuto<false>, 52)
+REGISTER_NETWORK("blas", MakeBlasFp32Network<false>, 51)
+REGISTER_NETWORK("blas-int8", MakeBlasInt8Network<false>, 50)
 #endif
-REGISTER_NETWORK("eigen", MakeBlasNetwork<true>, 49)
+REGISTER_NETWORK("eigen-auto", MakeBlasNetworkAuto<true>, 49)
+REGISTER_NETWORK("eigen", MakeBlasFp32Network<true>, 48)
+REGISTER_NETWORK("eigen-int8", MakeBlasInt8Network<true>, 47)
 
 }  // namespace
 }  // namespace blas_backend

@@ -20,8 +20,10 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "neural/backends/blas/int8/int8_layers.h"
 #include "neural/backends/blas/winograd_convolution3.h"
 #include "neural/backends/shared/activation.h"
 #include "neural/network_legacy.h"
@@ -56,6 +58,11 @@ class Workspace {
   std::vector<float> tensors[3];
   // Scratch for the layers' temporaries.
   std::vector<float> buffers[4];
+  // Non-owning pointer to the network's shared thread pool (nullptr when
+  // single-threaded or running pure FP32).
+  BlasThreadPool* pool = nullptr;
+  // Scratch buffers for W8A8 AVX-512 VNNI INT8 layers.
+  Int8Scratch int8;
 
  private:
   const size_t max_convolution_input_channels_;
@@ -88,12 +95,17 @@ class BaseLayer {
 };
 
 // A 3x3 convolution (Winograd) or 1x1 convolution, followed by bias and
-// activation. NCHW in and out.
+// activation. NCHW in and out, unless constructed with `raw_int8_weights`
+// (SmoothQuant-109 INT8 direct-NHWC input convolution) or `dynamic_int8_nhwc`
+// (dynamic per-board W8A8 direct-NHWC 3x3 convolution).
 template <bool use_eigen>
 class ConvLayer : public BaseLayer<use_eigen> {
  public:
   ConvLayer(const MultiHeadWeights::ConvBlock& weights, size_t input_channels,
-            size_t filter_size, ActivationFunction activation);
+            size_t filter_size, ActivationFunction activation,
+            const std::vector<float>* raw_int8_weights = nullptr,
+            float plane109_scale = 1.0f, bool dynamic_int8_nhwc = false,
+            bool convert_output_to_nchw = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -104,15 +116,23 @@ class ConvLayer : public BaseLayer<use_eigen> {
   const size_t output_channels_;
   const size_t filter_size_;
   const ActivationFunction activation_;
+  const float plane109_scale_;
+  const bool convert_output_to_nchw_;
+  std::optional<Int8Layer> int8_conv_;
+  std::optional<DynamicConv3x3Int8> dynamic_int8_conv_;
 };
 
 // Two 3x3 convolutions, the optional squeeze-and-excitation unit and the skip
-// connection. NCHW in and out; `output` may be the same tensor as `input`.
+// connection. NCHW in and out (or NHWC when `nhwc_layout` is true); `output`
+// may be the same tensor as `input`. With `use_int8`, convolutions that have
+// INT8 weights run via AVX-512 VNNI.
 template <bool use_eigen>
 class ResidualBlock : public BaseLayer<use_eigen> {
  public:
   ResidualBlock(const MultiHeadWeights::Residual& weights, size_t channels,
-                ActivationFunction activation);
+                ActivationFunction activation, bool use_int8 = false,
+                bool nhwc_layout = false,
+                const Int8Weights::Residual* int8_weights = nullptr);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -121,6 +141,11 @@ class ResidualBlock : public BaseLayer<use_eigen> {
   const MultiHeadWeights::Residual& weights_;
   const size_t channels_;
   const ActivationFunction activation_;
+  const bool nhwc_layout_;
+  std::optional<Int8Layer> conv1_int8_;
+  std::optional<Int8Layer> conv2_int8_;
+  std::vector<float> se_w1_transposed_;
+  std::vector<float> se_w2_transposed_;
 };
 
 // A fully connected layer over each sample's whole input.
@@ -186,13 +211,26 @@ class EncoderBlock {
                size_t embedding_size, size_t heads,
                ActivationFunction smolgen_activation,
                ActivationFunction ffn_activation, float alpha,
-               float default_epsilon);
+               float default_epsilon, bool use_int8 = false,
+               const DynamicInt8Weights* smolgen_global_int8 = nullptr,
+               const Int8Weights::EncoderLayer* int8_weights = nullptr);
 
   // The result is left in `flow`. The other buffers are scratch; the vectors
-  // may be swapped with `flow`.
-  void Eval(size_t batch_size, std::vector<float>& flow,
+  // may be swapped with `flow`. Returns true if the next encoder's QKV input
+  // was fused-quantized into `workspace.int8.quantized_input`.
+  bool Eval(size_t batch_size, std::vector<float>& flow,
             std::vector<float>& buffer2, std::vector<float>& buffer3,
-            std::vector<float>& buffer4) const;
+            std::vector<float>& buffer4, Workspace<use_eigen>& workspace,
+            bool qkv_already_quantized = false,
+            const Int8Layer* next_qkv_int8 = nullptr,
+            bool smol_compress_already_quantized = false,
+            bool next_has_smol_compress = false,
+            bool* next_smol_compress_quantized = nullptr) const;
+
+  const Int8Layer* q_int8() const { return q_int8_ ? &(*q_int8_) : nullptr; }
+  bool has_smolgen_compress_int8() const {
+    return smolgen_compress_int8_.has_value();
+  }
 
  private:
   const MultiHeadWeights::EncoderLayer& weights_;
@@ -203,6 +241,17 @@ class EncoderBlock {
   const ActivationFunction ffn_activation_;
   const float alpha_;
   const float default_epsilon_;
+  const bool use_avx512_int8_;
+  std::optional<Int8Layer> q_int8_;
+  std::optional<Int8Layer> k_int8_;
+  std::optional<Int8Layer> v_int8_;
+  std::optional<Int8Layer> dense_int8_;
+  std::optional<Int8Layer> ffn_dense1_int8_;
+  std::optional<Int8Layer> ffn_dense2_int8_;
+  std::optional<DynamicInt8Weights> smolgen_compress_int8_;
+  std::optional<DynamicInt8Weights> smolgen_dense1_int8_;
+  std::optional<DynamicInt8Weights> smolgen_dense2_int8_;
+  const DynamicInt8Weights* smolgen_global_int8_ = nullptr;
 };
 
 // The whole attention body: input preprocessing and position encoding, the
@@ -216,7 +265,8 @@ class AttentionBody : public BaseLayer<use_eigen> {
                 bool has_residual_tower, bool is_pe_dense_embedding,
                 ActivationFunction default_activation,
                 ActivationFunction smolgen_activation,
-                ActivationFunction ffn_activation);
+                ActivationFunction ffn_activation, bool use_int8 = false,
+                const Int8Weights* int8_weights = nullptr);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -231,12 +281,17 @@ class AttentionBody : public BaseLayer<use_eigen> {
   const ActivationFunction default_activation_;
   const ActivationFunction ffn_activation_;
   const float alpha_;
+  const bool use_avx512_int8_;
+  std::optional<DynamicInt8Weights> ip_emb_ffn_d1_int8_;
+  std::optional<DynamicInt8Weights> ip_emb_ffn_d2_int8_;
+  std::optional<DynamicInt8Weights> smolgen_global_int8_;
   std::vector<EncoderBlock<use_eigen>> encoders_;
 };
 
 // The attention policy head up to the 64*64 + 8*24 raw move logits: the
 // policy embedding, the policy encoders, Q and K, and the promotion offsets.
-// Reads NCHW from a residual tower or NHWC from an attention body.
+// Reads NCHW from a residual tower or NHWC from an attention body (or NHWC
+// residual tower when `input_is_nhwc` is true).
 template <bool use_eigen>
 class AttentionPolicyHead : public BaseLayer<use_eigen> {
  public:
@@ -245,7 +300,8 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
                       size_t input_channels, bool attention_body,
                       ActivationFunction default_activation,
                       ActivationFunction smolgen_activation,
-                      ActivationFunction ffn_activation);
+                      ActivationFunction ffn_activation, bool use_int8 = false,
+                      bool input_is_nhwc = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -254,7 +310,12 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
   const MultiHeadWeights::PolicyHead& weights_;
   const size_t input_channels_;
   const bool attention_body_;
+  const bool input_is_nhwc_;
   const ActivationFunction default_activation_;
+  const bool use_avx512_int8_;
+  std::optional<DynamicInt8Weights> ip_pol_int8_;
+  std::optional<DynamicInt8Weights> ip2_pol_int8_;
+  std::optional<DynamicInt8Weights> ip3_pol_int8_;
   std::vector<EncoderBlock<use_eigen>> encoders_;
 };
 
