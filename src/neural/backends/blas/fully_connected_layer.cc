@@ -114,6 +114,38 @@ float FullyConnectedLayer<false>::Forward0D(const size_t size, const float* x,
   // const int incY);
   return cblas_sdot((int)size, x, 1, y, 1);
 }
+#elif defined(USE_BLAS_AVX)
+template <>
+void FullyConnectedLayer<false>::Forward1D(
+    size_t batch_size, const size_t input_size, const size_t output_size,
+    const float* inputs, const float* weights, const float* biases,
+    const ActivationFunction activation, float* outputs) {
+  for (size_t row = 0; row < batch_size; ++row) {
+    const float* input_row = inputs + row * input_size;
+    float* output_row = outputs + row * output_size;
+    for (size_t col = 0; col < output_size; ++col) {
+      const float* weight_row = weights + col * input_size;
+      float sum = 0.0f;
+      for (size_t k = 0; k < input_size; ++k) {
+        sum += input_row[k] * weight_row[k];
+      }
+      output_row[col] = sum;
+    }
+  }
+  if (biases != nullptr) {
+    ApplyBias(batch_size, output_size, biases, activation, outputs);
+  }
+}
+
+template <>
+float FullyConnectedLayer<false>::Forward0D(const size_t size, const float* x,
+                                            const float* y) {
+  float sum = 0.0f;
+  for (size_t i = 0; i < size; ++i) {
+    sum += x[i] * y[i];
+  }
+  return sum;
+}
 #endif
 
 template <>

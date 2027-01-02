@@ -401,6 +401,7 @@ if get_option('build_backends')
     endif
 
     blas_files = [
+    'src/neural/backends/blas/avx/avx_helpers.cc',
     'src/neural/backends/blas/convolution1.cc',
     'src/neural/backends/blas/fully_connected_layer.cc',
     'src/neural/backends/blas/layers.cc',
@@ -408,6 +409,38 @@ if get_option('build_backends')
     'src/neural/backends/blas/network_blas.cc',
     'src/neural/backends/blas/winograd_convolution3.cc'
     ]
+
+    if host_machine.cpu_family() == 'x86_64'
+      avx512_fp32_args = cc.get_argument_syntax() == 'msvc' ? ['/arch:AVX512'] : ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl']
+      avx512_fp32_check = '''
+        #include <immintrin.h>
+        __m512 f(__m512 a, __m512 b, __m512 c) {
+          return _mm512_fmadd_ps(a, b, c);
+        }
+      '''
+      if cc.compiles(avx512_fp32_check, args: avx512_fp32_args, name: 'AVX-512 FP32 intrinsics')
+        add_project_arguments('-DLC0_HAS_AVX512_FP32', language : 'cpp')
+        blas_avx512_fp32_file = 'src/neural/backends/blas/avx/avx512_fp32.cc'
+        blas_avx512_fp32_args = avx512_fp32_args
+      endif
+
+      avx2_fp32_args = cc.get_argument_syntax() == 'msvc' ? ['/arch:AVX2'] : ['-mavx2', '-mfma']
+      avx2_fp32_check = '''
+        #include <immintrin.h>
+        __m256 f(__m256 a, __m256 b, __m256 c) {
+          return _mm256_fmadd_ps(a, b, c);
+        }
+      '''
+      if cc.compiles(avx2_fp32_check, args: avx2_fp32_args, name: 'AVX2+FMA FP32 intrinsics')
+        add_project_arguments('-DLC0_HAS_AVX2_FP32', language : 'cpp')
+        blas_avx2_fp32_file = 'src/neural/backends/blas/avx/avx2_fp32.cc'
+        blas_avx2_fp32_args = avx2_fp32_args
+      endif
+
+      if is_variable('blas_avx512_fp32_file') or is_variable('blas_avx2_fp32_file')
+        add_project_arguments('-DUSE_BLAS_AVX', language : 'cpp')
+      endif
+    endif
 
     shared_files = [
     'src/neural/backends/shared/activation.cc',
@@ -417,10 +450,18 @@ if get_option('build_backends')
     files += blas_files
     has_backends = true
 
+    blas_avx_test_files = [
+      'src/neural/backends/blas/avx/avx_fp32_test.cc',
+      'src/neural/backends/blas/avx/avx_helpers.cc',
+      'src/neural/backends/shared/activation.cc',
+    ]
+
     if get_option('ispc') and ispc.found()
       files += iscp_gen.process('src/neural/backends/blas/winograd_transform.ispc')
       files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
       files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
+      blas_avx_test_files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
+      blas_avx_test_files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
       add_project_arguments('-DUSE_ISPC', language : 'cpp')
     endif
 
@@ -1114,6 +1155,27 @@ configure_file(output : 'default_backend.h',
 
 
 backend_objects = []
+blas_simd_objects = []
+
+if is_variable('blas_avx512_fp32_file')
+  blas_avx512_fp32_sl = static_library(
+      'blas_avx512_fp32', blas_avx512_fp32_file,
+      cpp_args: blas_avx512_fp32_args,
+      include_directories: includes,
+      install: false, build_by_default: false)
+  blas_simd_objects += blas_avx512_fp32_sl.extract_objects(blas_avx512_fp32_file)
+endif
+
+if is_variable('blas_avx2_fp32_file')
+  blas_avx2_fp32_sl = static_library(
+      'blas_avx2_fp32', blas_avx2_fp32_file,
+      cpp_args: blas_avx2_fp32_args,
+      include_directories: includes,
+      install: false, build_by_default: false)
+  blas_simd_objects += blas_avx2_fp32_sl.extract_objects(blas_avx2_fp32_file)
+endif
+
+backend_objects += blas_simd_objects
 
 if is_variable('cuda_files')
   cudasl = static_library('cuda_backend', cuda_files + pb_files,
@@ -1226,6 +1288,15 @@ if get_option('gtest')
                pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: gtest),
     args: '--gtest_output=xml:instamove_test.xml', timeout: 90)
+
+  if is_variable('blas_avx_test_files')
+    test('BlasAvxFp32Test',
+      executable('blas_avx_fp32_test', blas_avx_test_files,
+        include_directories: includes, link_with: lc0_lib,
+        dependencies: [gtest, dependency('threads')],
+        objects: blas_simd_objects),
+      args: '--gtest_output=xml:blas_avx_fp32_test.xml', timeout: 90)
+  endif
 endif
 
 

@@ -69,7 +69,11 @@ void ApplySEUnit(const size_t batch_size, const size_t channels,
                  const float* weights_w1, const float* weights_b1,
                  const float* weights_w2, const float* weights_b2,
                  float* output, const ActivationFunction activation,
-                 float* pool_scratch, float* fc_scratch) {
+                 float* pool_scratch, float* fc_scratch,
+                 const float* weights_w1_transposed,
+                 const float* weights_w2_transposed,
+                 blas_backend::BlasThreadPool* pool,
+                 blas_backend::SimdIsa simd_isa) {
   std::vector<float> pool_fallback;
   std::vector<float> fc_out1_fallback;
   if (pool_scratch == nullptr) {
@@ -83,41 +87,55 @@ void ApplySEUnit(const size_t batch_size, const size_t channels,
 
   global_avg_pooling(batch_size, channels, input, ch_bias, pool_scratch);
 
-  FullyConnectedLayer<use_eigen>::Forward1D(batch_size, channels, se_fc_outputs,
-                                            pool_scratch, weights_w1,
-                                            weights_b1,
-                                            activation,  // Activation On
-                                            fc_scratch);
+  bool used_custom_gemm = false;
+  if constexpr (!use_eigen) {
+    if (weights_w1_transposed != nullptr && weights_w2_transposed != nullptr) {
+      blas_backend::RunGemmFp32(batch_size, se_fc_outputs, channels,
+                                pool_scratch, weights_w1_transposed, weights_b1,
+                                activation, fc_scratch, pool, simd_isa);
+      blas_backend::RunGemmFp32(batch_size, 2 * channels, se_fc_outputs,
+                                fc_scratch, weights_w2_transposed, weights_b2,
+                                ACTIVATION_NONE, pool_scratch, pool, simd_isa);
+      used_custom_gemm = true;
+    }
+  }
+  if (!used_custom_gemm) {
+    (void)weights_w1_transposed;
+    (void)weights_w2_transposed;
+    (void)pool;
+    (void)simd_isa;
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        batch_size, channels, se_fc_outputs, pool_scratch, weights_w1,
+        weights_b1, activation,  // Activation On
+        fc_scratch);
 
-  FullyConnectedLayer<use_eigen>::Forward1D(batch_size, se_fc_outputs,
-                                            2 * channels, fc_scratch,
-                                            weights_w2, weights_b2,
-                                            ACTIVATION_NONE,  // Activation Off
-                                            pool_scratch);
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        batch_size, se_fc_outputs, 2 * channels, fc_scratch, weights_w2,
+        weights_b2, ACTIVATION_NONE,  // Activation Off
+        pool_scratch);
+  }
 
   // Sigmoid, scale and add residual
   apply_se(channels, batch_size, input, ch_bias, residual, pool_scratch, output,
            activation);
 }
 
-template void ApplySEUnit<true>(const size_t batch_size, const size_t channels,
-                                const size_t se_fc_outputs, const float* input,
-                                const float* bias, const float* residual,
-                                const float* weights_w1,
-                                const float* weights_b1,
-                                const float* weights_w2,
-                                const float* weights_b2, float* output,
-                                const ActivationFunction activation,
-                                float* pool_scratch, float* fc_scratch);
-#ifdef USE_BLAS
-template void ApplySEUnit<false>(const size_t batch_size, const size_t channels,
-                                 const size_t se_fc_outputs, const float* input,
-                                 const float* bias, const float* residual,
-                                 const float* weights_w1,
-                                 const float* weights_b1,
-                                 const float* weights_w2,
-                                 const float* weights_b2, float* output,
-                                 const ActivationFunction activation,
-                                 float* pool_scratch, float* fc_scratch);
+template void ApplySEUnit<true>(
+    const size_t batch_size, const size_t channels, const size_t se_fc_outputs,
+    const float* input, const float* bias, const float* residual,
+    const float* weights_w1, const float* weights_b1, const float* weights_w2,
+    const float* weights_b2, float* output, const ActivationFunction activation,
+    float* pool_scratch, float* fc_scratch, const float* weights_w1_transposed,
+    const float* weights_w2_transposed, blas_backend::BlasThreadPool* pool,
+    blas_backend::SimdIsa simd_isa);
+#if defined(USE_BLAS) || defined(USE_BLAS_AVX)
+template void ApplySEUnit<false>(
+    const size_t batch_size, const size_t channels, const size_t se_fc_outputs,
+    const float* input, const float* bias, const float* residual,
+    const float* weights_w1, const float* weights_b1, const float* weights_w2,
+    const float* weights_b2, float* output, const ActivationFunction activation,
+    float* pool_scratch, float* fc_scratch, const float* weights_w1_transposed,
+    const float* weights_w2_transposed, blas_backend::BlasThreadPool* pool,
+    blas_backend::SimdIsa simd_isa);
 #endif
 }  // namespace lczero

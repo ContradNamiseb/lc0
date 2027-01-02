@@ -21,6 +21,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "neural/backends/blas/avx/avx_helpers.h"
+
 namespace lczero {
 
 // Convolution 3x3 on a 8x8 board using the Winograd algorithm.
@@ -40,9 +42,11 @@ class WinogradConvolution3 {
   // The instance will allocate memory resources for the
   // largest batch size, and the largest input and output
   // layers.
-  WinogradConvolution3(const size_t max_batch_size,
-                       const size_t max_input_layers,
-                       const size_t max_output_layers);
+  WinogradConvolution3(
+      const size_t max_batch_size, const size_t max_input_layers,
+      const size_t max_output_layers,
+      blas_backend::SimdIsa simd_isa = blas_backend::SimdIsa::kNone,
+      blas_backend::BlasThreadPool* pool = nullptr);
 
   // Forward inference, batched.
   void Forward(const size_t batch_size, const size_t input_channels,
@@ -71,5 +75,7 @@ class WinogradConvolution3 {
 
   std::vector<float> V_;
   std::vector<float> M_;
+  const blas_backend::SimdIsa simd_isa_;
+  blas_backend::BlasThreadPool* const pool_;
 };
 }  // namespace lczero

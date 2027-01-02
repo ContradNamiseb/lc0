@@ -27,34 +27,47 @@ template <typename T>
 using ConstEigenMatrixMap =
     Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>;
 
-#ifdef USE_BLAS
+#if defined(USE_BLAS) || defined(USE_BLAS_AVX)
 template <>
-void Convolution1<false>::Forward(const size_t batch_size,
-                                  const size_t input_channels,
-                                  const size_t output_channels,
-                                  const float* input, const float* weights,
-                                  float* output) {
+void Convolution1<false>::Forward(
+    const size_t batch_size, const size_t input_channels,
+    const size_t output_channels, const float* input, const float* weights,
+    float* output, blas_backend::BlasThreadPool* pool,
+    blas_backend::SimdIsa simd_isa) {
+#ifdef USE_BLAS
+  if (simd_isa != blas_backend::SimdIsa::kNone)
+#endif
+  {
+    // Zero-copy layout identity:
+    //   weights[output_channels][input_channels] * batch_input[input_channels][64]
+    //   = batch_output[output_channels][64].
+    auto run_batches = [&](size_t batch_begin, size_t batch_end,
+                           size_t /*tid*/) {
+      blas_backend::BlasThreadPool* inner_pool =
+          (batch_end - batch_begin == batch_size && batch_size == 1) ? pool
+                                                                     : nullptr;
+      for (size_t i = batch_begin; i < batch_end; ++i) {
+        const float* batch_input = input + i * kSquares * input_channels;
+        float* batch_output = output + i * kSquares * output_channels;
+        blas_backend::RunGemmFp32(output_channels, kSquares, input_channels,
+                                  weights, batch_input, nullptr,
+                                  ACTIVATION_NONE, batch_output, inner_pool,
+                                  simd_isa);
+      }
+    };
+    if (pool && pool->num_threads() > 1 && batch_size >= 2) {
+      pool->ParallelFor(batch_size, 1, run_batches);
+    } else {
+      run_batches(0, batch_size, 0);
+    }
+    return;
+  }
+
+#ifdef USE_BLAS
   for (size_t i = 0; i < batch_size; i++) {
-    // C←αAB + βC
-    // M Number of rows in matrices A and C.
-    // N Number of columns in matrices B and C.
-    // K Number of columns in matrix A; number of rows in matrix B.
-    // lda The size of the first dimension of matrix A; if you are
-    // passing a matrix A[m][n], the value should be m.
-    //    cblas_sgemm(CblasRowMajor, TransA, TransB, M, N, K, alpha, A, lda, B,
-    //                ldb, beta, C, N);
-
-    //             C                          A                     B
-    //
-    //           outputs       :=          weights        x      input
-    //
-    //   cols:  kSquares (N)         input_channels (K)        kSquares(N)
-    //
-    //   rows:  output_channels (M)   output_channels (M)  input_channels (K)
-
     const float* batch_input = input + i * kSquares * input_channels;
     float* batch_output = output + i * kSquares * output_channels;
-    cblas_sgemm(CblasRowMajor,         // Row major formar
+    cblas_sgemm(CblasRowMajor,         // Row major format
                 CblasNoTrans,          // A not transposed
                 CblasNoTrans,          // B not transposed
                 (int)output_channels,  // M
@@ -67,8 +80,9 @@ void Convolution1<false>::Forward(const size_t batch_size,
                 kSquares,              // ldb, leading rank of B
                 0.0f,                  // beta
                 batch_output,          // C
-                kSquares);             // ldc, leading rank of B
+                kSquares);             // ldc, leading rank of C
   }
+#endif
 }
 #endif
 
@@ -77,7 +91,9 @@ void Convolution1<true>::Forward(const size_t batch_size,
                                  const size_t input_channels,
                                  const size_t output_channels,
                                  const float* input, const float* weights,
-                                 float* output) {
+                                 float* output,
+                                 blas_backend::BlasThreadPool* /*pool*/,
+                                 blas_backend::SimdIsa /*simd_isa*/) {
   for (size_t i = 0; i < batch_size; i++) {
     const float* batch_input = input + i * kSquares * input_channels;
     float* batch_output = output + i * kSquares * output_channels;

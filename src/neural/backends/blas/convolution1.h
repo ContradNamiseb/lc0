@@ -21,6 +21,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "neural/backends/blas/avx/avx_helpers.h"
+
 namespace lczero {
 
 // Convolution 1x1
@@ -30,9 +32,11 @@ class Convolution1 {
   Convolution1() = delete;
 
   // Batched forward inference.
-  static void Forward(const size_t batch_size, const size_t input_channels,
-                      const size_t output_channels, const float* input,
-                      const float* weights, float* output);
+  static void Forward(
+      const size_t batch_size, const size_t input_channels,
+      const size_t output_channels, const float* input, const float* weights,
+      float* output, blas_backend::BlasThreadPool* pool = nullptr,
+      blas_backend::SimdIsa simd_isa = blas_backend::SimdIsa::kNone);
 
  private:
   static constexpr auto kWidth = 8;

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <utility>
 
+#include "neural/backends/blas/avx/avx_helpers.h"
 #include "neural/backends/blas/blas.h"
 #include "neural/backends/blas/layers.h"
 #include "neural/backends/shared/activation.h"
@@ -149,6 +150,7 @@ class BlasNetwork : public Network {
   MultiHeadWeights weights_;
   size_t max_batch_size_;
   int threads_;
+  SimdIsa simd_isa_ = SimdIsa::kNone;
   bool wdl_;
   bool wdl_err_;
   bool moves_left_;
@@ -159,6 +161,8 @@ class BlasNetwork : public Network {
   size_t max_convolution_input_channels_ = 0;
   size_t max_convolution_output_channels_ = 0;
   size_t tensor_size_ = 0;
+  // Thread pool outlives all workspaces that hold a non-owning pointer to it.
+  std::unique_ptr<BlasThreadPool> thread_pool_;
   // The layers, in the order Forward() runs them. Declared after weights_,
   // since the layers hold references into it.
   std::vector<std::unique_ptr<BaseLayer<use_eigen>>> network_;
@@ -291,8 +295,11 @@ template <bool use_eigen>
 std::unique_ptr<Workspace<use_eigen>> BlasNetwork<use_eigen>::GetWorkspace() {
   std::lock_guard<std::mutex> lock(workspaces_lock_);
   if (free_workspaces_.empty()) {
-    return std::make_unique<Workspace<use_eigen>>(
+    auto workspace = std::make_unique<Workspace<use_eigen>>(
         max_convolution_input_channels_, max_convolution_output_channels_);
+    workspace->pool = thread_pool_.get();
+    workspace->simd_isa = simd_isa_;
+    return workspace;
   }
   auto workspace = std::move(free_workspaces_.back());
   free_workspaces_.pop_back();
@@ -322,6 +329,13 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   max_batch_size_ = std::min<size_t>(static_cast<size_t>(requested_batch_size),
                                      kHardMaxBatchSize);
   threads_ = std::max(1, options.GetOrDefault<int>("threads", 1));
+  // Keep Eigen purely reference (SimdIsa::kNone) for --backend=check parity.
+  const std::string simd_option = options.GetOrDefault<std::string>(
+      "simd", use_eigen ? "none" : "auto");
+  simd_isa_ = use_eigen ? SimdIsa::kNone : SelectSimdIsa(simd_option);
+  if (!use_eigen && threads_ > 1) {
+    thread_pool_ = std::make_unique<BlasThreadPool>(threads_);
+  }
 
   auto nf = file.format().network_format();
   using NF = pblczero::NetworkFormat;
@@ -409,10 +423,10 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   // 2. Build the network.
   if (num_residual_blocks_ > 0) {
     AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        weights_.input, kInputPlanes, 3, default_activation));
+        weights_.input, kInputPlanes, 3, default_activation, simd_isa_));
     for (const auto& residual : weights_.residual) {
-      AddLayer(std::make_unique<ResidualBlock<use_eigen>>(residual, channels,
-                                                          default_activation));
+      AddLayer(std::make_unique<ResidualBlock<use_eigen>>(
+          residual, channels, default_activation, simd_isa_));
     }
   }
 
@@ -421,7 +435,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     AddLayer(std::make_unique<AttentionBody<use_eigen>>(
         weights_, num_residual_blocks_ > 0 ? channels : kInputPlanes,
         num_residual_blocks_ > 0, is_pe_dense_embedding, default_activation,
-        smolgen_activation, ffn_activation));
+        smolgen_activation, ffn_activation, simd_isa_));
     body_channels = weights_.ip_emb_b.size();
   }
 
@@ -429,7 +443,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (attn_policy_) {
     AddLayer(std::make_unique<AttentionPolicyHead<use_eigen>>(
         policy_weights, weights_.smolgen_w, body_channels, attn_body_,
-        default_activation, smolgen_activation, ffn_activation));
+        default_activation, smolgen_activation, ffn_activation, simd_isa_));
     AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
         kAttnPolicyMap, kAttentionPolicyOutputs, kAttentionPolicyOutputs));
   } else if (conv_policy_) {
@@ -438,9 +452,9 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
           "Convolutional policy head is not supported with an attention body.");
     }
     AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        policy_weights.policy1, channels, 3, default_activation));
+        policy_weights.policy1, channels, 3, default_activation, simd_isa_));
     const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        policy_weights.policy, channels, 3, ACTIVATION_NONE));
+        policy_weights.policy, channels, 3, ACTIVATION_NONE, simd_isa_));
     // Number of used planes with convolutional policy. The real number of
     // planes is higher because of padding.
     constexpr size_t kPolicyUsedPlanes = 73;
@@ -453,22 +467,22 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
           "Classical policy head is not supported with an attention body.");
     }
     const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-        policy_weights.policy, channels, 1, default_activation));
+        policy_weights.policy, channels, 1, default_activation, simd_isa_));
     AddLayer(std::make_unique<DenseLayer<use_eigen>>(
         policy_weights.ip_pol_w, policy_weights.ip_pol_b,
-        policy_conv->GetOutputSize(), ACTIVATION_NONE));
+        policy_conv->GetOutputSize(), ACTIVATION_NONE, simd_isa_));
   }
 
   // Value head.
   AddLayer(std::make_unique<ValueHead<use_eigen>>(
       weights_.value_heads.at(value_head), body_channels, attn_body_, wdl_,
-      default_activation));
+      default_activation, /*wdl_err=*/false, simd_isa_));
 
   // Error head.
   if (wdl_err_) {
     AddLayer(std::make_unique<ValueHead<use_eigen>>(
         weights_.value_heads.at(error_head), body_channels, attn_body_, wdl_,
-        default_activation, /*wdl_err=*/true));
+        default_activation, /*wdl_err=*/true, simd_isa_));
   }
 
   // Moves left head.
@@ -477,19 +491,19 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     if (attn_body_) {
       moves_left_input = AddLayer(std::make_unique<EmbeddingLayer<use_eigen>>(
           weights_.ip_mov_w, weights_.ip_mov_b, body_channels,
-          default_activation));
+          default_activation, simd_isa_));
     } else {
       moves_left_input = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
-          weights_.moves_left, channels, 1, default_activation));
+          weights_.moves_left, channels, 1, default_activation, simd_isa_));
     }
     const auto* moves_left_hidden =
         AddLayer(std::make_unique<DenseLayer<use_eigen>>(
             weights_.ip1_mov_w, weights_.ip1_mov_b,
-            moves_left_input->GetOutputSize(), default_activation));
+            moves_left_input->GetOutputSize(), default_activation, simd_isa_));
     AddLayer(std::make_unique<DenseLayer<use_eigen>>(
         weights_.ip2_mov_w, weights_.ip2_mov_b,
-        moves_left_hidden->GetOutputSize(),
-        ACTIVATION_RELU));  // Specifically Relu
+        moves_left_hidden->GetOutputSize(), ACTIVATION_RELU,
+        simd_isa_));  // Specifically Relu
   }
 
   // 3. Size the three tensors: the planes and every layer's output must fit.
@@ -529,7 +543,14 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
 #elif defined(USE_ACCELERATE)
     CERR << "BLAS vendor: Apple vecLib.";
 #endif
-#if defined(USE_OPENBLAS) || defined(USE_MKL) || defined(USE_DNNL)
+#ifndef USE_BLAS
+    CERR << "BLAS vendor: Standalone AVX FP32 (handwritten kernels).";
+#endif
+#if defined(USE_BLAS_AVX) || !defined(USE_BLAS)
+    CERR << "BLAS FP32 SIMD ISA: " << SimdIsaName(simd_isa_) << ".";
+#endif
+#if defined(USE_OPENBLAS) || defined(USE_MKL) || defined(USE_DNNL) || \
+    defined(USE_BLAS_AVX) || !defined(USE_BLAS)
     CERR << "BLAS computation threads: " << threads_ << ".";
 #endif
     CERR << "BLAS max batch size is " << max_batch_size_ << ".";
@@ -605,7 +626,7 @@ std::unique_ptr<Network> MakeBlasNetwork(const std::optional<WeightsFile>& w,
   return std::make_unique<BlasNetwork<use_eigen>>(weights, options);
 }
 
-#ifdef USE_BLAS
+#if defined(USE_BLAS) || defined(USE_BLAS_AVX)
 REGISTER_NETWORK("blas", MakeBlasNetwork<false>, 50)
 #endif
 REGISTER_NETWORK("eigen", MakeBlasNetwork<true>, 49)

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "neural/backends/blas/avx/avx_helpers.h"
 #include "neural/backends/shared/activation.h"
 
 #include <cstddef>
@@ -25,13 +26,15 @@
 namespace lczero {
 
 template <bool use_eigen>
-void ApplySEUnit(const size_t batch_size, const size_t channels,
-                 const size_t se_fc_outputs, const float* input,
-                 const float* bias, const float* residual,
-                 const float* weights_w1, const float* weights_b1,
-                 const float* weights_w2, const float* weights_b2,
-                 float* output, const ActivationFunction activation,
-                 float* pool_scratch = nullptr,
-                 float* fc_scratch = nullptr);
+void ApplySEUnit(
+    const size_t batch_size, const size_t channels, const size_t se_fc_outputs,
+    const float* input, const float* bias, const float* residual,
+    const float* weights_w1, const float* weights_b1, const float* weights_w2,
+    const float* weights_b2, float* output, const ActivationFunction activation,
+    float* pool_scratch = nullptr, float* fc_scratch = nullptr,
+    const float* weights_w1_transposed = nullptr,
+    const float* weights_w2_transposed = nullptr,
+    blas_backend::BlasThreadPool* pool = nullptr,
+    blas_backend::SimdIsa simd_isa = blas_backend::SimdIsa::kNone);
 
 }  // namespace lczero

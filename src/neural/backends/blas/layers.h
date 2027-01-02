@@ -22,6 +22,7 @@
 #include <memory>
 #include <vector>
 
+#include "neural/backends/blas/avx/avx_helpers.h"
 #include "neural/backends/blas/winograd_convolution3.h"
 #include "neural/backends/shared/activation.h"
 #include "neural/network_legacy.h"
@@ -36,7 +37,10 @@ constexpr size_t kAttentionPolicyOutputs = 64 * 64 + 8 * 24;
 
 // Grows a buffer to at least `size` elements. Buffers never shrink, so a
 // workspace reaches its final size after the first full batch.
-void GrowBuffer(std::vector<float>& buffer, size_t size);
+template <typename T>
+inline void GrowBuffer(std::vector<T>& buffer, size_t size) {
+  if (buffer.size() < size) buffer.resize(size);
+}
 
 // Memory one computation owns while it runs the network. The network keeps
 // a pool of these, so the buffers are allocated once and reused. Layers hold
@@ -56,6 +60,13 @@ class Workspace {
   std::vector<float> tensors[3];
   // Scratch for the layers' temporaries.
   std::vector<float> buffers[4];
+  // Scratch for fused MHA V projection.
+  std::vector<float> mha_v;
+  // Non-owning pointer to the network's thread pool (nullptr when single-
+  // threaded or using Eigen).
+  BlasThreadPool* pool = nullptr;
+  // Active SIMD ISA for Winograd / layer dispatch (kNone for Eigen).
+  SimdIsa simd_isa = SimdIsa::kNone;
 
  private:
   const size_t max_convolution_input_channels_;
@@ -93,7 +104,8 @@ template <bool use_eigen>
 class ConvLayer : public BaseLayer<use_eigen> {
  public:
   ConvLayer(const MultiHeadWeights::ConvBlock& weights, size_t input_channels,
-            size_t filter_size, ActivationFunction activation);
+            size_t filter_size, ActivationFunction activation,
+            SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -104,6 +116,7 @@ class ConvLayer : public BaseLayer<use_eigen> {
   const size_t output_channels_;
   const size_t filter_size_;
   const ActivationFunction activation_;
+  const SimdIsa simd_isa_;
 };
 
 // Two 3x3 convolutions, the optional squeeze-and-excitation unit and the skip
@@ -112,7 +125,8 @@ template <bool use_eigen>
 class ResidualBlock : public BaseLayer<use_eigen> {
  public:
   ResidualBlock(const MultiHeadWeights::Residual& weights, size_t channels,
-                ActivationFunction activation);
+                ActivationFunction activation,
+                SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -121,6 +135,9 @@ class ResidualBlock : public BaseLayer<use_eigen> {
   const MultiHeadWeights::Residual& weights_;
   const size_t channels_;
   const ActivationFunction activation_;
+  const SimdIsa simd_isa_;
+  std::vector<float> se_w1_transposed_;
+  std::vector<float> se_w2_transposed_;
 };
 
 // A fully connected layer over each sample's whole input.
@@ -129,7 +146,7 @@ class DenseLayer : public BaseLayer<use_eigen> {
  public:
   DenseLayer(const std::vector<float>& weights,
              const std::vector<float>& biases, size_t input_size,
-             ActivationFunction activation);
+             ActivationFunction activation, SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -139,6 +156,8 @@ class DenseLayer : public BaseLayer<use_eigen> {
   const std::vector<float>& biases_;
   const size_t input_size_;
   const ActivationFunction activation_;
+  const SimdIsa simd_isa_;
+  std::vector<float> weights_transposed_;
 };
 
 // A fully connected layer applied to every square of an NHWC tensor.
@@ -147,7 +166,8 @@ class EmbeddingLayer : public BaseLayer<use_eigen> {
  public:
   EmbeddingLayer(const std::vector<float>& weights,
                  const std::vector<float>& biases, size_t input_channels,
-                 ActivationFunction activation);
+                 ActivationFunction activation,
+                 SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -157,6 +177,8 @@ class EmbeddingLayer : public BaseLayer<use_eigen> {
   const std::vector<float>& biases_;
   const size_t input_channels_;
   const ActivationFunction activation_;
+  const SimdIsa simd_isa_;
+  std::vector<float> weights_transposed_;
 };
 
 // Picks the 1858 policy outputs out of the head's raw output, using one of
@@ -181,28 +203,41 @@ class PolicyMapLayer : public BaseLayer<use_eigen> {
 template <bool use_eigen>
 class EncoderBlock {
  public:
-  EncoderBlock(const MultiHeadWeights::EncoderLayer& weights,
-               const std::vector<float>& smolgen_global_weights,
-               size_t embedding_size, size_t heads,
-               ActivationFunction smolgen_activation,
-               ActivationFunction ffn_activation, float alpha,
-               float default_epsilon);
+  EncoderBlock(
+      const MultiHeadWeights::EncoderLayer& weights,
+      const std::vector<float>& smolgen_global_weights, size_t embedding_size,
+      size_t heads, ActivationFunction smolgen_activation,
+      ActivationFunction ffn_activation, float alpha, float default_epsilon,
+      SimdIsa simd_isa = SimdIsa::kNone,
+      const std::vector<float>* smolgen_global_weights_transposed = nullptr);
 
   // The result is left in `flow`. The other buffers are scratch; the vectors
   // may be swapped with `flow`.
   void Eval(size_t batch_size, std::vector<float>& flow,
             std::vector<float>& buffer2, std::vector<float>& buffer3,
-            std::vector<float>& buffer4) const;
+            std::vector<float>& buffer4,
+            Workspace<use_eigen>& workspace) const;
 
  private:
   const MultiHeadWeights::EncoderLayer& weights_;
   const std::vector<float>& smolgen_global_weights_;
+  const std::vector<float>* smolgen_global_weights_transposed_;
   const size_t embedding_size_;
   const size_t heads_;
   const ActivationFunction smolgen_activation_;
   const ActivationFunction ffn_activation_;
   const float alpha_;
   const float default_epsilon_;
+  const SimdIsa simd_isa_;
+  std::vector<float> q_w_transposed_;
+  std::vector<float> k_w_transposed_;
+  std::vector<float> v_w_transposed_;
+  std::vector<float> dense_w_transposed_;
+  std::vector<float> ffn_dense1_w_transposed_;
+  std::vector<float> ffn_dense2_w_transposed_;
+  std::vector<float> smolgen_compress_transposed_;
+  std::vector<float> smolgen_dense1_w_transposed_;
+  std::vector<float> smolgen_dense2_w_transposed_;
 };
 
 // The whole attention body: input preprocessing and position encoding, the
@@ -216,7 +251,8 @@ class AttentionBody : public BaseLayer<use_eigen> {
                 bool has_residual_tower, bool is_pe_dense_embedding,
                 ActivationFunction default_activation,
                 ActivationFunction smolgen_activation,
-                ActivationFunction ffn_activation);
+                ActivationFunction ffn_activation,
+                SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -231,6 +267,14 @@ class AttentionBody : public BaseLayer<use_eigen> {
   const ActivationFunction default_activation_;
   const ActivationFunction ffn_activation_;
   const float alpha_;
+  const SimdIsa simd_isa_;
+  std::vector<float> ip_emb_preproc_w_transposed_;
+  std::vector<float> ip_emb_w_transposed_;
+  std::vector<float> ip_emb_ffn_dense1_w_transposed_;
+  std::vector<float> ip_emb_ffn_dense2_w_transposed_;
+  std::vector<float> ip_mult_gate_nhwc_;
+  std::vector<float> ip_add_gate_nhwc_;
+  std::vector<float> smolgen_global_weights_transposed_;
   std::vector<EncoderBlock<use_eigen>> encoders_;
 };
 
@@ -245,7 +289,8 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
                       size_t input_channels, bool attention_body,
                       ActivationFunction default_activation,
                       ActivationFunction smolgen_activation,
-                      ActivationFunction ffn_activation);
+                      ActivationFunction ffn_activation,
+                      SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -255,6 +300,11 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
   const size_t input_channels_;
   const bool attention_body_;
   const ActivationFunction default_activation_;
+  const SimdIsa simd_isa_;
+  std::vector<float> ip_pol_w_transposed_;
+  std::vector<float> ip2_pol_w_transposed_;
+  std::vector<float> ip3_pol_w_transposed_;
+  std::vector<float> smolgen_global_weights_transposed_;
   std::vector<EncoderBlock<use_eigen>> encoders_;
 };
 
@@ -267,7 +317,8 @@ class ValueHead : public BaseLayer<use_eigen> {
  public:
   ValueHead(const MultiHeadWeights::ValueHead& weights, size_t input_channels,
             bool attention_body, bool wdl,
-            ActivationFunction default_activation, bool wdl_err = false);
+            ActivationFunction default_activation, bool wdl_err = false,
+            SimdIsa simd_isa = SimdIsa::kNone);
 
   void Eval(size_t batch_size, float* output, const float* input,
             Workspace<use_eigen>& workspace) const override;
@@ -279,6 +330,11 @@ class ValueHead : public BaseLayer<use_eigen> {
   const bool wdl_;
   const bool wdl_err_;
   const ActivationFunction default_activation_;
+  const SimdIsa simd_isa_;
+  std::vector<float> ip_val_w_transposed_;
+  std::vector<float> ip1_val_w_transposed_;
+  std::vector<float> ip2_val_w_transposed_;
+  std::vector<float> ip_val_err_w_transposed_;
 };
 
 }  // namespace blas_backend

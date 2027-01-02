@@ -40,9 +40,12 @@ using ConstEigenMatrixMap =
 template <bool use_eigen>
 WinogradConvolution3<use_eigen>::WinogradConvolution3(
     const size_t max_batch_size, const size_t max_input_layers,
-    const size_t max_output_layers)
+    const size_t max_output_layers, blas_backend::SimdIsa simd_isa,
+    blas_backend::BlasThreadPool* pool)
     : V_(max_batch_size * kWinogradTile * max_input_layers * kTiles),
-      M_(max_batch_size * kWinogradTile * max_output_layers * kTiles) {}
+      M_(max_batch_size * kWinogradTile * max_output_layers * kTiles),
+      simd_isa_(use_eigen ? blas_backend::SimdIsa::kNone : simd_isa),
+      pool_(use_eigen ? nullptr : pool) {}
 
 template <bool use_eigen>
 void WinogradConvolution3<use_eigen>::Forward(const size_t batch_size,
@@ -62,94 +65,107 @@ void WinogradConvolution3<use_eigen>::TransformIn(const size_t batch_size,
                                                   const size_t channels) {
 #ifndef USE_ISPC
 
-  static const size_t kCacheSize = 128;
-  float x[kWinogradAlpha][kWinogradAlpha];
-  float T1[kWinogradAlpha][kWinogradAlpha];
-  float R[16][kCacheSize];
-  for (size_t batch_index = 0; batch_index < batch_size; batch_index++) {
-    size_t channels_rem = channels;
-    const float* input_batch =
-        input + batch_index * kWidth * kHeight * channels;
-    float* V_batch = &V_[channels * kTiles * batch_index];
-    for (size_t channel_long = 0; channel_long < channels;
-         channel_long += kCacheSize) {
-      const size_t channel_step = std::min<size_t>(kCacheSize, channels_rem);
-      channels_rem -= channel_step;
-      for (int block_y = 0; block_y < kWtiles; block_y++) {
-        for (int block_x = 0; block_x < kWtiles; block_x++) {
-          // Tiles overlap by 2
-          const int yin = 2 * block_y - 1;
-          const int xin = 2 * block_x - 1;
+  auto run_batches = [&](size_t batch_begin, size_t batch_end,
+                         size_t /*tid*/) {
+    static constexpr size_t kCacheSize = 128;
+    float x[kWinogradAlpha][kWinogradAlpha];
+    float T1[kWinogradAlpha][kWinogradAlpha];
+    float R[16][kCacheSize];
+    for (size_t batch_index = batch_begin; batch_index < batch_end;
+         batch_index++) {
+      size_t channels_rem = channels;
+      const float* input_batch =
+          input + batch_index * kWidth * kHeight * channels;
+      float* V_batch = &V_[channels * kTiles * batch_index];
+      for (size_t channel_long = 0; channel_long < channels;
+           channel_long += kCacheSize) {
+        const size_t channel_step = std::min<size_t>(kCacheSize, channels_rem);
+        channels_rem -= channel_step;
+        for (int block_y = 0; block_y < kWtiles; block_y++) {
+          for (int block_x = 0; block_x < kWtiles; block_x++) {
+            // Tiles overlap by 2
+            const int yin = 2 * block_y - 1;
+            const int xin = 2 * block_x - 1;
 
-          for (size_t ch = 0; ch < channel_step; ++ch) {
-            const size_t channel = channel_long + ch;
+            for (size_t ch = 0; ch < channel_step; ++ch) {
+              const size_t channel = channel_long + ch;
 
-            const float* input_channel =
-                input_batch + channel * (kWidth * kHeight);
-            for (int i = 0; i < kWinogradAlpha; i++) {
-              for (int j = 0; j < kWinogradAlpha; j++) {
-                if ((yin + i) >= 0 && (xin + j) >= 0 && (yin + i) < kHeight &&
-                    (xin + j) < kWidth) {
-                  x[i][j] = input_channel[(yin + i) * kWidth + (xin + j)];
-                } else {
-                  x[i][j] = 0.0f;
+              const float* input_channel =
+                  input_batch + channel * (kWidth * kHeight);
+              for (int i = 0; i < kWinogradAlpha; i++) {
+                for (int j = 0; j < kWinogradAlpha; j++) {
+                  if ((yin + i) >= 0 && (xin + j) >= 0 &&
+                      (yin + i) < kHeight && (xin + j) < kWidth) {
+                    x[i][j] = input_channel[(yin + i) * kWidth + (xin + j)];
+                  } else {
+                    x[i][j] = 0.0f;
+                  }
                 }
               }
+
+              // Calculates transpose(B).x.B
+              // B = [[ 1.0,  0.0,  0.0,  0.0],
+              //      [ 0.0,  1.0, -1.0,  1.0],
+              //      [-1.0,  1.0,  1.0,  0.0],
+              //      [ 0.0,  0.0,  0.0, -1.0]]
+
+              T1[0][0] = x[0][0] - x[2][0];
+              T1[0][1] = x[0][1] - x[2][1];
+              T1[0][2] = x[0][2] - x[2][2];
+              T1[0][3] = x[0][3] - x[2][3];
+              T1[1][0] = x[1][0] + x[2][0];
+              T1[1][1] = x[1][1] + x[2][1];
+              T1[1][2] = x[1][2] + x[2][2];
+              T1[1][3] = x[1][3] + x[2][3];
+              T1[2][0] = x[2][0] - x[1][0];
+              T1[2][1] = x[2][1] - x[1][1];
+              T1[2][2] = x[2][2] - x[1][2];
+              T1[2][3] = x[2][3] - x[1][3];
+              T1[3][0] = x[1][0] - x[3][0];
+              T1[3][1] = x[1][1] - x[3][1];
+              T1[3][2] = x[1][2] - x[3][2];
+              T1[3][3] = x[1][3] - x[3][3];
+
+              R[0][ch] = T1[0][0] - T1[0][2];
+              R[1][ch] = T1[0][1] + T1[0][2];
+              R[2][ch] = T1[0][2] - T1[0][1];
+              R[3][ch] = T1[0][1] - T1[0][3];
+              R[4][ch] = T1[1][0] - T1[1][2];
+              R[5][ch] = T1[1][1] + T1[1][2];
+              R[6][ch] = T1[1][2] - T1[1][1];
+              R[7][ch] = T1[1][1] - T1[1][3];
+              R[8][ch] = T1[2][0] - T1[2][2];
+              R[9][ch] = T1[2][1] + T1[2][2];
+              R[10][ch] = T1[2][2] - T1[2][1];
+              R[11][ch] = T1[2][1] - T1[2][3];
+              R[12][ch] = T1[3][0] - T1[3][2];
+              R[13][ch] = T1[3][1] + T1[3][2];
+              R[14][ch] = T1[3][2] - T1[3][1];
+              R[15][ch] = T1[3][1] - T1[3][3];
             }
-
-            // Calculates transpose(B).x.B
-            // B = [[ 1.0,  0.0,  0.0,  0.0],
-            //      [ 0.0,  1.0, -1.0,  1.0],
-            //      [-1.0,  1.0,  1.0,  0.0],
-            //      [ 0.0,  0.0,  0.0, -1.0]]
-
-            T1[0][0] = x[0][0] - x[2][0];
-            T1[0][1] = x[0][1] - x[2][1];
-            T1[0][2] = x[0][2] - x[2][2];
-            T1[0][3] = x[0][3] - x[2][3];
-            T1[1][0] = x[1][0] + x[2][0];
-            T1[1][1] = x[1][1] + x[2][1];
-            T1[1][2] = x[1][2] + x[2][2];
-            T1[1][3] = x[1][3] + x[2][3];
-            T1[2][0] = x[2][0] - x[1][0];
-            T1[2][1] = x[2][1] - x[1][1];
-            T1[2][2] = x[2][2] - x[1][2];
-            T1[2][3] = x[2][3] - x[1][3];
-            T1[3][0] = x[1][0] - x[3][0];
-            T1[3][1] = x[1][1] - x[3][1];
-            T1[3][2] = x[1][2] - x[3][2];
-            T1[3][3] = x[1][3] - x[3][3];
-
-            R[0][ch] = T1[0][0] - T1[0][2];
-            R[1][ch] = T1[0][1] + T1[0][2];
-            R[2][ch] = T1[0][2] - T1[0][1];
-            R[3][ch] = T1[0][1] - T1[0][3];
-            R[4][ch] = T1[1][0] - T1[1][2];
-            R[5][ch] = T1[1][1] + T1[1][2];
-            R[6][ch] = T1[1][2] - T1[1][1];
-            R[7][ch] = T1[1][1] - T1[1][3];
-            R[8][ch] = T1[2][0] - T1[2][2];
-            R[9][ch] = T1[2][1] + T1[2][2];
-            R[10][ch] = T1[2][2] - T1[2][1];
-            R[11][ch] = T1[2][1] - T1[2][3];
-            R[12][ch] = T1[3][0] - T1[3][2];
-            R[13][ch] = T1[3][1] + T1[3][2];
-            R[14][ch] = T1[3][2] - T1[3][1];
-            R[15][ch] = T1[3][1] - T1[3][3];
-          }
-          float* V_channel = V_batch + channel_long;
-          const auto V_incr = channels * kTiles * batch_size;
-          float* wTile_V = V_channel + channels * (block_y * kWtiles + block_x);
-          for (size_t i = 0; i < 16; ++i) {
-            for (size_t ch = 0; ch < channel_step; ++ch) {
-              wTile_V[ch] = R[i][ch];
+            float* V_channel = V_batch + channel_long;
+            const auto V_incr = channels * kTiles * batch_size;
+            float* wTile_V =
+                V_channel + channels * (block_y * kWtiles + block_x);
+            for (size_t i = 0; i < 16; ++i) {
+              for (size_t ch = 0; ch < channel_step; ++ch) {
+                wTile_V[ch] = R[i][ch];
+              }
+              wTile_V += V_incr;
             }
-            wTile_V += V_incr;
           }
         }
       }
     }
+  };
+
+  if constexpr (!use_eigen) {
+    if (pool_ && pool_->num_threads() > 1 && batch_size >= 2) {
+      pool_->ParallelFor(batch_size, 1, run_batches);
+      return;
+    }
   }
+  run_batches(0, batch_size, 0);
 
 #else  // USE_ISPC
 
@@ -158,12 +174,40 @@ void WinogradConvolution3<use_eigen>::TransformIn(const size_t batch_size,
 #endif  // USE_ISPC
 }
 
-#ifdef USE_BLAS
+#if defined(USE_BLAS) || defined(USE_BLAS_AVX)
 template <>
 void WinogradConvolution3<false>::Sgemm(const size_t batch_size,
                                         const float* weights,
                                         const size_t input_channels,
                                         const size_t output_channels) {
+#ifdef USE_BLAS
+  if (simd_isa_ != blas_backend::SimdIsa::kNone)
+#endif
+  {
+    // Zero-copy layout identity: col-major M[out x (B*16)] = W[out x in] *
+    // V[in x (B*16)] is byte-identical to row-major M^T[(B*16) x out] =
+    // V^T[(B*16) x in] * W^T[in x out].
+    auto run_tiles = [&](size_t tile_begin, size_t tile_end, size_t /*tid*/) {
+      for (size_t tile = tile_begin; tile < tile_end; ++tile) {
+        const size_t offset_u = tile * output_channels * input_channels;
+        const size_t offset_v = tile * batch_size * input_channels * kTiles;
+        const size_t offset_m = tile * batch_size * output_channels * kTiles;
+        blas_backend::RunGemmFp32(batch_size * kTiles, output_channels,
+                                  input_channels, &V_[offset_v],
+                                  &weights[offset_u], nullptr, ACTIVATION_NONE,
+                                  &M_[offset_m], nullptr, simd_isa_);
+      }
+    };
+    if (pool_ && pool_->num_threads() > 1 &&
+        batch_size * input_channels * output_channels >= 16384) {
+      pool_->ParallelFor(kWinogradTile, 1, run_tiles);
+    } else {
+      run_tiles(0, kWinogradTile, 0);
+    }
+    return;
+  }
+
+#ifdef USE_BLAS
 #ifdef USE_MKL
 
   /*
@@ -219,7 +263,7 @@ void WinogradConvolution3<false>::Sgemm(const size_t batch_size,
 
     auto offset_v = b * batch_size * input_channels * kTiles;
     auto offset_m = b * batch_size * output_channels * kTiles;
-    cblas_sgemm(CblasColMajor,               // Row major format
+    cblas_sgemm(CblasColMajor,               // Col major format
                 CblasNoTrans,                // A no trans
                 CblasNoTrans,                // B no trans
                 (int)output_channels,        // rows W, M
@@ -234,6 +278,7 @@ void WinogradConvolution3<false>::Sgemm(const size_t batch_size,
                 (int)output_channels);       // ldM
   }
 #endif
+#endif  // USE_BLAS
 }
 #endif
 
@@ -261,60 +306,71 @@ void WinogradConvolution3<use_eigen>::TransformOut(const size_t batch_size,
                                                    const size_t channels) {
 #ifndef USE_ISPC
 
-  float m[kWinogradTile];
+  auto run_batches = [&](size_t batch_begin, size_t batch_end,
+                         size_t /*tid*/) {
+    float m[kWinogradTile];
+    for (size_t batch_index = batch_begin; batch_index < batch_end;
+         batch_index++) {
+      const float* M_batch = &M_[channels * kTiles * batch_index];
+      float* output_batch = output + batch_index * kWidth * kHeight * channels;
 
-  for (size_t batch_index = 0; batch_index < batch_size; batch_index++) {
-    const float* M_batch = &M_[channels * kTiles * batch_index];
-    float* output_batch = output + batch_index * kWidth * kHeight * channels;
+      for (size_t channel = 0; channel < channels; channel++) {
+        const float* M_channel = M_batch + channel;
+        float* output_channel = output_batch + channel * (kHeight * kWidth);
 
-    for (size_t channel = 0; channel < channels; channel++) {
-      const float* M_channel = M_batch + channel;
-      float* output_channel = output_batch + channel * (kHeight * kWidth);
+        for (int block_x = 0; block_x < kWtiles; block_x++) {
+          for (int block_y = 0; block_y < kWtiles; block_y++) {
+            const auto x = 2 * block_x;
+            const auto y = 2 * block_y;
 
-      for (int block_x = 0; block_x < kWtiles; block_x++) {
-        for (int block_y = 0; block_y < kWtiles; block_y++) {
-          const auto x = 2 * block_x;
-          const auto y = 2 * block_y;
+            const auto b = block_y * kWtiles + block_x;
+            const float* M_wtile = M_channel + channels * b;
+            const auto M_incr = channels * kTiles * batch_size;
 
-          const auto b = block_y * kWtiles + block_x;
-          const float* M_wtile = M_channel + channels * b;
-          const auto M_incr = channels * kTiles * batch_size;
+            for (int wTile = 0; wTile < kWinogradTile; wTile++) {
+              m[wTile] = *M_wtile;
+              M_wtile += M_incr;
+            }
 
-          for (int wTile = 0; wTile < kWinogradTile; wTile++) {
-            m[wTile] = *M_wtile;
-            M_wtile += M_incr;
+            // Calculates transpose(A).temp_m.A
+            //    A = [1.0,  0.0],
+            //        [1.0,  1.0],
+            //        [1.0, -1.0],
+            //        [0.0, -1.0]]
+
+            auto o11 = m[0 * 4 + 0] + m[0 * 4 + 1] + m[0 * 4 + 2] +
+                       m[1 * 4 + 0] + m[1 * 4 + 1] + m[1 * 4 + 2] +
+                       m[2 * 4 + 0] + m[2 * 4 + 1] + m[2 * 4 + 2];
+
+            auto o12 = m[0 * 4 + 1] - m[0 * 4 + 2] - m[0 * 4 + 3] +
+                       m[1 * 4 + 1] - m[1 * 4 + 2] - m[1 * 4 + 3] +
+                       m[2 * 4 + 1] - m[2 * 4 + 2] - m[2 * 4 + 3];
+
+            auto o21 = m[1 * 4 + 0] + m[1 * 4 + 1] + m[1 * 4 + 2] -
+                       m[2 * 4 + 0] - m[2 * 4 + 1] - m[2 * 4 + 2] -
+                       m[3 * 4 + 0] - m[3 * 4 + 1] - m[3 * 4 + 2];
+
+            auto o22 = m[1 * 4 + 1] - m[1 * 4 + 2] - m[1 * 4 + 3] -
+                       m[2 * 4 + 1] + m[2 * 4 + 2] + m[2 * 4 + 3] -
+                       m[3 * 4 + 1] + m[3 * 4 + 2] + m[3 * 4 + 3];
+
+            output_channel[(y)*kWidth + (x)] = o11;
+            output_channel[(y)*kWidth + (x + 1)] = o12;
+            output_channel[(y + 1) * kWidth + (x)] = o21;
+            output_channel[(y + 1) * kWidth + (x + 1)] = o22;
           }
-
-          // Calculates transpose(A).temp_m.A
-          //    A = [1.0,  0.0],
-          //        [1.0,  1.0],
-          //        [1.0, -1.0],
-          //        [0.0, -1.0]]
-
-          auto o11 = m[0 * 4 + 0] + m[0 * 4 + 1] + m[0 * 4 + 2] + m[1 * 4 + 0] +
-                     m[1 * 4 + 1] + m[1 * 4 + 2] + m[2 * 4 + 0] + m[2 * 4 + 1] +
-                     m[2 * 4 + 2];
-
-          auto o12 = m[0 * 4 + 1] - m[0 * 4 + 2] - m[0 * 4 + 3] + m[1 * 4 + 1] -
-                     m[1 * 4 + 2] - m[1 * 4 + 3] + m[2 * 4 + 1] - m[2 * 4 + 2] -
-                     m[2 * 4 + 3];
-
-          auto o21 = m[1 * 4 + 0] + m[1 * 4 + 1] + m[1 * 4 + 2] - m[2 * 4 + 0] -
-                     m[2 * 4 + 1] - m[2 * 4 + 2] - m[3 * 4 + 0] - m[3 * 4 + 1] -
-                     m[3 * 4 + 2];
-
-          auto o22 = m[1 * 4 + 1] - m[1 * 4 + 2] - m[1 * 4 + 3] - m[2 * 4 + 1] +
-                     m[2 * 4 + 2] + m[2 * 4 + 3] - m[3 * 4 + 1] + m[3 * 4 + 2] +
-                     m[3 * 4 + 3];
-
-          output_channel[(y)*kWidth + (x)] = o11;
-          output_channel[(y)*kWidth + (x + 1)] = o12;
-          output_channel[(y + 1) * kWidth + (x)] = o21;
-          output_channel[(y + 1) * kWidth + (x + 1)] = o22;
         }
       }
     }
+  };
+
+  if constexpr (!use_eigen) {
+    if (pool_ && pool_->num_threads() > 1 && batch_size >= 2) {
+      pool_->ParallelFor(batch_size, 1, run_batches);
+      return;
+    }
   }
+  run_batches(0, batch_size, 0);
 
 #else  // USE_ISPC
 
@@ -324,7 +380,7 @@ void WinogradConvolution3<use_eigen>::TransformOut(const size_t batch_size,
 }
 
 template class WinogradConvolution3<true>;
-#ifdef USE_BLAS
+#if defined(USE_BLAS) || defined(USE_BLAS_AVX)
 template class WinogradConvolution3<false>;
 #endif
 }  // namespace lczero
