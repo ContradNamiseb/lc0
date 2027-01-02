@@ -18,6 +18,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstring>
+
 // clang-format off
 // math.h include is workaround for Eigen trying to use math functions from global
 // namespaces. math.h must be included before Eigen/Core.
@@ -29,10 +32,26 @@
 
 #ifdef USE_MKL
 #include <mkl.h>
+#define USE_BLAS_BATCHED_GEMM
+#ifdef USE_MKL_STRIDED_BATCHED_GEMM
+#define USE_BLAS_STRIDED_BATCHED_GEMM
+#endif
+namespace lczero {
+using BlasInt = MKL_INT;
+}  // namespace lczero
 #else
 
 #ifdef USE_OPENBLAS
 #include <cblas.h>
+#ifdef USE_OPENBLAS_BATCHED_GEMM
+#define USE_BLAS_BATCHED_GEMM
+#endif
+#ifdef USE_OPENBLAS_STRIDED_BATCHED_GEMM
+#define USE_BLAS_STRIDED_BATCHED_GEMM
+#endif
+namespace lczero {
+using BlasInt = blasint;
+}  // namespace lczero
 
 // Specific openblas routines.
 extern "C" {
@@ -47,11 +66,17 @@ char* openblas_get_config(void);
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
 #define USE_ACCELERATE
+namespace lczero {
+using BlasInt = int;
+}  // namespace lczero
 
 #else
 
 #ifdef USE_DNNL
 #include <dnnl.h>
+namespace lczero {
+using BlasInt = dnnl_dim_t;
+}  // namespace lczero
 
 // Implement the cblas subset needed using dnnl_sgemm().
 extern "C" {
@@ -95,3 +120,37 @@ static inline float cblas_sdot(dnnl_dim_t N, const float *x, dnnl_dim_t incx,
 #endif  // USE_OPENBLAS
 
 #endif  // USE_MKL
+
+namespace lczero {
+
+// OpenBLAS 0.3.28-0.3.34 (still unfixed upstream as of 0.3.34) has a bug in
+// interface/gemm_batch.c and interface/gemm_batch_strided.c when built with
+// DYNAMIC_ARCH=1: for small matrices (M * N * K <= 100^3 = 1,000,000), it casts
+// the raw gotoblas struct offset in gemm_small_kernel[_b0] directly to a
+// function pointer instead of resolving SMALL_KERNEL_ADDR(gotoblas + offset),
+// causing a segfault. Because no fixed upstream release exists yet, no upper
+// version bound is assumed here. Skip batched GEMM for M * N * K <= 1,000,000
+// on DYNAMIC_ARCH OpenBLAS builds; MKL and native (non-DYNAMIC_ARCH) OpenBLAS
+// builds support all matrix sizes.
+inline bool OpenBlasHasDynamicArchSmallBatchBug() {
+#ifdef USE_OPENBLAS
+  static const bool kIsDynamicArch = []() {
+    const char* config = openblas_get_config();
+    return config != nullptr && std::strstr(config, "DYNAMIC_ARCH") != nullptr;
+  }();
+  return kIsDynamicArch;
+#else
+  return false;
+#endif
+}
+
+inline bool CanUseBatchedGemmForDims(size_t m, size_t n, size_t k) {
+  if (OpenBlasHasDynamicArchSmallBatchBug()) {
+    return static_cast<double>(m) * static_cast<double>(n) *
+               static_cast<double>(k) >
+           100.0 * 100.0 * 100.0;
+  }
+  return true;
+}
+
+}  // namespace lczero

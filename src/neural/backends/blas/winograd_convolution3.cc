@@ -40,9 +40,10 @@ using ConstEigenMatrixMap =
 template <bool use_eigen>
 WinogradConvolution3<use_eigen>::WinogradConvolution3(
     const size_t max_batch_size, const size_t max_input_layers,
-    const size_t max_output_layers)
+    const size_t max_output_layers, const bool use_batched_gemm)
     : V_(max_batch_size * kWinogradTile * max_input_layers * kTiles),
-      M_(max_batch_size * kWinogradTile * max_output_layers * kTiles) {}
+      M_(max_batch_size * kWinogradTile * max_output_layers * kTiles),
+      use_batched_gemm_(use_batched_gemm) {}
 
 template <bool use_eigen>
 void WinogradConvolution3<use_eigen>::Forward(const size_t batch_size,
@@ -164,51 +165,69 @@ void WinogradConvolution3<false>::Sgemm(const size_t batch_size,
                                         const float* weights,
                                         const size_t input_channels,
                                         const size_t output_channels) {
-#ifdef USE_MKL
-
-  /*
-   void cblas_sgemm_batch (const CBLAS_LAYOUT Layout, const CBLAS_TRANSPOSE*
-   transa_array, const CBLAS_TRANSPOSE* transb_array, const MKL_INT* m_array,
-   const MKL_INT* n_array, const MKL_INT* k_array, const float* alpha_array,
-   const float **a_array, const MKL_INT* lda_array, const float **b_array, const
-   MKL_INT* ldb_array, const float* beta_array, float **c_array, const MKL_INT*
-   ldc_array, const MKL_INT group_count, const MKL_INT* group_size);
-   */
-
-  CBLAS_TRANSPOSE transA = CblasNoTrans;
-  CBLAS_TRANSPOSE transB = CblasNoTrans;
-  MKL_INT m_array = output_channels;
-  MKL_INT n_array = batch_size * kTiles;
-  MKL_INT k_array = input_channels;
-  float alpha_array = 1.0;
-  const float* a_array[kWinogradTile];
-  MKL_INT lda_array = output_channels;
-  const float* b_array[kWinogradTile];
-  MKL_INT ldb_array = input_channels;
-  float* c_array[kWinogradTile];
-  MKL_INT ldc_array = output_channels;
-  float beta_array = 0.0;
-  MKL_INT groupSize = kWinogradTile;
-
-  for (auto b = 0; b < kWinogradTile; b++) {
-    auto offset_u = b * output_channels * input_channels;
-    auto offset_v = b * batch_size * input_channels * kTiles;
-    auto offset_m = b * batch_size * output_channels * kTiles;
-
-    a_array[b] = &weights[offset_u];
-    b_array[b] = &V_[offset_v];
-    c_array[b] = &M_[offset_m];
-  }
-
-  cblas_sgemm_batch(CblasColMajor, &transA, &transB, &m_array, &n_array,
-                    &k_array, &alpha_array, a_array, &lda_array, b_array,
-                    &ldb_array, &beta_array, c_array, &ldc_array, 1,
-                    &groupSize);
-
+#if defined(USE_BLAS_STRIDED_BATCHED_GEMM) || defined(USE_BLAS_BATCHED_GEMM)
+  if (use_batched_gemm_ &&
+      CanUseBatchedGemmForDims(output_channels, batch_size * kTiles,
+                               input_channels)) {
+    const BlasInt m = static_cast<BlasInt>(output_channels);
+    const BlasInt n = static_cast<BlasInt>(batch_size * kTiles);
+    const BlasInt k = static_cast<BlasInt>(input_channels);
+    const BlasInt lda = m;
+    const BlasInt ldb = k;
+    const BlasInt ldc = m;
+#ifdef USE_BLAS_STRIDED_BATCHED_GEMM
+    const BlasInt stride_a =
+        static_cast<BlasInt>(output_channels * input_channels);
+    const BlasInt stride_b =
+        static_cast<BlasInt>(batch_size * input_channels * kTiles);
+    const BlasInt stride_c =
+        static_cast<BlasInt>(batch_size * output_channels * kTiles);
+    cblas_sgemm_batch_strided(CblasColMajor, CblasNoTrans, CblasNoTrans, m, n,
+                              k, 1.0f, weights, lda, stride_a, V_.data(), ldb,
+                              stride_b, 0.0f, M_.data(), ldc, stride_c,
+                              kWinogradTile);
 #else
+    /*
+     void cblas_sgemm_batch(const CBLAS_LAYOUT/CBLAS_ORDER Layout,
+         const CBLAS_TRANSPOSE* transa_array,
+         const CBLAS_TRANSPOSE* transb_array, const BlasInt* m_array,
+         const BlasInt* n_array, const BlasInt* k_array,
+         const float* alpha_array, const float** a_array,
+         const BlasInt* lda_array, const float** b_array,
+         const BlasInt* ldb_array, const float* beta_array, float** c_array,
+         const BlasInt* ldc_array, const BlasInt group_count,
+         const BlasInt* group_size);
+     */
+    const CBLAS_TRANSPOSE trans_a = CblasNoTrans;
+    const CBLAS_TRANSPOSE trans_b = CblasNoTrans;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const BlasInt group_size = kWinogradTile;
+    const float* a_array[kWinogradTile];
+    const float* b_array[kWinogradTile];
+    float* c_array[kWinogradTile];
 
-  for (size_t b = 0; b < kWinogradTile; b++) {
-    auto offset_u = b * output_channels * input_channels;
+    for (size_t tile_index = 0; tile_index < kWinogradTile; tile_index++) {
+      const size_t offset_u = tile_index * output_channels * input_channels;
+      const size_t offset_v = tile_index * batch_size * input_channels * kTiles;
+      const size_t offset_m =
+          tile_index * batch_size * output_channels * kTiles;
+
+      a_array[tile_index] = &weights[offset_u];
+      b_array[tile_index] = &V_[offset_v];
+      c_array[tile_index] = &M_[offset_m];
+    }
+
+    cblas_sgemm_batch(CblasColMajor, &trans_a, &trans_b, &m, &n, &k, &alpha,
+                      a_array, &lda, b_array, &ldb, &beta, c_array, &ldc, 1,
+                      &group_size);
+#endif
+    return;
+  }
+#endif
+
+  for (size_t tile_index = 0; tile_index < kWinogradTile; tile_index++) {
+    const size_t offset_u = tile_index * output_channels * input_channels;
 
     // In col major
     //
@@ -217,23 +236,23 @@ void WinogradConvolution3<false>::Sgemm(const size_t batch_size,
     // cols      tiles                  input_channels              tiles
     // rows   output_channels          output_channels            input_channels
 
-    auto offset_v = b * batch_size * input_channels * kTiles;
-    auto offset_m = b * batch_size * output_channels * kTiles;
-    cblas_sgemm(CblasColMajor,               // Row major format
-                CblasNoTrans,                // A no trans
-                CblasNoTrans,                // B no trans
-                (int)output_channels,        // rows W, M
-                (int)(batch_size * kTiles),  // cols V, M
-                (int)input_channels,         // cols W, rows V
-                1.0f,                        // alpha
-                &weights[offset_u],          // W
-                (int)output_channels,        // ldW
-                &V_[offset_v],               // V
-                (int)input_channels, 0.0f,   // ldV
-                &M_[offset_m],               // M
-                (int)output_channels);       // ldM
+    const size_t offset_v = tile_index * batch_size * input_channels * kTiles;
+    const size_t offset_m = tile_index * batch_size * output_channels * kTiles;
+    cblas_sgemm(CblasColMajor,                              // Col major format
+                CblasNoTrans,                               // A no trans
+                CblasNoTrans,                               // B no trans
+                static_cast<BlasInt>(output_channels),      // rows W, M
+                static_cast<BlasInt>(batch_size * kTiles),  // cols V, M
+                static_cast<BlasInt>(input_channels),       // cols W, rows V
+                1.0f,                                       // alpha
+                &weights[offset_u],                         // W
+                static_cast<BlasInt>(output_channels),      // ldW
+                &V_[offset_v],                              // V
+                static_cast<BlasInt>(input_channels),       // ldV
+                0.0f,                                       // beta
+                &M_[offset_m],                              // M
+                static_cast<BlasInt>(output_channels));     // ldM
   }
-#endif
 }
 #endif
 

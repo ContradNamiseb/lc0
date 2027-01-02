@@ -149,6 +149,7 @@ class BlasNetwork : public Network {
   MultiHeadWeights weights_;
   size_t max_batch_size_;
   int threads_;
+  bool use_batched_gemm_ = false;
   bool wdl_;
   bool wdl_err_;
   bool moves_left_;
@@ -292,7 +293,8 @@ std::unique_ptr<Workspace<use_eigen>> BlasNetwork<use_eigen>::GetWorkspace() {
   std::lock_guard<std::mutex> lock(workspaces_lock_);
   if (free_workspaces_.empty()) {
     return std::make_unique<Workspace<use_eigen>>(
-        max_convolution_input_channels_, max_convolution_output_channels_);
+        max_convolution_input_channels_, max_convolution_output_channels_,
+        use_batched_gemm_);
   }
   auto workspace = std::move(free_workspaces_.back());
   free_workspaces_.pop_back();
@@ -322,6 +324,19 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   max_batch_size_ = std::min<size_t>(static_cast<size_t>(requested_batch_size),
                                      kHardMaxBatchSize);
   threads_ = std::max(1, options.GetOrDefault<int>("threads", 1));
+  const bool batched_gemm_option =
+      options.GetOrDefault<bool>("batched_gemm", true);
+  if constexpr (!use_eigen) {
+#if defined(USE_BLAS_BATCHED_GEMM) || defined(USE_BLAS_STRIDED_BATCHED_GEMM)
+    use_batched_gemm_ = batched_gemm_option;
+#else
+    (void)batched_gemm_option;
+    use_batched_gemm_ = false;
+#endif
+  } else {
+    (void)batched_gemm_option;
+    use_batched_gemm_ = false;
+  }
 
   auto nf = file.format().network_format();
   using NF = pblczero::NetworkFormat;
@@ -511,6 +526,24 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     CERR << "BLAS vendor: OpenBLAS.";
     CERR << "OpenBLAS [" << config << "].";
     CERR << "OpenBLAS found " << num_procs << " " << core_name << " core(s).";
+#if defined(USE_OPENBLAS_STRIDED_BATCHED_GEMM) && \
+    defined(USE_OPENBLAS_BATCHED_GEMM)
+    CERR << "OpenBLAS batched GEMM: "
+         << (use_batched_gemm_ ? "enabled (grouped + strided)."
+                               : "disabled by option.");
+#elif defined(USE_OPENBLAS_STRIDED_BATCHED_GEMM)
+    CERR << "OpenBLAS batched GEMM: "
+         << (use_batched_gemm_ ? "enabled (strided)." : "disabled by option.");
+#elif defined(USE_OPENBLAS_BATCHED_GEMM)
+    CERR << "OpenBLAS batched GEMM: "
+         << (use_batched_gemm_ ? "enabled (grouped)." : "disabled by option.");
+#else
+    CERR << "OpenBLAS batched GEMM: not available.";
+#endif
+    if (use_batched_gemm_ && OpenBlasHasDynamicArchSmallBatchBug()) {
+      CERR << "OpenBLAS DYNAMIC_ARCH detected: falling back to cblas_sgemm for "
+              "small batched GEMMs (M*N*K <= 1e6).";
+    }
 #elif defined(USE_MKL)
     mkl_set_num_threads(threads_);
     CERR << "BLAS vendor: MKL.";
@@ -522,6 +555,14 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     mkl_get_version(&version);
     CERR << "MKL platform: " << version.Platform
          << ", processor: " << version.Processor << ".";
+#ifdef USE_MKL_STRIDED_BATCHED_GEMM
+    CERR << "MKL batched GEMM: "
+         << (use_batched_gemm_ ? "enabled (grouped + strided)."
+                               : "disabled by option.");
+#else
+    CERR << "MKL batched GEMM: "
+         << (use_batched_gemm_ ? "enabled (grouped)." : "disabled by option.");
+#endif
 #elif defined(USE_DNNL)
     const dnnl_version_t* ver = dnnl_version();
     CERR << "BLAS functions from DNNL version " << ver->major << "."

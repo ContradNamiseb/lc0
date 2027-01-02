@@ -297,6 +297,9 @@ if get_option('build_backends')
   if not openblas_lib.found()
     openblas_lib = cc.find_library('openblas', dirs: openblas_libdirs, required: false)
   endif
+  if not openblas_lib.found()
+    openblas_lib = cc.find_library('libopenblas', dirs: openblas_libdirs, required: false)
+  endif
 
   if get_option('blas')
     if get_option('mkl') and mkl_lib.found()
@@ -307,6 +310,33 @@ if get_option('build_backends')
       cc.has_header('mkl.h', required: true, include_directories: includes)
       add_project_arguments(['-DUSE_MKL', '-DUSE_BLAS'], language : 'cpp')
       deps += [ mkl_lib ]
+
+      mkl_probe_deps = [ mkl_lib, dependency('threads') ]
+      m_lib = cc.find_library('m', required: false)
+      if m_lib.found()
+        mkl_probe_deps += [ m_lib ]
+      endif
+      if cc.links('''
+          #include <mkl.h>
+          int main(int argc, char**) {
+            MKL_INT dim = static_cast<MKL_INT>(argc);
+            MKL_INT stride = 1;
+            MKL_INT batch_size = 1;
+            const float a = 1.0f;
+            const float b = 1.0f;
+            float c = 0.0f;
+            cblas_sgemm_batch_strided(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                                      dim, dim, dim, 1.0f, &a, dim, stride,
+                                      &b, dim, stride, 0.0f, &c, dim, stride,
+                                      batch_size);
+            return static_cast<int>(c);
+          }
+          ''',
+          include_directories: includes,
+          dependencies: mkl_probe_deps,
+          name: 'MKL cblas_sgemm_batch_strided')
+        add_project_arguments('-DUSE_MKL_STRIDED_BATCHED_GEMM', language : 'cpp')
+      endif
 
     elif get_option('dnnl') and dnnl_lib.found()
       add_project_arguments(['-DUSE_DNNL', '-DUSE_BLAS'], language : 'cpp')
@@ -338,6 +368,64 @@ if get_option('build_backends')
       endif
 
       deps += [ openblas_lib ]
+
+      # Probe OpenBLAS batched GEMM extensions (added in 0.3.28 / 0.3.31).
+      # Using cc.links verifies both header declaration in <cblas.h> and
+      # symbol availability in the linked OpenBLAS library.
+      openblas_probe_deps = [ openblas_lib, dependency('threads') ]
+      m_lib = cc.find_library('m', required: false)
+      if m_lib.found()
+        openblas_probe_deps += [ m_lib ]
+      endif
+
+      if cc.links('''
+          #include <cblas.h>
+          int main(int argc, char**) {
+            CBLAS_TRANSPOSE trans_a = CblasNoTrans;
+            CBLAS_TRANSPOSE trans_b = CblasNoTrans;
+            blasint dim = static_cast<blasint>(argc);
+            blasint group_size = 1;
+            float alpha = 1.0f;
+            float beta = 0.0f;
+            const float a = 1.0f;
+            const float b = 1.0f;
+            float c = 0.0f;
+            const float* a_ptr = &a;
+            const float* b_ptr = &b;
+            float* c_ptr = &c;
+            cblas_sgemm_batch(CblasColMajor, &trans_a, &trans_b, &dim, &dim,
+                              &dim, &alpha, &a_ptr, &dim, &b_ptr, &dim, &beta,
+                              &c_ptr, &dim, 1, &group_size);
+            return static_cast<int>(c);
+          }
+          ''',
+          include_directories: includes,
+          dependencies: openblas_probe_deps,
+          name: 'OpenBLAS cblas_sgemm_batch')
+        add_project_arguments('-DUSE_OPENBLAS_BATCHED_GEMM', language : 'cpp')
+      endif
+
+      if cc.links('''
+          #include <cblas.h>
+          int main(int argc, char**) {
+            blasint dim = static_cast<blasint>(argc);
+            blasint stride = 1;
+            blasint batch_size = 1;
+            const float a = 1.0f;
+            const float b = 1.0f;
+            float c = 0.0f;
+            cblas_sgemm_batch_strided(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                                      dim, dim, dim, 1.0f, &a, dim, stride,
+                                      &b, dim, stride, 0.0f, &c, dim, stride,
+                                      batch_size);
+            return static_cast<int>(c);
+          }
+          ''',
+          include_directories: includes,
+          dependencies: openblas_probe_deps,
+          name: 'OpenBLAS cblas_sgemm_batch_strided')
+        add_project_arguments('-DUSE_OPENBLAS_STRIDED_BATCHED_GEMM', language : 'cpp')
+      endif
 
     endif
 

@@ -42,7 +42,8 @@ class WinogradConvolution3 {
   // layers.
   WinogradConvolution3(const size_t max_batch_size,
                        const size_t max_input_layers,
-                       const size_t max_output_layers);
+                       const size_t max_output_layers,
+                       const bool use_batched_gemm = true);
 
   // Forward inference, batched.
   void Forward(const size_t batch_size, const size_t input_channels,
@@ -71,5 +72,6 @@ class WinogradConvolution3 {
 
   std::vector<float> V_;
   std::vector<float> M_;
+  [[maybe_unused]] const bool use_batched_gemm_;
 };
 }  // namespace lczero
