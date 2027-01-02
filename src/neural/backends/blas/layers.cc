@@ -342,7 +342,7 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size,
 
   // MHA is done per batch since there's a fourth dimension introduced.
   bool used_batched_qk = false;
-#ifdef USE_BLAS_BATCHED_GEMM
+#ifdef USE_OPENBLAS_BATCHED_GEMM
   if constexpr (!use_eigen) {
     const size_t total_gemms = batch_size * heads;
     if (workspace.use_batched_gemm() && total_gemms > 1 &&
@@ -451,7 +451,7 @@ void EncoderBlock<use_eigen>::Eval(size_t batch_size,
       mha.v_w.data(), mha.v_b.data(), ACTIVATION_NONE, buffer3.data());
 
   bool used_batched_attn_v = false;
-#ifdef USE_BLAS_BATCHED_GEMM
+#ifdef USE_OPENBLAS_BATCHED_GEMM
   if constexpr (!use_eigen) {
     const size_t total_gemms = batch_size * heads;
     if (workspace.use_batched_gemm() && total_gemms > 1 &&
@@ -790,7 +790,8 @@ void AttentionPolicyHead<use_eigen>::Eval(
   const int policy_d_model_int = static_cast<int>(policy_d_model);
   const float scaling = 1.0f / sqrtf(static_cast<float>(policy_d_model_int));
   bool used_batched_policy_qk = false;
-#if defined(USE_BLAS_STRIDED_BATCHED_GEMM) || defined(USE_BLAS_BATCHED_GEMM)
+#if defined(USE_OPENBLAS_STRIDED_BATCHED_GEMM) || \
+    defined(USE_OPENBLAS_BATCHED_GEMM)
   if constexpr (!use_eigen) {
     if (workspace.use_batched_gemm() && batch_size > 1 &&
         CanUseBatchedGemmForDims(kSquares, kSquares, policy_d_model)) {
@@ -800,7 +801,7 @@ void AttentionPolicyHead<use_eigen>::Eval(
       const BlasInt lda = k_dim;
       const BlasInt ldb = k_dim;
       const BlasInt ldc = kSquares;
-#ifdef USE_BLAS_STRIDED_BATCHED_GEMM
+#ifdef USE_OPENBLAS_STRIDED_BATCHED_GEMM
       const BlasInt stride_a = static_cast<BlasInt>(kSquares * policy_d_model);
       const BlasInt stride_b = static_cast<BlasInt>(kSquares * policy_d_model);
       const BlasInt stride_c = static_cast<BlasInt>(kAttentionPolicyOutputs);

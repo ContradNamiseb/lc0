@@ -327,7 +327,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   const bool batched_gemm_option =
       options.GetOrDefault<bool>("batched_gemm", true);
   if constexpr (!use_eigen) {
-#if defined(USE_BLAS_BATCHED_GEMM) || defined(USE_BLAS_STRIDED_BATCHED_GEMM)
+#if defined(USE_OPENBLAS_BATCHED_GEMM) || \
+    defined(USE_OPENBLAS_STRIDED_BATCHED_GEMM)
     use_batched_gemm_ = batched_gemm_option;
 #else
     (void)batched_gemm_option;
@@ -530,15 +531,17 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     defined(USE_OPENBLAS_BATCHED_GEMM)
     CERR << "OpenBLAS batched GEMM: "
          << (use_batched_gemm_ ? "enabled (grouped + strided)."
-                               : "disabled by option.");
+                               : "disabled by -o batched_gemm=false.");
 #elif defined(USE_OPENBLAS_STRIDED_BATCHED_GEMM)
     CERR << "OpenBLAS batched GEMM: "
-         << (use_batched_gemm_ ? "enabled (strided)." : "disabled by option.");
+         << (use_batched_gemm_ ? "enabled (strided)."
+                               : "disabled by -o batched_gemm=false.");
 #elif defined(USE_OPENBLAS_BATCHED_GEMM)
     CERR << "OpenBLAS batched GEMM: "
-         << (use_batched_gemm_ ? "enabled (grouped)." : "disabled by option.");
+         << (use_batched_gemm_ ? "enabled (grouped)."
+                               : "disabled by -o batched_gemm=false.");
 #else
-    CERR << "OpenBLAS batched GEMM: not available.";
+    CERR << "OpenBLAS batched GEMM: disabled at build time / not available.";
 #endif
     if (use_batched_gemm_ && OpenBlasHasDynamicArchSmallBatchBug()) {
       CERR << "OpenBLAS DYNAMIC_ARCH detected: falling back to cblas_sgemm for "
@@ -555,14 +558,6 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     mkl_get_version(&version);
     CERR << "MKL platform: " << version.Platform
          << ", processor: " << version.Processor << ".";
-#ifdef USE_MKL_STRIDED_BATCHED_GEMM
-    CERR << "MKL batched GEMM: "
-         << (use_batched_gemm_ ? "enabled (grouped + strided)."
-                               : "disabled by option.");
-#else
-    CERR << "MKL batched GEMM: "
-         << (use_batched_gemm_ ? "enabled (grouped)." : "disabled by option.");
-#endif
 #elif defined(USE_DNNL)
     const dnnl_version_t* ver = dnnl_version();
     CERR << "BLAS functions from DNNL version " << ver->major << "."

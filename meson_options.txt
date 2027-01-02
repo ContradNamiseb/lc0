@@ -123,6 +123,11 @@ option('openblas',
        value: true,
        description: 'Enable OpenBLAS support')
 
+option('openblas_batched_gemm',
+       type: 'boolean',
+       value: true,
+       description: 'Enable OpenBLAS batched GEMM (grouped and strided) for BLAS backend')
+
 option('mkl',
        type: 'boolean',
        value: false,

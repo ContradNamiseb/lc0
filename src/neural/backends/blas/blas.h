@@ -32,23 +32,10 @@
 
 #ifdef USE_MKL
 #include <mkl.h>
-#define USE_BLAS_BATCHED_GEMM
-#ifdef USE_MKL_STRIDED_BATCHED_GEMM
-#define USE_BLAS_STRIDED_BATCHED_GEMM
-#endif
-namespace lczero {
-using BlasInt = MKL_INT;
-}  // namespace lczero
 #else
 
 #ifdef USE_OPENBLAS
 #include <cblas.h>
-#ifdef USE_OPENBLAS_BATCHED_GEMM
-#define USE_BLAS_BATCHED_GEMM
-#endif
-#ifdef USE_OPENBLAS_STRIDED_BATCHED_GEMM
-#define USE_BLAS_STRIDED_BATCHED_GEMM
-#endif
 namespace lczero {
 using BlasInt = blasint;
 }  // namespace lczero
@@ -66,17 +53,11 @@ char* openblas_get_config(void);
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
 #define USE_ACCELERATE
-namespace lczero {
-using BlasInt = int;
-}  // namespace lczero
 
 #else
 
 #ifdef USE_DNNL
 #include <dnnl.h>
-namespace lczero {
-using BlasInt = dnnl_dim_t;
-}  // namespace lczero
 
 // Implement the cblas subset needed using dnnl_sgemm().
 extern "C" {
@@ -130,8 +111,8 @@ namespace lczero {
 // function pointer instead of resolving SMALL_KERNEL_ADDR(gotoblas + offset),
 // causing a segfault. Because no fixed upstream release exists yet, no upper
 // version bound is assumed here. Skip batched GEMM for M * N * K <= 1,000,000
-// on DYNAMIC_ARCH OpenBLAS builds; MKL and native (non-DYNAMIC_ARCH) OpenBLAS
-// builds support all matrix sizes.
+// on DYNAMIC_ARCH OpenBLAS builds; native (non-DYNAMIC_ARCH) OpenBLAS builds
+// support all matrix sizes.
 inline bool OpenBlasHasDynamicArchSmallBatchBug() {
 #ifdef USE_OPENBLAS
   static const bool kIsDynamicArch = []() {
