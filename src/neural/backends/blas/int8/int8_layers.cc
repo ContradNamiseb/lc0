@@ -25,6 +25,10 @@
 
 #include "utils/exception.h"
 
+#ifdef USE_ISPC
+#include "int8_layers_ispc.h"
+#endif
+
 namespace lczero {
 namespace blas_backend {
 namespace {
@@ -33,6 +37,7 @@ constexpr size_t kSquares = 64;
 constexpr size_t kFilterTaps = 9;
 constexpr size_t kPadSquares = 10 * 10;
 
+#ifndef USE_ISPC
 // Adding and subtracting 1.5 * 2^23 rounds a float in [0, 2^22) to the
 // nearest integer, ties to even, like rint(), in a form compilers vectorize.
 constexpr float kRoundingConstant = 12582912.0f;
@@ -47,6 +52,7 @@ void QuantizeToUint8Scalar(size_t count, const float* input,
         static_cast<int>((value + kRoundingConstant) - kRoundingConstant));
   }
 }
+#endif
 
 }  // namespace
 
@@ -67,7 +73,11 @@ void QuantizeToUint8(size_t count, const float* input, float inverse_scale,
       return;
     }
 #endif
+#ifdef USE_ISPC
+    ispc::QuantizeToUint8(length, src, inverse_scale, zero_point, dst);
+#else
     QuantizeToUint8Scalar(length, src, inverse_scale, zero_point, dst);
+#endif
   };
 
   if (pool && pool->num_threads() > 1 && count >= 16384) {
@@ -87,6 +97,10 @@ void QuantizeToUint8(size_t count, const float* input, float inverse_scale,
 void DequantizeRows(size_t rows, size_t outputs, const int32_t* accumulators,
                     const float* scales, const int32_t* corrections,
                     float* output) {
+#ifdef USE_ISPC
+  ispc::DequantizeRows(rows, outputs, accumulators, scales, corrections,
+                       output);
+#else
   for (size_t row = 0; row < rows; ++row) {
     const size_t row_offset = row * outputs;
     const int32_t* row_accumulators = accumulators + row_offset;
@@ -97,6 +111,7 @@ void DequantizeRows(size_t rows, size_t outputs, const int32_t* accumulators,
                                            corrections[col]);
     }
   }
+#endif
 }
 
 // Weight packing helpers

@@ -199,6 +199,70 @@ TEST(BlasInt8VnniTest, QuantizeAndDequantizeHelpers) {
   }
 }
 
+TEST(BlasInt8VnniTest, QuantizeAndDequantizeExactParity) {
+  // Verify exact parity with the scalar reference across SIMD tails, clamping
+  // bounds [0, 255], and round-half-to-even ties (covers ISPC when USE_ISPC).
+  const float inverse_scale = 2.0f;
+  const float zero_point = 128.0f;
+  const std::vector<float> edge_inputs = {
+      -200.0f, -64.5f, -64.0f, -0.25f, 0.0f,   0.25f,  0.75f,  1.25f,  1.75f,
+      2.25f,   63.25f, 63.5f,  63.75f, 100.0f, 500.0f, -0.75f, -1.25f, -1.75f,
+      3.25f,
+  };
+  for (size_t count : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{15},
+                       size_t{16}, edge_inputs.size()}) {
+    std::vector<uint8_t> expected_quantized(count);
+    for (size_t element_index = 0; element_index < count; ++element_index) {
+      const float clamped =
+          std::min(std::max(edge_inputs[element_index] * inverse_scale +
+                                zero_point,
+                            0.0f),
+                   255.0f);
+      expected_quantized[element_index] =
+          static_cast<uint8_t>(std::rint(clamped));
+    }
+    std::vector<uint8_t> actual_quantized(count, 0xAA);
+    QuantizeToUint8(count, edge_inputs.data(), inverse_scale, zero_point,
+                    actual_quantized.data());
+    EXPECT_EQ(actual_quantized, expected_quantized) << "count=" << count;
+  }
+
+  for (size_t rows : {size_t{0}, size_t{1}, size_t{4}}) {
+    for (size_t outputs : {size_t{0}, size_t{1}, size_t{15}, size_t{19}}) {
+      std::vector<int32_t> accumulators(rows * outputs);
+      std::vector<float> scales(outputs);
+      std::vector<int32_t> corrections(outputs);
+      for (size_t output_index = 0; output_index < outputs; ++output_index) {
+        scales[output_index] =
+            0.0025f * static_cast<float>(output_index + 1);
+        corrections[output_index] =
+            static_cast<int32_t>(output_index * 7) - 35;
+      }
+      for (size_t row = 0; row < rows; ++row) {
+        for (size_t output_index = 0; output_index < outputs; ++output_index) {
+          accumulators[row * outputs + output_index] =
+              static_cast<int32_t>(row * 101 + output_index * 13) - 250;
+        }
+      }
+      std::vector<float> actual_output(rows * outputs, -999.0f);
+      DequantizeRows(rows, outputs, accumulators.data(), scales.data(),
+                     corrections.data(), actual_output.data());
+      for (size_t row = 0; row < rows; ++row) {
+        for (size_t output_index = 0; output_index < outputs; ++output_index) {
+          const size_t element_index = row * outputs + output_index;
+          const float expected_value =
+              scales[output_index] *
+              static_cast<float>(accumulators[element_index] -
+                                 corrections[output_index]);
+          EXPECT_FLOAT_EQ(actual_output[element_index], expected_value)
+              << "rows=" << rows << " outputs=" << outputs
+              << " row=" << row << " output_index=" << output_index;
+        }
+      }
+    }
+  }
+}
+
 TEST(BlasInt8VnniTest, Avx512VnniSupportCheck) {
   EXPECT_TRUE(IsAvx512VnniSupportedForCaps(true, true));
   EXPECT_FALSE(IsAvx512VnniSupportedForCaps(false, true));

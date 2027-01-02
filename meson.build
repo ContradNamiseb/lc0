@@ -280,6 +280,7 @@ if get_option('build_backends')
   ## ~~~~~
 
   shared_files = []
+  ispc_enabled = false
 
   accelerate_lib = dependency('Accelerate', required: false)
 
@@ -391,13 +392,14 @@ if get_option('build_backends')
         ispc_target = 'host'
       endif
 
-      iscp_gen = generator(ispc,
+      ispc_gen = generator(ispc,
         output: [ '@BASENAME@_ispc.h', outputnames ],
         arguments: [ '-O2', '--wno-perf', '--arch=' + ispc_arch,
                      '--target=' + ispc_target,
                      '@INPUT@', '-o', '@OUTPUT1@' ,'-h', '@OUTPUT0@' ]
                      + ispc_extra_args
       )
+      ispc_enabled = true
     endif
 
     blas_files = [
@@ -411,7 +413,7 @@ if get_option('build_backends')
     'src/neural/backends/blas/winograd_convolution3.cc'
     ]
 
-    if host_machine.cpu_family() == 'x86_64'
+    if get_option('blas_avx512_vnni') and host_machine.cpu_family() == 'x86_64'
       avx512_vnni_args = cc.get_argument_syntax() == 'msvc' ? ['/arch:AVX512'] : ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl', '-mavx512vnni']
       avx512_vnni_check = '''
         #include <immintrin.h>
@@ -441,11 +443,13 @@ if get_option('build_backends')
     files += blas_files
     has_backends = true
 
-    if get_option('ispc') and ispc.found()
-      files += iscp_gen.process('src/neural/backends/blas/winograd_transform.ispc')
-      files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
-      files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
-      blas_int8_test_files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
+    if ispc_enabled
+      files += ispc_gen.process('src/neural/backends/blas/winograd_transform.ispc')
+      files += ispc_gen.process('src/neural/backends/blas/layer_norm.ispc')
+      files += ispc_gen.process('src/neural/backends/shared/activation.ispc')
+      files += ispc_gen.process('src/neural/backends/blas/int8/int8_layers.ispc')
+      blas_int8_test_files += ispc_gen.process('src/neural/backends/shared/activation.ispc')
+      blas_int8_test_files += ispc_gen.process('src/neural/backends/blas/int8/int8_layers.ispc')
       add_project_arguments('-DUSE_ISPC', language : 'cpp')
     endif
 
@@ -1224,7 +1228,7 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]
   ), timeout: 90)
 
-  if is_variable('blas_vnni_avx512_file')
+  if is_variable('blas_vnni_avx512_file') or (is_variable('ispc_enabled') and ispc_enabled)
     test('BlasInt8VnniTest',
       executable('int8_vnni_test', blas_int8_test_files,
         include_directories: includes, link_with: lc0_lib,

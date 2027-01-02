@@ -58,6 +58,11 @@ option('blas',
        value: true,
        description: 'Enable BLAS backend')
 
+option('blas_avx512_vnni',
+       type: 'boolean',
+       value: true,
+       description: 'Enable AVX-512 VNNI INT8 kernels for BLAS backend')
+
 option('ispc',
        type: 'boolean',
        value: true,
