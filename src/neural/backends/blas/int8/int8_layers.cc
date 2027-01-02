@@ -42,7 +42,7 @@ void QuantizeToUint8Scalar(size_t count, const float* input,
                            uint8_t* output) {
   for (size_t i = 0; i < count; ++i) {
     const float value =
-        std::min(std::max(input[i] * inverse_scale + zero_point, 0.0f), 255.0f);
+        std::min(std::max(input[i] * inverse_scale + zero_point, 1.0f), 255.0f);
     output[i] = static_cast<uint8_t>(
         static_cast<int>((value + kRoundingConstant) - kRoundingConstant));
   }

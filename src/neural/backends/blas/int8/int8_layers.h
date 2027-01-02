@@ -29,7 +29,9 @@ namespace lczero {
 namespace blas_backend {
 
 // Pure C++ / AVX-512 quantization and dequantization helpers (no ISPC).
-// q = clamp(rint(x * inverse_scale + zero_point), 0, 255).
+// Static Int8Site quantization clamps to [1, 255] (signed [-127, 127] shifted
+// by +128 per proto/net.proto):
+// q = clamp(rint(x * inverse_scale + zero_point), 1, 255).
 void QuantizeToUint8(size_t count, const float* input, float inverse_scale,
                      float zero_point, uint8_t* output,
                      BlasThreadPool* pool = nullptr);
@@ -65,7 +67,8 @@ struct Int8Scratch {
 // input to uint8. Computes
 //   y[o] = output_scales[o] * (sum_k q[k] * w[o][k] - zero_point * sum_k
 //   w[o][k])
-// with q = clamp(rint(x / input_scale + zero_point), 0, 255).
+// with q = clamp(rint(x / input_scale + zero_point), 1, 255) for calibrated
+// Int8Site layers (zero_point in [1, 255], equivalent to signed [-127, 127]).
 class Int8Layer {
  public:
   // `weights` is row-major [outputs][inputs] and only read during construction

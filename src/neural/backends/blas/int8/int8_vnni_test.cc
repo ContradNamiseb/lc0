@@ -61,10 +61,12 @@ void ScalarConv3NhwcRef(size_t channels, const float* in_nhwc, const int8_t* w,
                         float* out_nhwc) {
   // Quantize input first (using fmaf(x, 1/scale, zp) to match AVX-512 FMA).
   const float inv_scale = 1.0f / in_scale;
+  const float min_q = in_zp > 0 ? 1.0f : 0.0f;
   std::vector<uint8_t> q(kSquares * channels);
   for (size_t i = 0; i < q.size(); ++i) {
-    float v = std::min(std::max(std::fmaf(in_nhwc[i], inv_scale, in_zp), 0.0f),
-                       255.0f);
+    float v =
+        std::min(std::max(std::fmaf(in_nhwc[i], inv_scale, in_zp), min_q),
+                 255.0f);
     q[i] = static_cast<uint8_t>(std::rint(v));
   }
   for (int y = 0; y < 8; ++y) {
@@ -167,7 +169,7 @@ TEST(BlasInt8VnniTest, QuantizeAndDequantizeHelpers) {
 
   std::vector<uint8_t> ref_q(n);
   for (size_t i = 0; i < n; ++i) {
-    float v = std::min(std::max(input[i] * inv_scale + zp, 0.0f), 255.0f);
+    float v = std::min(std::max(input[i] * inv_scale + zp, 1.0f), 255.0f);
     ref_q[i] = static_cast<uint8_t>(std::rint(v));
   }
 
@@ -175,6 +177,8 @@ TEST(BlasInt8VnniTest, QuantizeAndDequantizeHelpers) {
   QuantizeToUint8(n, input.data(), inv_scale, static_cast<float>(zp),
                   got_q.data());
   EXPECT_EQ(got_q, ref_q);
+  EXPECT_EQ(got_q[4], 1u);    // -100.0f clamps to 1 (signed -127), not 0 (-128)
+  EXPECT_EQ(got_q[5], 255u);  // +1000.0f clamps to 255 (signed +127)
 
   // DequantizeRows C++ helper parity.
   const size_t rows = 5;
@@ -439,7 +443,7 @@ TEST(BlasInt8VnniTest, FusedLayerNormQuantizeAndDynamicAvx512) {
                 beta[c] + gamma[c] * (ref[r * channels + c] - mean) * inv_std;
             ref[r * channels + c] = y;
             if (with_quant) {
-              float s = std::clamp(y * inv_scale + zp, 0.0f, 255.0f);
+              float s = std::clamp(y * inv_scale + zp, 1.0f, 255.0f);
               ref_q[r * channels + c] = static_cast<uint8_t>(std::nearbyint(s));
             }
           }

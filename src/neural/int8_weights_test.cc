@@ -488,12 +488,30 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
                           "not supported by this backend yet");
   }
 
-  // Out-of-range zero-point.
+  // Out-of-range zero-point (including zp_u8 == 0, which maps x=0 to -128
+  // outside proto/net.proto's [-127, 127] range).
   {
     auto w = make_int8_conv_weights();
     const std::vector<float> huge_m{1000.0f, 1000.0f};
     PopulateConvSite(&w, 0, Int8Site::RESIDUAL_CONV1, {1.0f, 1.0f}, &huge_m);
     check_single_fallback(w, "residual[0].conv1", "zero-point");
+  }
+  {
+    auto w = make_int8_conv_weights();
+    const std::vector<float> m_128{128.0f, 128.0f};
+    PopulateConvSite(&w, 0, Int8Site::RESIDUAL_CONV1, {1.0f, 1.0f}, &m_128);
+    check_single_fallback(w, "residual[0].conv1", "zero-point");
+  }
+  // m = 127 * D -> zp_u8 == 1 (x=0 maps to -127, valid lower bound).
+  {
+    auto w = make_int8_conv_weights();
+    const std::vector<float> m_127{127.0f, 127.0f};
+    PopulateConvSite(&w, 0, Int8Site::RESIDUAL_CONV1, {1.0f, 1.0f}, &m_127);
+    ScopedCerrCapture cerr;
+    const Int8Weights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_TRUE(parsed.residual[0].conv1.has_int8);
+    EXPECT_EQ(parsed.residual[0].conv1.act_zp, 1);
   }
 
   // Float weights at a site -> not supported by this backend yet, FP32 runs.

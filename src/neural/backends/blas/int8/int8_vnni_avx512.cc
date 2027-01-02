@@ -254,6 +254,31 @@ inline __m512 ApplyActivationVec(__m512 values, ActivationFunction activation) {
   }
 }
 
+// Static Int8Site quantization clamps uint8 to [1, 255] so q_u8 - 128 spans
+// signed [-127, 127] per proto/net.proto Int8Site.
+inline void QuantizeStore16Static(uint8_t* destination, __m512 values,
+                                  __m512 inverse_scale, __m512 zero_point) {
+  const __m512 min_val = _mm512_set1_ps(1.0f);
+  const __m512 max_val = _mm512_set1_ps(255.0f);
+  __m512 scaled = _mm512_fmadd_ps(values, inverse_scale, zero_point);
+  scaled = _mm512_min_ps(_mm512_max_ps(scaled, min_val), max_val);
+  __m512i quantized = _mm512_cvt_roundps_epi32(
+      scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  _mm512_mask_cvtusepi32_storeu_epi8(destination, 0xFFFF, quantized);
+}
+
+inline void QuantizeStoreMaskedStatic(uint8_t* destination, __mmask16 mask,
+                                      __m512 values, __m512 inverse_scale,
+                                      __m512 zero_point) {
+  const __m512 min_val = _mm512_set1_ps(1.0f);
+  const __m512 max_val = _mm512_set1_ps(255.0f);
+  __m512 scaled = _mm512_fmadd_ps(values, inverse_scale, zero_point);
+  scaled = _mm512_min_ps(_mm512_max_ps(scaled, min_val), max_val);
+  __m512i quantized = _mm512_cvt_roundps_epi32(
+      scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  _mm512_mask_cvtusepi32_storeu_epi8(destination, mask, quantized);
+}
+
 inline void QuantizeStore16(uint8_t* destination, __m512 values,
                             __m512 inverse_scale, __m512 zero_point) {
   const __m512 zero = _mm512_setzero_ps();
@@ -787,26 +812,46 @@ inline void FillPadBorder(uint8_t* pad, size_t padded_channels,
   }
 }
 
+inline void QuantizeToUint8FullRangeAvx512(size_t count, const float* input,
+                                           float inverse_scale,
+                                           float zero_point, uint8_t* output) {
+  const __m512 inverse_scale_vec = _mm512_set1_ps(inverse_scale);
+  const __m512 zero_point_vec = _mm512_set1_ps(zero_point);
+  size_t i = 0;
+  for (; i + 16 <= count; i += 16) {
+    QuantizeStore16(output + i, _mm512_loadu_ps(input + i), inverse_scale_vec,
+                    zero_point_vec);
+  }
+  if (i < count) {
+    const size_t remaining = count - i;
+    const __mmask16 mask = static_cast<__mmask16>((1u << remaining) - 1u);
+    QuantizeStoreMasked(output + i, mask,
+                        _mm512_maskz_loadu_ps(mask, input + i),
+                        inverse_scale_vec, zero_point_vec);
+  }
+}
+
 inline void QuantizeBoardToPad(size_t channels, size_t padded_channels,
                                const float* input_nhwc, float inverse_scale,
-                               uint8_t zero_point, uint8_t* pad) {
+                               uint8_t zero_point, uint8_t* pad,
+                               bool clamp_min_one = true) {
   FillPadBorder(pad, padded_channels, zero_point);
   const float zero_point_f = static_cast<float>(zero_point);
+  auto quant_fn = clamp_min_one ? &QuantizeToUint8Avx512
+                                : &QuantizeToUint8FullRangeAvx512;
   if (padded_channels == channels) {
     for (size_t y = 0; y < kBoardSize; ++y) {
-      QuantizeToUint8Avx512(kBoardSize * channels,
-                            input_nhwc + y * kBoardSize * channels,
-                            inverse_scale, zero_point_f,
-                            pad + ((y + 1) * kPadSize + 1) * padded_channels);
+      quant_fn(kBoardSize * channels, input_nhwc + y * kBoardSize * channels,
+               inverse_scale, zero_point_f,
+               pad + ((y + 1) * kPadSize + 1) * padded_channels);
     }
   } else {
     for (size_t y = 0; y < kBoardSize; ++y) {
       for (size_t x = 0; x < kBoardSize; ++x) {
         uint8_t* destination =
             pad + ((y + 1) * kPadSize + (x + 1)) * padded_channels;
-        QuantizeToUint8Avx512(channels,
-                              input_nhwc + (y * kBoardSize + x) * channels,
-                              inverse_scale, zero_point_f, destination);
+        quant_fn(channels, input_nhwc + (y * kBoardSize + x) * channels,
+                 inverse_scale, zero_point_f, destination);
         std::memset(destination + channels, 0, padded_channels - channels);
       }
     }
@@ -980,8 +1025,9 @@ void GemmEpilogueAvx512Impl(
               if constexpr (kQuantizeOut) {
                 uint8_t* destination =
                     quantized_output + (row + r) * outputs + n_offset;
-                QuantizeStore16(destination, v0, out_inv_vec, out_zp_vec);
-                QuantizeStore16(destination + 16, v1, out_inv_vec, out_zp_vec);
+                QuantizeStore16Static(destination, v0, out_inv_vec, out_zp_vec);
+                QuantizeStore16Static(destination + 16, v1, out_inv_vec,
+                                      out_zp_vec);
               } else {
                 float* destination = output + (row + r) * outputs + n_offset;
                 _mm512_storeu_ps(destination, v0);
@@ -1001,11 +1047,11 @@ void GemmEpilogueAvx512Impl(
               if constexpr (kQuantizeOut) {
                 uint8_t* destination =
                     quantized_output + (row + r) * outputs + n_offset;
-                QuantizeStoreMasked(destination, mask0, v0, out_inv_vec,
-                                    out_zp_vec);
+                QuantizeStoreMaskedStatic(destination, mask0, v0, out_inv_vec,
+                                          out_zp_vec);
                 if (mask1) {
-                  QuantizeStoreMasked(destination + 16, mask1, v1, out_inv_vec,
-                                      out_zp_vec);
+                  QuantizeStoreMaskedStatic(destination + 16, mask1, v1,
+                                            out_inv_vec, out_zp_vec);
                 }
               } else {
                 float* destination = output + (row + r) * outputs + n_offset;
@@ -1215,8 +1261,9 @@ void ResidualBlockBoardsAvx512Impl(
             v0 = ApplyActivationStatic<Act>(v0, runtime_activation);
             v1 = ApplyActivationStatic<Act>(v1, runtime_activation);
             uint8_t* destination = destination_row + x * padded_channels;
-            QuantizeStore16(destination, v0, conv2_inv_vec, conv2_zp_vec);
-            QuantizeStore16(destination + 16, v1, conv2_inv_vec, conv2_zp_vec);
+            QuantizeStore16Static(destination, v0, conv2_inv_vec, conv2_zp_vec);
+            QuantizeStore16Static(destination + 16, v1, conv2_inv_vec,
+                                  conv2_zp_vec);
           }
         } else {
           for (size_t x = 0; x < kBoardSize; ++x) {
@@ -1229,11 +1276,11 @@ void ResidualBlockBoardsAvx512Impl(
             v0 = ApplyActivationStatic<Act>(v0, runtime_activation);
             v1 = ApplyActivationStatic<Act>(v1, runtime_activation);
             uint8_t* destination = destination_row + x * padded_channels;
-            QuantizeStoreMasked(destination, mask0, v0, conv2_inv_vec,
-                                conv2_zp_vec);
+            QuantizeStoreMaskedStatic(destination, mask0, v0, conv2_inv_vec,
+                                      conv2_zp_vec);
             if (mask1) {
-              QuantizeStoreMasked(destination + 16, mask1, v1, conv2_inv_vec,
-                                  conv2_zp_vec);
+              QuantizeStoreMaskedStatic(destination + 16, mask1, v1,
+                                        conv2_inv_vec, conv2_zp_vec);
             }
           }
         }
@@ -1475,25 +1522,25 @@ void QuantizeToUint8Avx512(size_t count, const float* input,
   const __m512 zero_point_vec = _mm512_set1_ps(zero_point);
   size_t i = 0;
   for (; i + 64 <= count; i += 64) {
-    QuantizeStore16(output + i, _mm512_loadu_ps(input + i), inverse_scale_vec,
-                    zero_point_vec);
-    QuantizeStore16(output + i + 16, _mm512_loadu_ps(input + i + 16),
-                    inverse_scale_vec, zero_point_vec);
-    QuantizeStore16(output + i + 32, _mm512_loadu_ps(input + i + 32),
-                    inverse_scale_vec, zero_point_vec);
-    QuantizeStore16(output + i + 48, _mm512_loadu_ps(input + i + 48),
-                    inverse_scale_vec, zero_point_vec);
+    QuantizeStore16Static(output + i, _mm512_loadu_ps(input + i),
+                          inverse_scale_vec, zero_point_vec);
+    QuantizeStore16Static(output + i + 16, _mm512_loadu_ps(input + i + 16),
+                          inverse_scale_vec, zero_point_vec);
+    QuantizeStore16Static(output + i + 32, _mm512_loadu_ps(input + i + 32),
+                          inverse_scale_vec, zero_point_vec);
+    QuantizeStore16Static(output + i + 48, _mm512_loadu_ps(input + i + 48),
+                          inverse_scale_vec, zero_point_vec);
   }
   for (; i + 16 <= count; i += 16) {
-    QuantizeStore16(output + i, _mm512_loadu_ps(input + i), inverse_scale_vec,
-                    zero_point_vec);
+    QuantizeStore16Static(output + i, _mm512_loadu_ps(input + i),
+                          inverse_scale_vec, zero_point_vec);
   }
   if (i < count) {
     const size_t remaining = count - i;
     const __mmask16 mask = static_cast<__mmask16>((1u << remaining) - 1u);
-    QuantizeStoreMasked(output + i, mask,
-                        _mm512_maskz_loadu_ps(mask, input + i),
-                        inverse_scale_vec, zero_point_vec);
+    QuantizeStoreMaskedStatic(output + i, mask,
+                              _mm512_maskz_loadu_ps(mask, input + i),
+                              inverse_scale_vec, zero_point_vec);
   }
 }
 
@@ -1699,7 +1746,8 @@ void LayerNorm2DWithSkipAndQuantizeAvx512(
                                        _mm512_loadu_ps(betas + offset));
           regs[k] = out;
           _mm512_storeu_ps(row + offset, out);
-          if (q_row) QuantizeStore16(q_row + offset, out, inv_scale_vec, zp_vec);
+          if (q_row)
+            QuantizeStore16Static(q_row + offset, out, inv_scale_vec, zp_vec);
           min_vec = _mm512_min_ps(min_vec, out);
           max_vec = _mm512_max_ps(max_vec, out);
         }
@@ -1725,7 +1773,7 @@ void LayerNorm2DWithSkipAndQuantizeAvx512(
           __m512 out = _mm512_fmadd_ps(norm, _mm512_loadu_ps(gammas + offset),
                                        _mm512_loadu_ps(betas + offset));
           _mm512_storeu_ps(row + offset, out);
-          QuantizeStore16(q_row + offset, out, inv_scale_vec, zp_vec);
+          QuantizeStore16Static(q_row + offset, out, inv_scale_vec, zp_vec);
         }
       } else {
         for (size_t k = 0; k < 16; ++k) {
@@ -1838,7 +1886,8 @@ void LayerNorm2DWithSkipAndQuantizeAvx512(
                                    _mm512_loadu_ps(gammas + channel),
                                    _mm512_loadu_ps(betas + channel));
       _mm512_storeu_ps(row + channel, out);
-      if (q_row) QuantizeStore16(q_row + channel, out, inv_scale_vec, zp_vec);
+      if (q_row)
+        QuantizeStore16Static(q_row + channel, out, inv_scale_vec, zp_vec);
     }
     if (rem_channels) {
       __m512 d = _mm512_sub_ps(_mm512_maskz_loadu_ps(rem_mask, row + channel),
@@ -1849,8 +1898,8 @@ void LayerNorm2DWithSkipAndQuantizeAvx512(
                           _mm512_maskz_loadu_ps(rem_mask, betas + channel));
       _mm512_mask_storeu_ps(row + channel, rem_mask, out);
       if (q_row) {
-        QuantizeStoreMasked(q_row + channel, rem_mask, out, inv_scale_vec,
-                            zp_vec);
+        QuantizeStoreMaskedStatic(q_row + channel, rem_mask, out, inv_scale_vec,
+                                  zp_vec);
       }
     }
   }
@@ -2381,9 +2430,11 @@ void ResidualBlockBoardsAvx512Nr48Impl(
             v2 = ApplyActivationStatic<Act>(v2, runtime_activation);
           }
           uint8_t* destination = destination_row + x * padded_channels;
-          QuantizeStore16(destination, v0, conv2_inv_vec, conv2_zp_vec);
-          QuantizeStore16(destination + 16, v1, conv2_inv_vec, conv2_zp_vec);
-          QuantizeStore16(destination + 32, v2, conv2_inv_vec, conv2_zp_vec);
+          QuantizeStore16Static(destination, v0, conv2_inv_vec, conv2_zp_vec);
+          QuantizeStore16Static(destination + 16, v1, conv2_inv_vec,
+                                conv2_zp_vec);
+          QuantizeStore16Static(destination + 32, v2, conv2_inv_vec,
+                                conv2_zp_vec);
         }
       }
     }
@@ -2686,8 +2737,11 @@ void Conv3x3NhwcBoardAvx512(
   const size_t channel_groups = (input_channels + 3) / 4;
   const size_t padded_channels = channel_groups * 4;
   uint8_t* pad1 = scratch.pad1;
+  // Input conv uses zero_point == 0 with [0, 1] -> [0, 255]; calibrated
+  // Int8Site convs have zero_point in [1, 255] and clamp to [1, 255]
+  // (equivalent to signed [-127, 127]).
   QuantizeBoardToPad(input_channels, padded_channels, nhwc_in, inverse_scale,
-                     zero_point, pad1);
+                     zero_point, pad1, /*clamp_min_one=*/zero_point > 0);
 
   if (conv_nr == 48 && (output_channels % 48) == 0) {
     const size_t n_blocks48 = output_channels / 48;

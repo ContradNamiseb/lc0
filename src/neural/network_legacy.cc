@@ -555,13 +555,16 @@ bool TryParseActivationSite(const pblczero::Weights::Int8Site& site,
     return false;
   }
 
+  // Signed Int8Site activation codes span [-127, 127] (proto/net.proto).
+  // Shifting by +128 maps them bijectively to uint8 [1, 255] with
+  // zp_u8 = 128 - m * r in [1, 255] (zp_u8 == 0 would map x == 0 to -128).
   const double zp_exact =
       128.0 - static_cast<double>(offset) * static_cast<double>(reciprocal);
   const double zp_rounded = std::round(zp_exact);
   if (!std::isfinite(zp_exact) ||
-      std::fabs(zp_exact - zp_rounded) > kZeroPointTol || zp_rounded < 0.0 ||
+      std::fabs(zp_exact - zp_rounded) > kZeroPointTol || zp_rounded < 1.0 ||
       zp_rounded > 255.0) {
-    *reason = "derived zero-point out of range or non-integer";
+    *reason = "derived zero-point out of [1, 255] range or non-integer";
     return false;
   }
 

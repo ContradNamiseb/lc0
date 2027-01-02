@@ -411,7 +411,7 @@ if get_option('build_backends')
     'src/neural/backends/blas/winograd_convolution3.cc'
     ]
 
-    if host_machine.cpu_family() == 'x86_64'
+    if get_option('blas_avx512_vnni') and host_machine.cpu_family() == 'x86_64'
       avx512_vnni_args = cc.get_argument_syntax() == 'msvc' ? ['/arch:AVX512'] : ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl', '-mavx512vnni']
       avx512_vnni_check = '''
         #include <immintrin.h>

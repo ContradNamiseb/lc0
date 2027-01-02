@@ -40,6 +40,46 @@ namespace {
 
 enum class BlasPrecision { kFp32, kInt8 };
 
+constexpr bool kAvx512VnniCompiled =
+#ifdef USE_AVX512_VNNI
+    true;
+#else
+    false;
+#endif
+
+constexpr bool kIspcCompiled =
+#ifdef USE_ISPC
+    true;
+#else
+    false;
+#endif
+
+const char* BlasVendorName(bool use_eigen) {
+  if (use_eigen) return "Eigen-only";
+#ifdef USE_MKL
+  return "MKL";
+#elif defined(USE_OPENBLAS)
+  return "OpenBLAS";
+#elif defined(USE_DNNL)
+  return "DNNL";
+#elif defined(USE_ACCELERATE)
+  return "Apple Accelerate (vecLib)";
+#else
+  return "Eigen-only";
+#endif
+}
+
+const char* DescribeAvx512VnniUnavailableReason() {
+  if (!kAvx512VnniCompiled) {
+    return "AVX-512 VNNI was not compiled in (-Dblas_avx512_vnni=false or "
+           "unsupported compiler)";
+  }
+  if (!CpuHasAvx512Vnni()) {
+    return "CPU does not support AVX-512 VNNI";
+  }
+  return "AVX-512 VNNI is unavailable";
+}
+
 // Number of layers stored with calibrated INT8 weights.
 size_t CountInt8Layers(const Int8Weights& weights) {
   size_t layers = 0;
@@ -547,8 +587,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (effective_precision == BlasPrecision::kInt8) {
     if (!CpuSupportsAvx512Vnni()) {
       CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
-           << " requested, but AVX-512 VNNI is not available; falling back to "
-              "FP32.";
+           << " requested, but " << DescribeAvx512VnniUnavailableReason()
+           << "; falling back to FP32.";
     } else if (int8_layers == 0) {
       CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
            << " requested, but the net has no INT8 layers; falling back to "
@@ -786,6 +826,12 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     CERR << "BLAS max batch size is " << max_batch_size_ << ".";
   }
 
+  CERR << "BLAS acceleration: vendor=" << BlasVendorName(use_eigen)
+       << ", ISPC=" << (kIspcCompiled ? "enabled" : "not built")
+       << ", AVX-512 VNNI="
+       << (kAvx512VnniCompiled ? "compiled" : "disabled at build time")
+       << " (CPU support: " << (CpuHasAvx512Vnni() ? "yes" : "no") << ").";
+
   if (int8_layers > 0 && use_int8_vnni_) {
     CERR << "Using W8A8 INT8 for " << int8_layers << " layers (AVX-512 VNNI).";
   } else if (proto_has_int8 && effective_precision == BlasPrecision::kFp32) {
@@ -883,8 +929,8 @@ std::unique_ptr<Network> MakeBlasNetworkAuto(
   if (!int8_opt) {
     CERR << "Switched to [" << base << "] (int8=false)...";
   } else if (has_int8 && !int8_supported) {
-    CERR << "AVX-512 VNNI is not available; falling back to [" << base
-         << "]...";
+    CERR << DescribeAvx512VnniUnavailableReason() << "; falling back to ["
+         << base << "]...";
   } else {
     CERR << "Switched to [" << base << "]...";
   }
